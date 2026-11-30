@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- While the lead had a background job running (such as an `async` bash job waiting until
+  midnight), its answers reached Discord or Telegram only when the next message arrived, and
+  `cataly lead status` showed `working` the whole time. OMP ends such a turn with a non-terminal
+  `agent_end` (`awaitingAsyncWork`) and settles only when the job ends; the relay now posts the
+  turn's answer at once, and a later turn the job starts is posted as before.
+
 ## 0.2.10 (2026-11-30)
 
 ### Upgrade notes

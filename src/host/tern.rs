@@ -794,10 +794,17 @@ impl Port {
             "agent_end" => {
                 let will_continue =
                     params.get("will_continue").and_then(Value::as_bool) == Some(true);
+                let awaiting = params.get("awaiting").and_then(Value::as_bool) == Some(true);
                 st.idle = !will_continue;
                 st.turn_started_ms = None;
                 st.turn_ended_ms = Some(now_ms());
-                self.emit(&mut st, SessionEvent::TurnEnded { will_continue });
+                self.emit(
+                    &mut st,
+                    SessionEvent::TurnEnded {
+                        will_continue,
+                        awaiting,
+                    },
+                );
                 if !will_continue {
                     self.emit(&mut st, SessionEvent::Quiet);
                 }

@@ -1354,12 +1354,19 @@ impl Inner {
                 self.queue_readback();
             }
             "agent_end" => {
-                let will_continue = frame.get("isTerminal") == Some(&Value::Bool(false))
-                    || frame.get("awaitingAsyncWork") == Some(&Value::Bool(true));
+                let awaiting = frame.get("awaitingAsyncWork") == Some(&Value::Bool(true));
+                let will_continue =
+                    frame.get("isTerminal") == Some(&Value::Bool(false)) || awaiting;
                 let mut st = self.lock();
                 st.fresh = false;
                 st.turn_done = true;
-                self.emit(&mut st, SessionEvent::TurnEnded { will_continue });
+                self.emit(
+                    &mut st,
+                    SessionEvent::TurnEnded {
+                        will_continue,
+                        awaiting,
+                    },
+                );
                 self.publish(&mut st);
                 drop(st);
                 self.queue_readback();

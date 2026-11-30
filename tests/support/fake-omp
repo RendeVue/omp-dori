@@ -18,7 +18,12 @@
 #                               in the background (get_state then reports streaming, and a prompt or
 #                               follow-up meanwhile waits for the turn end, as OMP's follow-up does);
 #                               omp-data/followup (a JSON string) adds a background result after the
-#                               answer and a second turn ending with that text;
+#                               answer and a second turn ending with that text; omp-data/awaiting
+#                               ends the turn after its answer as OMP 19.3 does while a background
+#                               job still runs (agent_end with isTerminal false and
+#                               awaitingAsyncWork; prompt_result only for a prompt, never for a
+#                               follow-up), then sends nothing more: no session_settled, and
+#                               get_state reports isSettled false from then on;
 #                               with omp-data/hold (a text) a message containing that text waits for
 #                               omp-data/release before its answer, and its session reports streaming
 #                               meanwhile (with omp-data/hold-busy that turn also queues later input,
@@ -234,6 +239,15 @@ busy_end() {
 # omp-data/followup (a JSON string) the turn ends awaiting async work, a background result is
 # injected as OMP's async-result message, and a second turn ends with that text.
 finish() {
+    if [ -f "$dir/awaiting" ]; then
+        printf '{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":%s}],"stopReason":"stop"}}\n' "$1" >> "$file"
+        printf '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":%s}],"stopReason":"stop"}}\n' "$1"
+        touch "$dir/unsettled"
+        echo '{"type":"agent_end","isTerminal":false,"yielded":true,"awaitingAsyncWork":true}'
+        [ "$kind" = prompt ] &&
+            printf '{"type":"prompt_result","id":"%s","agentInvoked":true,"status":"completed","sessionSettled":false}\n' "$2"
+        return
+    fi
     if [ -f "$dir/followup" ]; then
         printf '{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":%s}],"stopReason":"stop"}}\n' "$1" >> "$file"
         printf '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":%s}],"stopReason":"stop"}}\n' "$1"
@@ -367,7 +381,9 @@ rpc() {
             current=$state
             [ -n "$thinking" ] && current=$(printf '%s,"thinkingLevel":"%s"' "$current" "$thinking")
             current=$(printf '%s,"model":{"provider":"%s","id":"%s"}' "$current" "${model%%/*}" "${model#*/}")
-            data=$(printf '{%s}' "$current" | sed "s/\"isStreaming\":false/\"isStreaming\":$streaming/; s/\"goal\":null/\"goal\":$goal/") ;;
+            settled=true
+            [ -f "$dir/unsettled" ] && settled=false
+            data=$(printf '{%s}' "$current" | sed "s/\"isStreaming\":false/\"isStreaming\":$streaming/; s/\"isSettled\":true/\"isSettled\":$settled/; s/\"goal\":null/\"goal\":$goal/") ;;
         set_model)
             model=$(printf '%s' "$line" | sed -n 's/.*"provider":"\([^"]*\)".*/\1/p')/$(printf '%s' "$line" | sed -n 's/.*"modelId":"\([^"]*\)".*/\1/p')
             data='{}' ;;

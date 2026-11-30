@@ -4337,6 +4337,40 @@ fn contents(fake: &FakeDiscord, room: &str) -> Vec<String> {
         .collect()
 }
 
+/// OMP ends a turn that left a background job running with a non-terminal `agent_end`
+/// (`awaitingAsyncWork`) and stays unsettled until the job ends, so the lead's next message goes
+/// in as a follow-up, which gets no `prompt_result`. That turn's answer is final all the same: it
+/// is posted without waiting for the job or for the owner's next message.
+#[test]
+fn an_answer_is_posted_while_a_background_job_keeps_the_lead_unsettled() {
+    let fake = FakeDiscord::start();
+    let mut hub = background_hub(&fake, "the answer, the job runs on", None);
+    hub.fixture("omp", "awaiting", Some(""));
+    hub.start();
+    ready(&hub);
+    for (n, (id, text)) in [
+        (800_000_000_000_000_461_u64, "start the job and answer"),
+        (800_000_000_000_000_462_u64, "and answer again meanwhile"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        fake.say(FakeDiscord::message(CH, id, OWNER, text));
+        fake.wait_creates(n + 1, WAIT);
+    }
+    let prompts = std::fs::read_to_string(hub.root.join("bin/omp-data/prompts")).unwrap();
+    let last = prompts.lines().last().unwrap_or_default();
+    assert!(
+        last.contains("\"type\":\"follow_up\""),
+        "the second message is a follow-up: {prompts}"
+    );
+    assert_eq!(
+        contents(&fake, CH),
+        ["the answer, the job runs on", "the answer, the job runs on"]
+    );
+    assert!(hub.stop().success());
+}
+
 /// OPC req. 66: the answer and a later turn are masked in the outbox, before any post or retry.
 /// Ordinary prose resembling a key/value pair is not a credential-shaped string.
 #[test]

@@ -822,9 +822,13 @@ impl<T: Runtime> Intake<T> {
                 self.turn_ended.store(false, Ordering::Release);
                 self.typing().await;
             }
+            // A turn that only waits for background work has given its answer: a later turn the
+            // work starts is read as one OMP started by itself.
             SessionEvent::TurnEnded {
                 will_continue: false,
+                ..
             }
+            | SessionEvent::TurnEnded { awaiting: true, .. }
             | SessionEvent::Settled { .. }
             | SessionEvent::Quiet => {
                 self.turn_running.store(false, Ordering::Release);
