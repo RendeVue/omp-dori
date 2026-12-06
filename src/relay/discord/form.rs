@@ -385,6 +385,9 @@ impl Reader {
                     required,
                     limits,
                 });
+                if self.label.is_some() {
+                    self.pending.push((self.fields.len() - 1, None));
+                }
             }
             _ => {}
         }

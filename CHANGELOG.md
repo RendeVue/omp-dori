@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- A form question now shows the label wrapped around a textarea, just as it does for an input or a choice list. The text already entered in the box remains its value.
+
 ## 0.2.13 (2026-12-10)
 
 ### Upgrade notes
