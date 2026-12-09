@@ -362,6 +362,30 @@ fn open_refusals_and_dedupe() {
     hub.stop();
 }
 
+/// A busy model change is not scheduled. Its caller can retry after the turn settles.
+#[test]
+fn a_busy_lane_model_change_reports_when_to_retry() {
+    let (mut hub, _) = lane_hub("");
+    start(&mut hub);
+    open(&hub, "m-1", &json!({}));
+    let request = json!({ "key": "m-1", "model": "fake/primary:low" });
+    let before = stored_record(&hub, "m-1");
+    hub.fixture("omp", "busy", Some(""));
+    let refused = lane(&hub, "model", &request).unwrap_err();
+    assert!(
+        refused.contains("retry") && refused.contains("turn"),
+        "{refused}"
+    );
+    let after = stored_record(&hub, "m-1");
+    assert_eq!(after["model"], before["model"]);
+    assert_eq!(after["thinking"], before["thinking"]);
+
+    hub.fixture("omp", "busy", None);
+    assert_eq!(lane(&hub, "model", &request).unwrap(), "fake/primary");
+    assert_eq!(stored_record(&hub, "m-1")["thinking"], "low");
+    hub.stop();
+}
+
 /// A model change is refused while working, but first reads the fake's running state back.
 fn working_for_steering(hub: &TestHub, key: &str) {
     hub.fixture("omp", "busy", Some(""));

@@ -605,7 +605,9 @@ impl State {
         self.latest
             .as_ref()
             .filter(|_| self.idle())
-            .ok_or_else(|| "the session is not idle".into())
+            .ok_or_else(|| {
+                "the session is not idle; retry the model change when the current turn and queued work have finished".into()
+            })
     }
 }
 
