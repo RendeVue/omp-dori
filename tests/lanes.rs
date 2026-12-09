@@ -2044,7 +2044,7 @@ fn reports_reach_the_thread_at_once() {
         (None, "halfway"),
         (Some("lead"), stuck.as_str()),
         (Some("owner"), "which photo?"),
-        (None, "all done"),
+        (None, "all done.\n\n- fmt: ok\n- tests: 91 passed"),
     ]
     .into_iter()
     .enumerate()
@@ -2066,7 +2066,10 @@ fn reports_reach_the_thread_at_once() {
         "작업 세션 소식: [Cataly 답 필요] blocked on ~/notes.txt and [path removed], see https://ci.example/run"
     );
     assert_eq!(all[2], "작업 세션 소식: [주인님 답 필요] which photo?");
-    assert_eq!(all[3], "작업 세션 소식: all done");
+    assert_eq!(
+        all[3],
+        "작업 세션 소식: all done.\n\n- fmt: ok\n- tests: 91 passed"
+    );
     hub.until(WAIT, || {
         let reports = lane(&hub, "reports", &json!({ "key": "t-1" })).unwrap();
         reports

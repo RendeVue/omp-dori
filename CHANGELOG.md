@@ -128,6 +128,11 @@
 
 ### Fixes
 
+- A work session's report keeps its line breaks and blank lines in its thread post, so a list or
+  several paragraphs read as written instead of as one long line. Paths, links and secret-shaped
+  text are cleaned and masked as before; a report whose secret-shaped text spans a line break (a
+  `Bearer` at the end of one line and the credential on the next) still posts on one line, so it
+  is masked. Long reports are split across posts at line breaks as before.
 - The bridge link is placed and looked for where OMP reads it when `PI_CONFIG_DIR` names OMP's
   profile folder: `~/<PI_CONFIG_DIR>/agent/extensions`, as OMP 19.1.1 and later resolve it. Cataly
   passed the variable on to OMP but kept the link in `~/.omp/agent/extensions`, so a hub started

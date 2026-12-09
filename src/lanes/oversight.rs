@@ -265,7 +265,7 @@ impl<R: Runtime> Lanes<R> {
         let (files, left_out) = attach::load(uploads, language);
         let text = format!(
             "{head}: {mark}{}{left_out}",
-            evidence::thread_text(&row.text)
+            evidence::thread_lines(&row.text)
         );
         let seed = format!("lane-report:{}:{}", row.key, row.number);
         let outcome = self.env.threads.post(thread, &text, &seed, &files).await;
