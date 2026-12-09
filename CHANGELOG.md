@@ -138,6 +138,9 @@
 
 ### Internal
 
+- `DESIGN.md` 9.1 states that another OMP extension can replace a bash call's input after
+  Cataly's shell veto judged it, and that Cataly cannot refuse or detect that through OMP's public
+  surfaces: extensions are trusted code, outside the veto's accidental-command boundary.
 - Unit tests and the npm package test no longer fail now and then with "Text file busy" when
   they run a script or binary they just wrote: `cp`, a child process, writes the file they run.
 - `docs/measurements.md` records the 0.2.12 baseline: the idle hub's own CPU and that of the
