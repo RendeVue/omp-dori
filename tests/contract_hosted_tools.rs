@@ -19,10 +19,11 @@ mod schema;
 mod support;
 
 use hosted_controls::eval_call;
-use hosted_harness::{Hosted, WAIT, enabled};
+use hosted_harness::{Hosted, WAIT};
 use hosted_surface::{Purpose, Surface, Violation, audit, execution_violations};
 use policy::{LANE_BRIDGE, LEAD_BRIDGE, Role};
 use serde_json::Value;
+use support::contract::enabled;
 
 #[derive(Clone, Copy)]
 enum Witness<'a> {

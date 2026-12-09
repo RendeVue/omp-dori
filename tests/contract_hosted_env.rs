@@ -37,10 +37,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use hosted_harness::{Hosted, WAIT, enabled, installed_omp};
+use hosted_harness::{Hosted, WAIT};
 use hosted_surface::{Purpose, Surface};
 use policy::{ENV, LANE_BRIDGE, LEAD_BRIDGE, Role};
 use serde_json::{Map, Value};
+use support::contract::{enabled, installed_omp};
 use support::path_without_omp;
 
 /// Records each request's pinned settings as stock OMP resolves them, through its public registry.

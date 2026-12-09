@@ -213,7 +213,7 @@ fn soak_hub(fake: &FakeDiscord) -> TestHub {
 fn ready(hub: &TestHub) {
     hub.until(WAIT, || {
         let s = hub.json(&["status", "discord", "--json"]);
-        let lead = hub.json(&["lead", "status", "--json"]);
+        let lead = hub.json(&["chat", "status", "--json"]);
         (s["healthy"] == true && lead["phase"] == "live").then_some(())
     });
 }
@@ -364,7 +364,7 @@ fn hub_soak() {
         let id = FIRST + 1000 * i as u64;
         // Every fifth iteration is an owner message on Discord, each with its request ID (the
         // lead's receipts no longer refuse the 513th within a week, decision 20); the others are
-        // `cataly lead send` (no request ID), each a full turn of the lead.
+        // `cataly chat send` (no request ID), each a full turn of the lead.
         let on_discord = !skip("discord");
         if on_discord && i % 100 == 50 {
             fake.say(FakeDiscord::message(CH, id, OWNER, &format!("ASK {i}")));
@@ -383,7 +383,7 @@ fn hub_soak() {
             assert_eq!(reply(&fake, id), "ok");
             discord += 1;
         } else if !skip("send") {
-            let out = hub.cli(&["lead", "send", &format!("note {i}"), "--quiet"]);
+            let out = hub.cli(&["chat", "send", &format!("note {i}"), "--quiet"]);
             assert!(out.status.success(), "{out:?}");
         }
         // The Gateway's reconnect backoff resets after 60 s connected; reconnects come after that,
@@ -408,8 +408,8 @@ fn hub_soak() {
             reconnects += 1;
         }
         if !skip("restarts") && i % 100 == 60 {
-            assert!(hub.cli(&["lead", "stop"]).status.success());
-            assert!(hub.cli(&["lead", "start"]).status.success());
+            assert!(hub.cli(&["chat", "stop"]).status.success());
+            assert!(hub.cli(&["chat", "start"]).status.success());
             ready(&hub);
             restarts += 1;
         }

@@ -37,17 +37,15 @@ The ops panel and `cataly status [area]` show the same state. Areas are `hub` (t
 `chat`, `work`, `discord`, `telegram`, `slack`, `voice`, `jobs`, `workers`, and `stats`.
 Use `cataly status work [key] --all` to include closed sessions, and `--json` for structured data.
 `cataly health` diagnoses problems; `cataly status --install` checks the installation.
+A work session's line also shows its todo progress and how full its context window is, as OMP last
+reported them (`progress` in `--json`); `cataly status chat` shows the same for Cataly's session.
 `cataly status work <key>` shows original pending dialog IDs and short titles. Read one complete prompt
 with `cataly status work <key> --dialog <id>` (JSON, read in bounded pages), then answer with
 `cataly work answer <key> <dialog-id> '<JSON answer>'` when a question card is unavailable.
 If the prompt changes during a paged read, the read is refused rather than mixing versions.
 
-Separate relay status, job/worker list, and stats commands became `cataly status` areas. For this
-version their 0.2.10 spellings (`lane list`, `lane board`, `lane status`, `job list`, `stats`,
-`discord status`, `telegram status`, `slack status`, `voice status`, `worker list`) still run
-as that area with one warning on stderr; `pr follow`, `pr unfollow`, `job enable`, `job disable`,
-`voice restart` and `limits` (which runs `omp usage`) also still run with a warning. Ask Cataly
-to manage jobs, follow pull requests, restart voice, or manage a work session. The `cataly chat`
+Separate relay status, job/worker list, and stats commands became `cataly status` areas. Ask
+Cataly to manage jobs, follow pull requests, restart voice, or manage a work session. The `cataly chat`
 commands are `start`, `stop`, `status`, `send`, `inbox`, `interrupt`, `model`, `accept-model`,
 `answer`, and `events`. Use `cataly work interrupt` or `cataly work answer` to recover a work
 session when chat cannot reach it or its question card is unavailable. Relay reset, worker diagnostics, update,
@@ -56,21 +54,20 @@ separate list and board operations.
 
 ### Names in 0.2.11
 
-Use the names on the right for new commands and configuration. Legacy inputs are accepted in
-0.2.11 with a deprecation warning (tool input warnings are recorded in the hub log).
+Use the names on the right for new configuration and tool inputs. Legacy configuration names and
+tool inputs are still accepted with a deprecation warning (tool input warnings are recorded in the
+hub log). The command line takes only the names Cataly's help shows: `cataly chat …`,
+`cataly work interrupt/answer`, `cataly status chat|work …`, `cataly setup --model … --cwd …` and
+`cataly worker add --work …`.
 
 | Previous | Use now |
 |---|---|
-| `cataly lead …`, `cataly lane interrupt/answer` | `cataly chat …`, `cataly work interrupt/answer` |
-| `cataly status lead`, `cataly status lanes …` | `cataly status chat`, `cataly status work …` |
 | `[lead]`, `[lanes]` | `[cataly]`, `[work]` |
 | `lane_threads = "lane"` or `"lead"` | `work_threads = "work"` or `"cataly"` |
-| `cataly setup --lead-model … --lead-cwd …` | `cataly setup --model … --cwd …` |
-| `[workers.<name>] lanes`, `cataly worker add --lanes …`, `worker.add` argument `lanes` | `[workers.<name>] work`, `cataly worker add --work …`, `worker.add` argument `work` |
+| `[workers.<name>] lanes`, `worker.add` argument `lanes` | `[workers.<name>] work`, `worker.add` argument `work` |
 | Authenticated bridge tool names `cataly_lead`, `cataly_lane` | `cataly`, `cataly_work` |
 | Tool ops `lead.restart`, `lane.*` | `chat.restart`, `work.*` (`work.stop` is unchanged) |
 | `brief`, `brief_file`, `needs: lead` | `request`, `request_file`, `needs: cataly` |
-| Voice tools: `pass_to_lead`, `lanes` in `read_status` | `pass_to_cataly`, `work` in `read_status` |
 
 Rename a setting in place; don't declare its old and new names together. An existing file using
 only old names still works. New extensions offer the canonical tool names; older extensions keep
@@ -82,9 +79,8 @@ events remain readable. Version-1 control methods, status areas and response fie
 names, so a CLI update without a hub restart still works. Sessions and on-disk state do not move.
 
 Rollback checks the target binary's own config parser before stopping the hub or switching files.
-If the target needs the old setting names, Cataly changes only those spellings and saves the exact
-original next to the config as `config.toml.before-rollback-<id>` (mode `600`). Comments, formatting
-and values are preserved. An unsupported config or a concurrent edit is refused, not overwritten.
+Rollback never edits the config: a file the target rejects is refused with the settings it names,
+and a concurrent edit is refused, not overwritten.
 
 ### Tokens and keys
 
@@ -697,6 +693,16 @@ ignored output included) is kept and named in the close receipt, as is one whose
 Cataly never deletes kept files or caches by itself: disposing of them is your explicit action,
 for example removing the worktree with git once you have looked at it.
 
+When ignored files are all that keeps a worktree (a build's `target/` or `node_modules/`, say),
+the close says so and names them, and Cataly asks you. On your own message it then removes that
+worktree with those files (`work.clean`). This reaches only a work session that is closed as
+done, and only its ignored files: a worktree with an uncommitted, untracked or unpushed change,
+uncertain input, or a session that is still open or was stopped is kept as before. So is one
+that holds a Git repository of its own, and one where another work session runs, was stopped,
+or finished and kept it as its own worktree; remove those with git yourself. Look at the names
+first. Git also counts as ignored whatever a `.gitignore` written during the work covers, so a
+catch-all pattern there can make new work look like a cache.
+
 A work session's report is text with optional attachments, posted immediately. It may name who needs to
 reply (`needs: owner` or `needs: cataly`). When a turn ends without a report, the hub posts what the work session last
 said in that turn to its thread, once; home folder paths show as `~` and secret-shaped text is
@@ -784,10 +790,11 @@ banned_characters = ["—"]
 ## `[limits]` (no longer used)
 
 This section is accepted with one warning and ignored, including all nested keys.
-`cataly limits` is replaced by `omp usage` (for this version `cataly limits` runs it with a
-warning). Quota alert jobs and the ops
+`cataly limits` is replaced by `omp usage`. Quota alert jobs and the ops
 panel's usage view remain. The panel reuses fetched usage for five minutes; quota jobs fetch
-fresh usage on each tick.
+fresh usage on each tick. While the lead is asleep or stopped and no work session is open, both
+reuse it until it is 15 minutes old (a quota job's `every`, if longer); `cataly job run` and the
+panel's refresh button still read as before.
 
 ## `[health]`
 
@@ -906,7 +913,7 @@ lines; the panel words them, in `[hub] language`, and the event log keeps them a
 | `banner` | string | none | absolute path, or from your home folder as `~/…` | A PNG or JPEG image for the panel's banner, up to 8 MiB; 1024×341 (3:1) fits best. Unset shows the embedded artwork. |
 | `thumbnail` | string | none | absolute path, or from your home folder as `~/…` | A PNG or JPEG image for the alerts' thumbnail, up to 8 MiB; 512×512 fits best. Unset shows the embedded artwork. |
 | `alerts.pressure` | boolean | `true` | | Post when the host is low on memory or disk (`host.low`). |
-| `alerts.quota` | boolean | `true` | | Post when a provider limit reaches an alert level (`quota.level`). |
+| `alerts.quota` | boolean | `true` | | Post when a provider limit reaches an alert level (`quota.level`), is on its way to run out before its reset (`quota.pace`), or OMP dropped a login (`quota.login_expired`). |
 | `alerts.jobs` | boolean | `true` | | Post when a job routed here fails twice in a row. |
 | `alerts.backup` | boolean | `true` | | Post when a backup is refused (`backup.refused`). |
 | `alerts.github` | boolean | `true` | | Post GitHub news: `github.pr`, `github.notification`, `pr.feedback`, `pr.check_failed`, `pr.merged`. |
@@ -920,9 +927,7 @@ colour, a count, a job, a recent event), and at most once every 15 minutes when 
 numbers did (load, free memory and disk, usage shares and reset times); 🔄 shows them at once. It
 follows the [board](#coordination-coord) rule otherwise. After an uncertain create it is never
 posted again: it stays in doubt until Cataly names the message it found (board destination
-`panel:<channel id>`). A panel an earlier Cataly posted as an embed is deleted once the new one is
-up, with its record (destination `ops:<channel id>`), so a rolled-back hub posts its own panel
-again; the new panel it leaves behind can be deleted by hand.
+`panel:<channel id>`).
 The accent colour of its container is the worst state: green when all is fine, amber when
 something is worth a look (a limit of a provider a live session uses at 90 % or more, a job with a
 failure, Cataly in error or recovering), red when it needs you (Cataly held by OMP's usage
@@ -1172,7 +1177,7 @@ Events: `github.pr` (`repo`, `number`, `title`, `state`, `author`, `url`),
 
 #### `pr`: follow named pull requests
 
-Follows the PRs you add with `cataly pr follow`: new feedback from someone else, newly failed checks,
+Follows the PRs you ask Cataly to follow: new feedback from someone else, newly failed checks,
 pushes, merge, close and reopen. Keys: `gh`, `login`, `bots`, `emails` as for `github`.
 
 Each tick asks GitHub once (one `gh api graphql` call for all followed PRs) which open ones changed
@@ -1189,7 +1194,7 @@ Events: `pr.baseline` (`pr`, `title`, `state`), `pr.feedback` (`pr`, `author`, `
 #### `quota`: provider usage alerts
 
 Warns once when a provider limit rises past an alert level, and says once when it falls back below
-every level (after its window resets). Usage never holds a session start; `cataly limits` and the
+every level (after its window resets). Usage never holds a session start; `omp usage` and the
 ops panel show every limit.
 
 | Key | Type | Default | Allowed | What it does |
@@ -1202,7 +1207,22 @@ ops panel show every limit.
 (it did from 0.2.4 to 0.2.9, keeping `config.toml.before-0.2.4`).
 
 Events: `quota.level` (`limit`, `provider`, `account`, `percent`, `window`, `reset_in`),
-`quota.recovered` (`limit`, `provider`, `account`, `percent`).
+`quota.recovered` (`limit`, `provider`, `account`, `percent`), `quota.login_expired` (`provider`,
+`since`), `quota.pace` (`limit`, `provider`, `account`, `percent`, `window`, `reset_in`,
+`runs_out_in`).
+
+`quota.pace` comes once in a limit's window when, at the average rate of the window so far, the
+limit is used up before the window resets: it says how much is used, how long until the reset
+and in how long the limit runs out. It reads a rate only once a quarter of the window has passed,
+and only for a limit that reports its window and reset time; paid extra usage is not judged. It
+is the early warning: it comes only while the limit is below every level in `levels`, whose own
+alerts tell the rest.
+
+`quota.login_expired` comes once for each login OMP dropped by itself, as `omp usage` lists it: an
+OAuth login whose refresh failed or that the provider revoked, with no working login of the same
+account. Sessions on that account fail until someone signs in again with `omp login`. The event
+names the provider and how long ago OMP dropped the login, never the account. A login lost again
+after it came back is reported again. `providers` limits this as it limits the levels.
 
 #### `backup`: commit and push a folder
 

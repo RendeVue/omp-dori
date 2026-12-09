@@ -126,7 +126,7 @@ fn an_in_doubt_reopen_note_is_never_resent_after_hub_stop() {
     );
     assert_eq!(reopen_count(&hub, "uncertain-note"), 1);
     assert_eq!(prompt_count(&hub, "UNCERTAIN-REOPEN-NOTE"), 1);
-    let status = hub.json(&["status", "lanes", "uncertain-note", "--json"]);
+    let status = hub.json(&["status", "work", "uncertain-note", "--json"]);
     assert!(
         status[0]["delivery_doubt"]
             .as_str()

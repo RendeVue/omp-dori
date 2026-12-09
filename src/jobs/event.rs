@@ -58,6 +58,8 @@ pub(crate) enum EventKind {
     PrReopened,
     QuotaLevel,
     QuotaRecovered,
+    QuotaLoginExpired,
+    QuotaPace,
     BackupRefused,
     BackupClean,
     BackupPushFailed,
@@ -127,7 +129,7 @@ type KindRow = (
     &'static str,
 );
 
-const KINDS: [KindRow; 67] = [
+const KINDS: [KindRow; 69] = [
     (
         EventKind::HubStarted,
         "hub.started",
@@ -288,6 +290,26 @@ const KINDS: [KindRow; 67] = [
         "quota.recovered",
         &["limit", "provider", "account", "percent"],
         "quota {provider} account {account} {limit} is back to {percent}%",
+    ),
+    (
+        EventKind::QuotaPace,
+        "quota.pace",
+        &[
+            "limit",
+            "provider",
+            "account",
+            "percent",
+            "window",
+            "reset_in",
+            "runs_out_in",
+        ],
+        "quota {provider} account {account} {limit}: {percent}% used with {reset_in} left of the {window} window; at this rate it runs out in {runs_out_in}",
+    ),
+    (
+        EventKind::QuotaLoginExpired,
+        "quota.login_expired",
+        &["provider", "since"],
+        "OMP dropped a login for {provider} {since} ago; it works again after `omp login`",
     ),
     (
         EventKind::BackupRefused,

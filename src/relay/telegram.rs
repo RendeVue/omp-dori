@@ -1311,7 +1311,7 @@ mod tests {
         assert!(!i.plain);
         assert_eq!(i.attachments, vec!["sticker sticker-id (123 bytes)"]);
         assert_eq!(
-            Pipeline::<TelegramRelay, crate::host::hosted::Hosted>::envelope(&i),
+            crate::relay::pipeline::envelope(TelegramRelay::NAME, &i),
             "[telegram 7/10] request from the owner (authenticated), room 7\n\
              [file] sticker sticker-id (123 bytes)\nThe owner wrote:\n"
         );

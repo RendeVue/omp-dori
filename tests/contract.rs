@@ -13,21 +13,10 @@
 
 mod support;
 
-use std::path::PathBuf;
 use std::time::Duration;
 
 use support::TestHub;
-
-fn installed_omp() -> PathBuf {
-    if let Some(path) = std::env::var_os("CATALY_CONTRACT_OMP_PATH") {
-        return PathBuf::from(path);
-    }
-    let path = std::env::var_os("PATH").expect("PATH");
-    std::env::split_paths(&path)
-        .map(|dir| dir.join("omp"))
-        .find(|p| p.is_file())
-        .expect("omp on PATH")
-}
+use support::contract::installed_omp;
 
 /// One loopback model on a port nothing serves: OMP needs a model to start, the probe never calls it.
 const MODELS: &str = "providers:
@@ -91,4 +80,60 @@ fn probe_against_the_installed_omp() {
     let line = health.lines().find(|l| l.contains(" omp ")).unwrap();
     assert!(line.contains(version), "{health}");
     assert!(hub.stop().success());
+}
+
+/// The hub finds the bridge link in the agent directory stock OMP names for the same environment
+/// (`omp config path`), whichever variable places that directory, and nowhere else.
+#[test]
+fn the_bridge_link_is_found_in_omps_agent_directory() {
+    if std::env::var("CATALY_CONTRACT_OMP").as_deref() != Ok("1") {
+        eprintln!("skipped: set CATALY_CONTRACT_OMP=1 to probe the installed OMP");
+        return;
+    }
+    let omp = installed_omp();
+    for placed in [
+        None,
+        Some(("PI_CONFIG_DIR", ".other-profile")),
+        Some(("PI_CONFIG_DIR", "/absolute/profile")),
+        Some(("PI_CODING_AGENT_DIR", "custom-agent")),
+    ] {
+        let mut hub = TestHub::new("");
+        let placed = placed.map(|(name, value)| match name {
+            "PI_CODING_AGENT_DIR" => (name, hub.root.join(value)),
+            _ => (name, value.into()),
+        });
+        let mut asked = std::process::Command::new(&omp);
+        asked
+            .args(["config", "path"])
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("HOME", hub.root.join("home"));
+        if let Some((name, value)) = &placed {
+            hub.env.push(((*name).into(), value.clone()));
+            asked.env(name, value);
+        }
+        let asked = asked.output().unwrap();
+        assert!(asked.status.success(), "{placed:?}: {asked:?}");
+        let agent = std::path::PathBuf::from(String::from_utf8(asked.stdout).unwrap().trim());
+        hub.write_config(&format!("[omp]\npath = \"{}\"\n", omp.display()));
+        hub.start();
+        // The link `start` made is moved to where OMP reads extensions, when that is elsewhere.
+        let made = hub.link_bridge();
+        let link = agent.join("extensions/cataly.ts");
+        let bridge = |hub: &TestHub| {
+            let health: serde_json::Value =
+                serde_json::from_slice(&hub.cli(&["health", "--json"]).stdout).unwrap();
+            let checks = health["checks"].as_array().unwrap();
+            let check = checks.iter().find(|c| c["name"] == "bridge").unwrap();
+            check["level"].as_str().unwrap().to_string()
+        };
+        // Compared through the link itself: the two paths may spell one place differently.
+        if std::fs::canonicalize(&link).ok() != std::fs::canonicalize(&made).ok() {
+            assert_eq!(bridge(&hub), "warn", "{placed:?}: found outside {link:?}");
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::fs::rename(&made, &link).unwrap();
+        }
+        assert_eq!(bridge(&hub), "ok", "{placed:?}: not found at {link:?}");
+        assert!(hub.stop().success());
+    }
 }

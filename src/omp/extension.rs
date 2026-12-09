@@ -28,12 +28,22 @@ pub(crate) fn file() -> &'static str {
     &FILE
 }
 
-/// OMP's agent directory: `PI_CODING_AGENT_DIR` when set, else `~/.omp/agent` (OMP's default profile).
+/// OMP's agent directory, resolved as OMP resolves it: `PI_CODING_AGENT_DIR` when set, else
+/// `agent` in its profile folder, which is `PI_CONFIG_DIR` below the home directory when set and
+/// `~/.omp` otherwise. An empty variable counts as unset.
 fn agent_dir() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("PI_CODING_AGENT_DIR").filter(|d| !d.is_empty()) {
+    agent_dir_with(|key| std::env::var_os(key).filter(|value| !value.is_empty()))
+}
+
+fn agent_dir_with(lookup: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    if let Some(dir) = lookup("PI_CODING_AGENT_DIR") {
         return Some(PathBuf::from(dir));
     }
-    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".omp").join("agent"))
+    let home = PathBuf::from(lookup("HOME")?);
+    let profile = lookup("PI_CONFIG_DIR").map_or_else(|| PathBuf::from(".omp"), PathBuf::from);
+    // OMP takes the profile folder below the home directory even when it starts with a slash.
+    let below_home = profile.strip_prefix("/").unwrap_or(&profile);
+    Some(home.join(below_home).join("agent"))
 }
 
 /// Where the extension link lives.
@@ -92,6 +102,36 @@ mod tests {
         let source = "\n \t\n // citation\n /* explanation\n * detail\n */\n\
                       const first = 1; // counted\nconst second = \"/* code */\";\n";
         assert_eq!(code_lines(source), 2);
+    }
+
+    #[test]
+    fn the_agent_directory_follows_omps_own_rules() {
+        let at = |set: &[(&str, &str)]| {
+            agent_dir_with(|key| {
+                set.iter()
+                    .find(|(name, _)| *name == key)
+                    .map(|(_, value)| value.into())
+            })
+        };
+        let home = ("HOME", "/h");
+        assert_eq!(at(&[home]), Some("/h/.omp/agent".into()));
+        assert_eq!(
+            at(&[home, ("PI_CONFIG_DIR", ".omp19")]),
+            Some("/h/.omp19/agent".into())
+        );
+        assert_eq!(
+            at(&[home, ("PI_CONFIG_DIR", "/abs/profile")]),
+            Some("/h/abs/profile/agent".into())
+        );
+        assert_eq!(
+            at(&[
+                home,
+                ("PI_CONFIG_DIR", ".omp19"),
+                ("PI_CODING_AGENT_DIR", "/a")
+            ]),
+            Some("/a".into())
+        );
+        assert_eq!(at(&[("PI_CONFIG_DIR", ".omp19")]), None);
     }
 
     #[test]

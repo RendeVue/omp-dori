@@ -35,7 +35,8 @@ theirs to license. This page records where the code comes from.
 - **Nothing third-party from the earlier product.** Nothing from the third-party project the
   earlier product was based on is included in Cataly.
 - **Dependencies.** Other people's code enters only as declared dependencies, each listed in
-  `docs/third-party.md` with its licence and source.
+  `docs/third-party.md` with its licence and source: crates, and OMP extensions installed at run
+  time, whose files are never in this repository.
 - **Front page written anew.** On 2026-12-02 the README files and their diagrams
   (`docs/flow*.svg`) were replaced. The earlier front page had kept text and diagrams from the
   earlier product that another contributor wrote; apart from the six lines of markup above, the
@@ -99,7 +100,10 @@ For everyone who contributes:
    dependency or with its licence kept. If you are unsure where something comes from, say so in
    your pull request.
 3. **Declare dependencies.** Every dependency is recorded in `docs/third-party.md` with its
-   version, licence and source; `cargo deny check licenses` checks it against `deny.toml`.
+   version, licence and source; `cargo deny check licenses` checks the crates against `deny.toml`.
+   An OMP extension from another project may be a dependency too, installed at run time from its
+   own repository at a pinned commit and never committed here or shipped in a release
+   (`DESIGN.md` 10.2).
 4. **Pass the provenance check.** `scripts/provenance-check.sh` runs on every pull request and
    every push to `main` (the `provenance` workflow). It refuses a branch grown from another
    project's history and an added line that names a project Cataly takes nothing from.

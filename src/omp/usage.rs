@@ -7,7 +7,9 @@
 //! per report `provider`, `fetchedAt`, `limits`; per limit `id`, `label`, `scope.provider`,
 //! `amount.used`, `amount.limit`, `amount.unit`. Not verified: where a limit carries its reset time
 //! and window length. Those are read from the candidate names below and treated as unknown when
-//! absent; an unknown shape is "unavailable", never zero use.
+//! absent; an unknown shape is "unavailable", never zero use. Per `disabledCredentials` entry, from
+//! omp 19.1.1's own description of the list (no account here has one): `id`, `provider`, `type`,
+//! `cause`, and when known `disabledAtMs`, `email`, `accountId`, `orgId`, `orgName`.
 
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
@@ -22,7 +24,9 @@ use crate::worker::Place;
 /// `omp usage --json`: 15 s, 1 MiB (DESIGN 9.4).
 const USAGE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Maximum age of a cached account-limits answer, in milliseconds.
-const CACHE_MS: i64 = 5 * 60 * 1_000;
+pub(crate) const CACHE_MS: i64 = 5 * 60 * 1_000;
+/// Least time between periodic reads while the hub rests, in milliseconds.
+const RESTING_MS: i64 = 15 * 60 * 1_000;
 /// `omp session lease --json`: 10 s, 1 MiB.
 const LEASE_TIMEOUT: Duration = Duration::from_secs(10);
 const OUTPUT_CAP: u64 = 1024 * 1024;
@@ -58,9 +62,23 @@ impl Limit {
 }
 
 /// A parsed usage answer.
+/// A login OMP dropped by itself and lists in `disabledCredentials`: an OAuth login whose refresh
+/// failed or that the provider revoked, with no working login of the same account (omp 19.1.1
+/// lists no other kind). It works again only after someone signs in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ExpiredLogin {
+    /// Provider ID as OMP reports it.
+    pub(crate) provider: String,
+    /// OMP's number for the stored login; never the account's name.
+    pub(crate) id: u64,
+    /// When OMP dropped it, in milliseconds since the epoch, when it says.
+    pub(crate) since_ms: Option<i64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub(crate) struct Usage {
     pub(crate) limits: Vec<Limit>,
+    pub(crate) expired_logins: Vec<ExpiredLogin>,
 }
 
 impl Usage {
@@ -184,6 +202,19 @@ pub(crate) fn parse_usage(bytes: &[u8]) -> Result<Usage, String> {
                 paid: first(limit, &[&["scope", "windowId"]]).and_then(Value::as_str)
                     == Some("extra")
                     || first(limit, &[&["amount", "unit"]]).and_then(Value::as_str) == Some("usd"),
+            });
+        }
+    }
+    // An entry without a provider or number is not one this reader knows; the list is optional.
+    let dropped = root.get("disabledCredentials").and_then(Value::as_array);
+    for login in dropped.into_iter().flatten() {
+        let provider = login.get("provider").and_then(Value::as_str);
+        let id = login.get("id").and_then(Value::as_u64);
+        if let (Some(provider), Some(id)) = (provider, id) {
+            usage.expired_logins.push(ExpiredLogin {
+                provider: provider.to_string(),
+                id,
+                since_ms: login.get("disabledAtMs").and_then(instant_ms),
             });
         }
     }
@@ -341,6 +372,17 @@ pub(crate) async fn model_suggestions(omp: &Path, place: &Place, cwd: &Path) -> 
     suggestions
 }
 
+/// How old the newest answer may be for a periodic read (the ops panel's pass, a scheduled quota
+/// tick) to use it instead of fetching: its own `period_ms` while the hub is active, at least
+/// 15 minutes while it rests (the lead asleep or stopped and no work session open).
+pub(crate) fn periodic_age_ms(period_ms: i64, resting: bool) -> i64 {
+    if resting {
+        period_ms.max(RESTING_MS)
+    } else {
+        period_ms
+    }
+}
+
 /// A usage answer with its age.
 #[derive(Debug, Clone)]
 pub(crate) struct Snapshot {
@@ -377,14 +419,20 @@ impl Reader {
 
     /// Returns a fresh cached answer unless `force`, otherwise fetches.
     pub(crate) async fn read(&self, omp: Option<&Path>, force: bool) -> Read {
-        if !force {
+        self.read_within(omp, (!force).then_some(CACHE_MS)).await
+    }
+
+    /// Returns the cached answer while it is younger than `max_age_ms`, otherwise fetches; `None`
+    /// always fetches.
+    pub(crate) async fn read_within(&self, omp: Option<&Path>, max_age_ms: Option<i64>) -> Read {
+        if let Some(max_age_ms) = max_age_ms {
             let now = now_ms();
             let cached = self
                 .last
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .as_ref()
-                .filter(|s| s.fetched_ms <= now && now - s.fetched_ms < CACHE_MS)
+                .filter(|s| s.fetched_ms <= now && now - s.fetched_ms < max_age_ms)
                 .cloned();
             if let Some(snapshot) = cached {
                 return Read {
@@ -435,6 +483,13 @@ pub(crate) mod tests {
       "accountsWithoutUsage": [], "disabledCredentials": [],
       "capacity": {"cyfake": [{"window": "5h", "accounts": 1, "usedAccounts": 0.86, "remainingAccounts": 0.14}]}
     }"#;
+
+    /// Moves the reader's newest answer `ms` into the past, as if that much time went by.
+    pub(crate) fn age(reader: &Reader, ms: i64) {
+        if let Some(s) = reader.last.lock().unwrap().as_mut() {
+            s.fetched_ms -= ms;
+        }
+    }
 
     #[tokio::test]
     async fn failed_refresh_uses_newest_last_good_answer() {
@@ -510,6 +565,35 @@ pub(crate) mod tests {
         );
         let empty = parse_usage(br#"{"generatedAt":1,"reports":[],"accountsWithoutUsage":[],"disabledCredentials":[],"capacity":{}}"#).unwrap();
         assert!(empty.limits.is_empty(), "no reports, no limits");
+    }
+
+    #[test]
+    fn dropped_logins_are_read_by_provider_and_number_only() {
+        let u = parse_usage(
+            br#"{"generatedAt":1,"reports":[],"accountsWithoutUsage":[],"capacity":{},
+                "disabledCredentials":[
+                  {"id":7,"provider":"acme","type":"oauth","email":"o@example.com",
+                   "cause":"oauth refresh failed","disabledAtMs":1700000000000},
+                  {"id":8,"provider":"other","type":"oauth","cause":"revoked"},
+                  {"provider":"acme","cause":"no number"},
+                  {"id":9,"cause":"no provider"}]}"#,
+        )
+        .unwrap();
+        let login = |provider: &str, id, since_ms| ExpiredLogin {
+            provider: provider.into(),
+            id,
+            since_ms,
+        };
+        assert_eq!(
+            u.expired_logins,
+            [
+                login("acme", 7, Some(1_700_000_000_000)),
+                login("other", 8, None)
+            ]
+        );
+        let without =
+            parse_usage(br#"{"generatedAt":1,"reports":[],"accountsWithoutUsage":[]}"#).unwrap();
+        assert!(without.expired_logins.is_empty(), "the list is optional");
     }
 
     #[test]

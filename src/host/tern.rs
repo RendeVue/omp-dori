@@ -508,6 +508,7 @@ impl Port {
                 model: None,
                 upstream: None,
                 thinking: None,
+                progress: None,
                 requested_model: spec.model.clone(),
                 turn_started_ms: None,
                 turn_ended_ms: None,
@@ -557,6 +558,7 @@ impl Port {
                 upstream: st.upstream.clone(),
                 configured_thinking: None,
                 extra_usage: false,
+                progress: None,
             });
         dialogs::status(&Facts {
             bound: st.bound.is_some(),
@@ -592,6 +594,7 @@ impl Port {
             model: st.model.clone(),
             upstream: st.upstream.clone().filter(|_| current.is_some()),
             thinking: st.thinking.clone().filter(|_| current.is_some()),
+            progress: None,
             requested_model: self.requested_model.clone(),
             turn_started_ms: st.turn_started_ms,
             turn_ended_ms: st.turn_ended_ms,

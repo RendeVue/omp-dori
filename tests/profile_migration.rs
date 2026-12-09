@@ -55,7 +55,7 @@ fn hub_with_prompt_reader(lead: &str) -> TestHub {
 
 fn seen_prompt(hub: &TestHub) -> String {
     hub.until(Duration::from_secs(20), || {
-        if hub.json(&["lead", "status", "--json"])["phase"] != "live" {
+        if hub.json(&["chat", "status", "--json"])["phase"] != "live" {
             return None;
         }
         fs::read_to_string(hub.root.join("prompt-seen")).ok()
@@ -189,7 +189,7 @@ fn enabling_the_lead_by_reload_imports_into_missing_configured_instructions() {
     // Start normally instead of waiting for the existing autostart sweep after a reload. The sweep
     // can win the race and this start is then refused; either way the lead must come up live with
     // the imported prompt, which `seen_prompt` waits for.
-    hub.cli(&["lead", "start"]);
+    hub.cli(&["chat", "start"]);
     assert_import(&seen_prompt(&hub));
     assert_originals(&hub);
     assert!(hub.stop().success());

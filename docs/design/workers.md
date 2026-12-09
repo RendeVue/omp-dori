@@ -421,9 +421,9 @@ there reads as missing, as `stat` does not tell the reason.
 
 | Verb | Where | Does |
 | --- | --- | --- |
-| `cataly worker add user@host[:port] [--name N] [--tailscale] [--host-key SHA256:…] [--repo ORIGIN]… [--lanes N]` | Hub | First run: key and `init` line. With `--host-key`: pin, connect, verify, write config, reload the hub |
+| `cataly worker add user@host[:port] [--name N] [--tailscale] [--host-key SHA256:…] [--repo ORIGIN]… [--work N]` | Hub | First run: key and `init` line. With `--host-key`: pin, connect, verify, write config, reload the hub |
 | `cataly worker init --hub-key '…' [--from IPs] [--host-key-file F] [--remove]` | Worker | Write or remove the forced-command line; check `omp`, `git`, bridge link; print the fingerprint and the hub command |
-| `cataly worker list [--json]` | Hub | Name, destination, state, version, compatibility, lanes in use/max, last seen |
+| `cataly status workers [--json]` | Hub | Name, destination, state, version, compatibility, lanes in use/max, last seen |
 | `cataly worker doctor [NAME]` | Hub | Connect; check pin, marker, protocols, OMP probe, provider login, `git ls-remote` per repo, disk; `tailscale ip` when set |
 | `cataly worker remove NAME` | Hub | Refused while lanes live; `forget` on the worker if reachable, else print the line to delete; drop key and config, and the pin only if no other worker uses it |
 | `cataly worker update [NAME]` | Hub | The worker's (or every worker's) own `cataly update --tag v<hub> --no-restart` over `exec`, applied by a reconnect once it is idle; incompatible and package installs are named for a manual update (2.8) |

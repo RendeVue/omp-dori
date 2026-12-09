@@ -15,7 +15,7 @@ pub(crate) struct Spec {
     pub(crate) summary: &'static str,
 }
 
-pub(crate) const COMMANDS: [Spec; 48] = [
+pub(crate) const COMMANDS: [Spec; 42] = [
     Spec {
         path: &["work", "interrupt"],
         args: &["key"],
@@ -199,48 +199,6 @@ pub(crate) const COMMANDS: [Spec; 48] = [
         flags: &["--json"],
         values: &[],
         summary: "list the pull requests followed",
-    },
-    Spec {
-        path: &["pr", "follow"],
-        args: &["pr"],
-        flags: &["--json"],
-        values: &["--job"],
-        summary: "0.2.10 spelling, kept for this version: follow a pull request (ask Cataly instead)",
-    },
-    Spec {
-        path: &["pr", "unfollow"],
-        args: &["pr"],
-        flags: &["--json"],
-        values: &["--job"],
-        summary: "0.2.10 spelling, kept for this version: stop following a pull request",
-    },
-    Spec {
-        path: &["job", "enable"],
-        args: &["name"],
-        flags: &["--json", "--ack"],
-        values: &[],
-        summary: "0.2.10 spelling, kept for this version: resume a held job (ask Cataly instead)",
-    },
-    Spec {
-        path: &["job", "disable"],
-        args: &["name"],
-        flags: &["--json"],
-        values: &[],
-        summary: "0.2.10 spelling, kept for this version: put a job on hold (ask Cataly instead)",
-    },
-    Spec {
-        path: &["voice", "restart"],
-        args: &[],
-        flags: &["--json"],
-        values: &[],
-        summary: "0.2.10 spelling, kept for this version: lift a voice hold and start voice again",
-    },
-    Spec {
-        path: &["limits"],
-        args: &[],
-        flags: &["--json", "--refresh"],
-        values: &[],
-        summary: "0.2.10 spelling, kept for this version: runs `omp usage`, which replaced it",
     },
     Spec {
         path: &["chat", "start"],
@@ -434,99 +392,29 @@ pub(crate) enum Invocation {
     Help(Option<&'static Spec>),
 }
 
-/// 0.2.10 commands that are now `status` areas, kept for one version with a warning.
-const STATUS_SPELLINGS: [(&[&str], &str); 10] = [
-    (&["lane", "list"], "work"),
-    (&["lane", "board"], "work"),
-    (&["lane", "status"], "work"),
-    (&["job", "list"], "jobs"),
-    (&["stats"], "stats"),
-    (&["discord", "status"], "discord"),
-    (&["telegram", "status"], "telegram"),
-    (&["slack", "status"], "slack"),
-    (&["voice", "status"], "voice"),
-    (&["worker", "list"], "workers"),
-];
-
-/// 0.2.10 commands kept for one version, and what replaces each.
-const RETIRING: [(&[&str], &str); 6] = [
-    (&["pr", "follow"], "ask Cataly to follow the pull request"),
-    (&["pr", "unfollow"], "ask Cataly to stop following it"),
-    (&["job", "enable"], "ask Cataly to resume the job"),
-    (&["job", "disable"], "ask Cataly to hold the job"),
-    (&["voice", "restart"], "ask Cataly to restart voice"),
-    (&["limits"], "use `omp usage`"),
-];
-
-/// A 0.2.10 `status` spelling as the `status` command it now is, said once on `warn`.
-fn status_spelling(words: &[String], warn: &mut impl FnMut(String)) -> Option<Vec<String>> {
-    let (old, area) = STATUS_SPELLINGS
-        .iter()
-        .find(|(old, _)| old.len() <= words.len() && old.iter().zip(words).all(|(o, w)| o == w))?;
-    deprecated(
-        warn,
-        &format!("cataly {}", old.join(" ")),
-        &format!("cataly status {area}"),
-    );
-    let mut now = vec!["status".to_string(), (*area).to_string()];
-    now.extend(words.iter().skip(old.len()).cloned());
-    Some(now)
-}
-
-fn command(
-    first: &str,
-    words: &[String],
-    warn: &mut impl FnMut(String),
-) -> Result<&'static Spec, String> {
-    let command = match first {
-        "lead" => "chat",
-        "lane" => "work",
-        other => other,
-    };
+fn command(first: &str, words: &[String]) -> Result<&'static Spec, String> {
     let tail = words.iter().skip(1);
-    let spec = COMMANDS
+    COMMANDS
         .iter()
         .filter(|c| {
             c.path.len() <= words.len()
-                && c.path.first() == Some(&command)
+                && c.path.first() == Some(&first)
                 && c.path.iter().skip(1).zip(tail.clone()).all(|(p, w)| p == w)
         })
         .max_by_key(|c| c.path.len())
         .ok_or_else(|| {
             let typed: Vec<&str> = words.iter().take(2).map(String::as_str).collect();
             format!("unknown command '{}'; see cataly --help", typed.join(" "))
-        })?;
-    if let Some((old, instead)) = RETIRING.iter().find(|(path, _)| *path == spec.path) {
-        warn(format!(
-            "warning: `cataly {}` is deprecated and supported for one version; {instead} instead",
-            old.join(" ")
-        ));
-    }
-    if command != first {
-        let typed: Vec<&str> = words
-            .iter()
-            .take(spec.path.len())
-            .map(String::as_str)
-            .collect();
-        deprecated(
-            warn,
-            &format!("cataly {}", typed.join(" ")),
-            &format!("cataly {}", spec.path.join(" ")),
-        );
-    }
-    Ok(spec)
+        })
 }
 
-/// Parses the words after the program name, reporting 0.2.10 spellings and aliases via `warn`
-/// before dispatch; the error is the one-line refusal.
-pub(crate) fn parse(words: &[String], mut warn: impl FnMut(String)) -> Result<Invocation, String> {
-    let respelled = status_spelling(words, &mut warn);
-    let words = respelled.as_deref().unwrap_or(words);
+/// Parses the words after the program name; the error is the one-line refusal.
+pub(crate) fn parse(words: &[String]) -> Result<Invocation, String> {
     let first = match words.first().map(String::as_str) {
         None | Some("help" | "--help" | "-h") => return Ok(Invocation::Help(None)),
         Some(first) => first,
     };
-    let spec = command(first, words, &mut warn)?;
+    let spec = command(first, words)?;
     let mut parsed = Parsed {
         spec,
         args: Vec::new(),
@@ -539,16 +427,7 @@ pub(crate) fn parse(words: &[String], mut warn: impl FnMut(String)) -> Result<In
         if word == "--help" || word == "-h" {
             return Ok(Invocation::Help(Some(spec)));
         }
-        let flag = match (spec.path, word) {
-            (["setup"], "--lead-model") => "--model",
-            (["setup"], "--lead-cwd") => "--cwd",
-            (["worker", "add"], "--lanes") => "--work",
-            _ => word,
-        };
-        if flag != word {
-            deprecated(&mut warn, word, flag);
-        }
-        if let Some(name) = spec.values.iter().find(|v| **v == flag) {
+        if let Some(name) = spec.values.iter().find(|v| **v == word) {
             let value = rest.next().ok_or_else(|| format!("{word} needs a value"))?;
             if value.trim().is_empty() {
                 return Err(format!("{word} needs a non-empty value"));
@@ -568,23 +447,7 @@ pub(crate) fn parse(words: &[String], mut warn: impl FnMut(String)) -> Result<In
                     spec.args.get(parsed.args.len()).unwrap_or(&"argument")
                 ));
             }
-            let argument = if parsed.is(&["status"]) && parsed.args.is_empty() {
-                match word {
-                    "lead" => "chat",
-                    "lanes" => "work",
-                    _ => word,
-                }
-            } else {
-                word
-            };
-            if argument != word {
-                deprecated(
-                    &mut warn,
-                    &format!("cataly status {word}"),
-                    &format!("cataly status {argument}"),
-                );
-            }
-            parsed.args.push(argument.to_string());
+            parsed.args.push(word.to_string());
         } else {
             return Err(format!(
                 "unexpected argument '{word}' for '{}'",
@@ -600,12 +463,6 @@ pub(crate) fn parse(words: &[String], mut warn: impl FnMut(String)) -> Result<In
         return Err(format!("'{}' needs <{missing}>", spec.path.join(" ")));
     }
     Ok(Invocation::Run(parsed))
-}
-
-fn deprecated(warn: &mut impl FnMut(String), old: &str, new: &str) {
-    warn(format!(
-        "warning: `{old}` is deprecated and supported for one version; use `{new}` instead"
-    ));
 }
 
 fn synopsis(spec: &Spec) -> String {
@@ -653,10 +510,6 @@ pub(crate) fn usage_saying(spec: &Spec, summary: &str) -> String {
 mod tests {
     use super::*;
 
-    fn parse(words: &[String]) -> Result<Invocation, String> {
-        super::parse(words, |_| {})
-    }
-
     fn words(s: &[&str]) -> Vec<String> {
         s.iter().map(|w| (*w).to_string()).collect()
     }
@@ -679,89 +532,13 @@ mod tests {
     }
 
     #[test]
-    fn renamed_inputs_share_canonical_dispatch_without_rewriting_values() {
-        for (legacy, canonical) in [
-            (
-                &["lead", "send", "lane", "--request-id", "lead"][..],
-                &["chat", "send", "lane", "--request-id", "lead"][..],
-            ),
-            (
-                &["lane", "interrupt", "lead", "--revision", "8"],
-                &["work", "interrupt", "lead", "--revision", "8"],
-            ),
-            (
-                &[
-                    "lane",
-                    "answer",
-                    "work-key",
-                    "dialog",
-                    r#"{"value":"Deny"}"#,
-                ],
-                &[
-                    "work",
-                    "answer",
-                    "work-key",
-                    "dialog",
-                    r#"{"value":"Deny"}"#,
-                ],
-            ),
-            (&["status", "lead"], &["status", "chat"]),
-            (
-                &["status", "--dialog", "lanes", "lanes", "lead"],
-                &["status", "--dialog", "lanes", "work", "lead"],
-            ),
-            (
-                &["setup", "--lead-model", "--lead-cwd"],
-                &["setup", "--model", "--lead-cwd"],
-            ),
-            (
-                &["setup", "--lead-cwd", "/srv/work"],
-                &["setup", "--cwd", "/srv/work"],
-            ),
-            (
-                &["worker", "add", "a@b", "--lanes", "3"],
-                &["worker", "add", "a@b", "--work", "3"],
-            ),
-        ] {
-            let mut warnings = Vec::new();
-            let Invocation::Run(old) =
-                super::parse(&words(legacy), |warning| warnings.push(warning)).unwrap()
-            else {
-                panic!("expected to run {legacy:?}");
-            };
-            assert_eq!(warnings.len(), 1, "{legacy:?}: {warnings:?}");
-            let Invocation::Run(new) =
-                super::parse(&words(canonical), |warning| panic!("{warning}")).unwrap()
-            else {
-                panic!("expected to run {canonical:?}");
-            };
-            assert_eq!(old.spec.path, new.spec.path);
-            assert_eq!(old.args, new.args);
-            assert_eq!(old.values, new.values);
-        }
-    }
-
-    #[test]
-    fn old_and_new_spellings_cannot_set_the_same_option_twice() {
-        let err = parse(&words(&[
-            "setup",
-            "--model",
-            "fake/a",
-            "--lead-model",
-            "fake/b",
-        ]))
-        .unwrap_err();
-        assert_eq!(err, "--lead-model given twice");
-    }
-
-    #[test]
     fn value_flags_take_the_next_word_verbatim() {
         let p = run(&["config", "check", "--file", "--help"]);
         assert_eq!(p.value("--file"), Some("--help"));
         let p = run(&["events", "--after", "-5"]);
         assert_eq!(p.value("--after"), Some("-5"));
-        let p = run(&["setup", "--model", "--lead-cwd"]);
-        assert_eq!(p.value("--model"), Some("--lead-cwd"));
+        let p = run(&["setup", "--model", "--cwd"]);
+        assert_eq!(p.value("--model"), Some("--cwd"));
     }
 
     #[test]
@@ -797,61 +574,5 @@ mod tests {
             Invocation::Run(_) => panic!("help expected"),
         }
         assert!(usage(None).contains("config check"));
-    }
-
-    /// A 0.2.10 command still runs for one version: a `status` spelling as that `status` area
-    /// with its own arguments, a retiring verb as itself; each says once what replaces it.
-    #[test]
-    fn old_spellings_run_with_one_warning() {
-        for (old, now, area) in [
-            (
-                &["lane", "list", "--all", "--json"][..],
-                &["--all", "--json"][..],
-                "work",
-            ),
-            (&["lane", "status", "w-1"][..], &[][..], "work"),
-            (
-                &["discord", "status", "--json"][..],
-                &["--json"][..],
-                "discord",
-            ),
-            (&["job", "list"][..], &[][..], "jobs"),
-            (&["worker", "list"][..], &[][..], "workers"),
-        ] {
-            let mut said = Vec::new();
-            let Invocation::Run(p) = super::parse(&words(old), |w| said.push(w)).unwrap() else {
-                panic!("{old:?}")
-            };
-            assert!(p.is(&["status"]) && p.args[0] == area, "{old:?}: {p:?}");
-            assert!(now.iter().all(|f| p.flag(f)), "{old:?}: {p:?}");
-            assert_eq!(said.len(), 1, "{old:?}");
-            assert!(
-                said[0].contains(&format!("use `cataly status {area}` instead")),
-                "{said:?}"
-            );
-        }
-        let mut said = Vec::new();
-        let Invocation::Run(p) =
-            super::parse(&words(&["lane", "board", "w-1"]), |w| said.push(w)).unwrap()
-        else {
-            panic!()
-        };
-        assert_eq!(p.args, ["work", "w-1"]);
-        for (old, instead) in [
-            (&["job", "enable", "nightly", "--ack"][..], "resume the job"),
-            (&["pr", "follow", "o/r#1"][..], "follow the pull request"),
-            (&["limits", "--json"][..], "`omp usage`"),
-        ] {
-            let mut said = Vec::new();
-            let Invocation::Run(p) = super::parse(&words(old), |w| said.push(w)).unwrap() else {
-                panic!("{old:?}")
-            };
-            assert_eq!(p.spec.path, &old[..p.spec.path.len()], "{old:?}");
-            assert_eq!(said.len(), 1, "{old:?}");
-            assert!(said[0].contains(instead), "{said:?}");
-        }
-        let mut said = Vec::new();
-        super::parse(&words(&["status", "work"]), |w| said.push(w)).unwrap();
-        assert!(said.is_empty(), "{said:?}");
     }
 }

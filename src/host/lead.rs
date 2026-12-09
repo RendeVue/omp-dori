@@ -94,7 +94,7 @@ pub(crate) enum Phase {
     Asleep,
 }
 
-/// `cataly lead status`.
+/// `cataly chat status`.
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct View {
     pub(crate) phase: Phase,
@@ -121,7 +121,7 @@ pub(crate) struct View {
     /// What the model check at binding found, while the lead keeps working (O11).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) model_check: Option<String>,
-    /// The target, startup and recovery evidence as `cataly lead status` prints it.
+    /// The target, startup and recovery evidence as `cataly chat status` prints it.
     pub(crate) startup: Vec<String>,
 }
 
@@ -181,7 +181,7 @@ impl View {
         };
         if let Some(f) = &self.attempt.failed {
             // What happened, in plain words; its stage, outcome, cleanup and raw detail are in
-            // `cataly lead status --json`.
+            // `cataly chat status --json`.
             let (what, _) = f.cause.text(language);
             let ago = ago(f.at_ms);
             lines.push(match language {
@@ -203,7 +203,7 @@ impl View {
     }
 }
 
-/// The start attempt evidence `cataly lead status` and `cataly health` show.
+/// The start attempt evidence `cataly chat status` and `cataly health` show.
 #[derive(Clone, Debug, Default, Serialize)]
 pub(crate) struct Attempt {
     /// When the attempt starting now began (ms); `None` while none starts.
@@ -375,7 +375,7 @@ pub(crate) fn plan(
     let Some(runtime) = RuntimeKind::from_name(&row.runtime) else {
         return Plan::Refuse(format!(
             "lead session {id} was started on the runtime '{}', which this Cataly does not run; \
-             start a fresh lead with `cataly lead start --fresh`",
+             start a fresh lead with `cataly chat start --fresh`",
             row.runtime
         ));
     };
@@ -946,7 +946,7 @@ impl<R: Runtime> Lead<R> {
     }
 
     /// Under the start lock; `again` is the session an already scheduled restart resumes. `owner`
-    /// is the owner's own `lead start`, which confirms an ambiguous anchor (see [`Self::target`]).
+    /// is the owner's own `chat start`, which confirms an ambiguous anchor (see [`Self::target`]).
     async fn launch(
         self: &Arc<Self>,
         fresh: bool,
@@ -1106,7 +1106,7 @@ impl<R: Runtime> Lead<R> {
             return Err(reason);
         }
         if !fresh && selected.intent != "resume" {
-            let reason = "a fresh lead attempt did not bind; the old conversation is retained and held. Choose `cataly lead start --fresh` to retry fresh or `cataly lead start` to resume old".to_string();
+            let reason = "a fresh lead attempt did not bind; the old conversation is retained and held. Choose `cataly chat start --fresh` to retry fresh or `cataly chat start` to resume old".to_string();
             self.set_phase(Phase::Held, Some(reason.clone()));
             return Err(reason);
         }
@@ -1565,7 +1565,7 @@ impl<R: Runtime> Lead<R> {
         let next = match planned {
             Some((delay, _)) => format!("restarting in {} s", delay.as_secs()),
             None => format!(
-                "more than {RESTART_LIMIT} restarts within 10 minutes, held until `cataly lead start`"
+                "more than {RESTART_LIMIT} restarts within 10 minutes, held until `cataly chat start`"
             ),
         };
         let reason = format!("{why}; {next}");
@@ -2389,7 +2389,7 @@ impl<R: Runtime> Lead<R> {
 mod tests {
     use super::*;
 
-    /// Plain `cataly lead status` says how the last attempt ended in the owner's language, with
+    /// Plain `cataly chat status` says how the last attempt ended in the owner's language, with
     /// the same plain cause as the hold texts; the raw detail stays in `--json`.
     #[test]
     fn the_last_attempt_line_is_plain_in_the_owner_language() {

@@ -8,6 +8,11 @@ pub(crate) const REQUEST_MAX: usize = 700;
 /// Longest piece of a reply or partial status offered at once, in UTF-8 bytes.
 pub(crate) const PIECE_MAX: usize = 500;
 
+/// The first 160 characters of an error, as much as a failure's reason carries of it.
+pub(crate) fn short(s: &str) -> String {
+    s.chars().take(160).collect()
+}
+
 /// A note: control characters other than newline become spaces; at most 1800 characters; empty is
 /// refused.
 #[must_use]

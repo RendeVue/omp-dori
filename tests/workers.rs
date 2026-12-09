@@ -301,7 +301,7 @@ fn enrol_check_refuse_and_remove() {
         "dev@box",
         "--host-key",
         &fingerprint,
-        "--lanes",
+        "--work",
         "2",
         "--repo",
         "git@github.com:vntrevx/cataly-core.git",
@@ -1179,7 +1179,7 @@ fn bridge_key(root: &Path, session: &Value) -> String {
 /// The lead's bridge, reconnected with its fake bridge's key, and its session.
 fn lead_bridge(hub: &TestHub) -> (Bridge, Value) {
     let live = hub.until(WAIT, || {
-        let v = hub.json(&["lead", "status", "--json"]);
+        let v = hub.json(&["chat", "status", "--json"]);
         (v["phase"] == "live").then(|| v["session"].clone())
     });
     let session = live["session_id"].clone();
@@ -1794,7 +1794,7 @@ fn worker_bridge_reaches_only_its_own_lanes(mixed: bool) {
     assert_eq!(through_hub["role"], "none", "{through_hub}");
     // The lead's session identity gets nothing through a worker.
     let lead_status = hub.until(WAIT, || {
-        let v = hub.json(&["lead", "status", "--json"]);
+        let v = hub.json(&["chat", "status", "--json"]);
         (v["phase"] == "live").then(|| v["session"].clone())
     });
     let lead = lead_status["session_id"].clone();
@@ -1834,7 +1834,7 @@ fn worker_bridge_reaches_only_its_own_lanes(mixed: bool) {
 fn mixed_runtime_unknown_worker_and_worker_cap_are_enforced() {
     let (mut hub, repo) = mixed_lane_hub();
     let w = WorkerBox::new(&hub, "box", 22);
-    let hub_id = enrol(&hub, &w, "dev@box", &["--lanes", "1"]);
+    let hub_id = enrol(&hub, &w, "dev@box", &["--work", "1"]);
     start(&mut hub);
     let open = |key: &str, worker: &str| {
         json!({
@@ -1954,7 +1954,7 @@ fn model_picker_uses_omp_settings_from_the_chosen_host() {
     });
     assert_eq!(lane(&hub, "open", &open).unwrap()["outcome"], "started");
     hub.until(WAIT, || {
-        (hub.json(&["lead", "status", "--json"])["phase"] == "live"
+        (hub.json(&["chat", "status", "--json"])["phase"] == "live"
             && hub.json(&["status", "discord", "--json"])["healthy"] == true)
             .then_some(())
     });

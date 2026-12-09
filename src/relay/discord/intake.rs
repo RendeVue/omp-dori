@@ -15,8 +15,9 @@ use tokio::sync::{Notify, broadcast, watch};
 use super::gateway::{self, Gateway, Handler, WsUrl};
 use super::questions::Cards;
 use super::tap::{DISPATCHES, Seen, Tap};
+use super::threadless::Threadless;
 use super::types::{self, Gate};
-use super::{DONE, Rest, RestError, SEEN, SEEN_BEFORE, Snowflake, nonce};
+use super::{DONE, Rest, RestError, SEEN, Snowflake, nonce};
 use crate::config::{Config, DiscordSettings, Language};
 use crate::host::lead::{Events, Lead};
 use crate::host::{Runtime, SessionEvent, Status};
@@ -77,16 +78,11 @@ pub(crate) struct DiscordRelay {
     pub(crate) checks: Checks,
     /// `[discord] follow_threads`: only then may an answer go into a thread started from its request.
     pub(crate) follow_threads: bool,
-    /// Read for when a request's seen mark was recorded.
-    pub(crate) store: Store,
-    /// Seen marks recorded before this time were 0.2.10's 👀, taken off with the ⏳.
-    pub(crate) eyes_until_ms: i64,
+    /// The requests the Gateway alone proves threadless: for those the lookup reads nothing.
+    pub(crate) threadless: Arc<Threadless>,
     /// The owner's language for the note naming files left out of a post (DESIGN 12.2 A19).
     pub(crate) language: crate::config::Language,
 }
-
-/// The meta key holding when a hub first marked requests with ⏳ rather than 0.2.10's 👀.
-const HOURGLASS_SINCE: &str = "discord_hourglass_since_ms";
 
 fn id(text: &str) -> Result<Snowflake, String> {
     Snowflake::parse(text).ok_or_else(|| format!("'{text}' is not a Discord ID"))
@@ -129,6 +125,9 @@ impl Relay for DiscordRelay {
         let (Ok(channel), Ok(message)) = (id(room), id(source)) else {
             return Ok(None);
         };
+        if self.threadless.none_started(message) {
+            return Ok(None);
+        }
         let lookup = self.rest.started_thread(channel, message);
         match tokio::time::timeout(LOOKUP_TIMEOUT, lookup).await {
             Ok(Ok(thread)) => Ok(thread.map(|t| t.to_string())),
@@ -183,8 +182,7 @@ impl Relay for DiscordRelay {
             .map_err(|e| e.to_string())
     }
 
-    /// Add ✅ before removing ⏳ so the request always has a mark. A request 0.2.10 marked loses its
-    /// 👀 too.
+    /// Add ✅ before removing ⏳ so the request always has a mark.
     async fn done(&self, room: &str, message: &str) -> Result<(), String> {
         let (channel, message_id) = (id(room)?, id(message)?);
         self.rest
@@ -198,18 +196,6 @@ impl Relay for DiscordRelay {
             .unreact(channel, message_id, SEEN)
             .await
             .map_err(|e| format!("the seen mark was not removed: {e}"))?;
-        let (room, message, until) = (room.to_string(), message.to_string(), self.eyes_until_ms);
-        let eyes = self
-            .store
-            .read(move |r| r.read_marked_before(NAME, &room, &message, until))
-            .await
-            .map_err(|e| e.to_string())?;
-        if eyes {
-            self.rest
-                .unreact(channel, message_id, SEEN_BEFORE)
-                .await
-                .map_err(|e| format!("0.2.10's seen mark was not removed: {e}"))?;
-        }
         Ok(())
     }
 
@@ -438,6 +424,8 @@ pub(crate) struct Intake<T: Runtime> {
     gateway_url: WsUrl,
     token_intents: (String, u64),
     scope: Mutex<Scope>,
+    /// What the Gateway showed of live requests and threads, shared with the relay's lookup.
+    threadless: Arc<Threadless>,
     /// Serializes owner admission and clearing the durable catch-up flag.
     admission: tokio::sync::Mutex<()>,
     pub(super) wake: Notify,
@@ -474,27 +462,6 @@ fn str_field<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key).and_then(Value::as_str)
 }
 
-/// When a hub first marked requests with ⏳, written on that first start and kept: a request whose
-/// seen mark was recorded before it carries 0.2.10's 👀.
-async fn hourglass_since(store: &Store) -> Result<i64, String> {
-    let kept = store
-        .read(|r| r.meta(HOURGLASS_SINCE))
-        .await
-        .map_err(|e| e.to_string())?;
-    if let Some(ms) = kept.and_then(|v| v.parse().ok()) {
-        return Ok(ms);
-    }
-    let now = now_ms();
-    store
-        .lead(crate::store::lead::LeadWrite::Meta {
-            key: HOURGLASS_SINCE.into(),
-            value: now.to_string(),
-        })
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(now)
-}
-
 impl<T: Runtime> Intake<T> {
     /// Start-up checks (DISC-IN req. 1-3, 5, 11; DISC-OUT req. 85) and the first-run baseline.
     async fn start(
@@ -523,7 +490,6 @@ impl<T: Runtime> Intake<T> {
                 "intake state belongs to bot {account} and owner {was}; `cataly discord reset` starts afresh"
             )));
         }
-        let eyes_until_ms = hourglass_since(&env.store).await.map_err(Stop::Retry)?;
         let (scope, unreadable) = listed(&rest, &settings.channels).await?;
         let gateway_url = if settings.api_base.is_some() {
             let url = rest
@@ -535,14 +501,14 @@ impl<T: Runtime> Intake<T> {
             WsUrl::parse("wss://gateway.discord.gg").map_err(Stop::Fatal)?
         };
         let token = rest.token().to_string();
+        let threadless = Arc::new(Threadless::default());
         let pipeline = Arc::new(Pipeline::new(
             Arc::new(DiscordRelay {
                 rest: Arc::clone(&rest),
                 bot,
                 checks: config.outgoing.clone(),
                 follow_threads: settings.follow_threads,
-                store: env.store.clone(),
-                eyes_until_ms,
+                threadless: Arc::clone(&threadless),
                 language: config.hub.language,
             }),
             crate::relay::pipeline::Parts {
@@ -581,6 +547,7 @@ impl<T: Runtime> Intake<T> {
             shared: Arc::clone(shared),
             gateway_url,
             scope: Mutex::new(scope),
+            threadless,
             admission: tokio::sync::Mutex::new(()),
             wake: Notify::new(),
             started_ms: now_ms(),
@@ -893,7 +860,7 @@ impl<T: Runtime> Intake<T> {
     }
 
     async fn on_event(self: &Arc<Self>, event: &SessionEvent) {
-        self.pipeline.on_event(event);
+        self.pipeline.core.on_event(event);
         match event {
             SessionEvent::TurnStarted => {
                 self.turn_running.store(true, Ordering::Release);
@@ -959,7 +926,7 @@ impl<T: Runtime> Intake<T> {
         if self.typing_wait() != Some(Duration::ZERO) {
             return;
         }
-        let Some((room, message)) = self.pipeline.typing_room().await else {
+        let Some((room, message)) = self.pipeline.core.typing_room().await else {
             return;
         };
         // A pending lookup wakes the handling round as soon as its destination is known.
@@ -986,13 +953,19 @@ impl<T: Runtime> Intake<T> {
         if !followed {
             return Some(room);
         }
-        if let Some(known) = self.pipeline.known_answer_room(&room, &message) {
+        if let Some(known) = self.pipeline.core.known_answer_room(&room, &message) {
             return Some(known);
         }
         let intake = Arc::clone(self);
         tokio::spawn(async move {
             // A failure is logged and counted by the pipeline; only success wakes immediately.
-            if intake.pipeline.answer_room(&room, &message).await.is_ok() {
+            if intake
+                .pipeline
+                .core
+                .answer_room(&room, &message)
+                .await
+                .is_ok()
+            {
                 intake.wake.notify_one();
             }
         });
@@ -1268,8 +1241,9 @@ impl<T: Runtime> Intake<T> {
 
     /// Queues an owner message or passes anything else (DISC-IN req. 12-14, 22, 24). `read_at` is a
     /// live message's frame read time, `None` for one found by a catch-up read. A queued message
-    /// wakes the round from the pipeline ([`Pipeline::arrive`]). False stops history on an
-    /// owner message that could not be queued; later passes must not overtake it.
+    /// wakes the round from the pipeline ([`Core::arrive`](crate::relay::pipeline::Core::arrive)).
+    /// False stops history on an owner message that could not be queued; later passes must not
+    /// overtake it.
     async fn take(
         &self,
         raw: &Value,
@@ -1329,7 +1303,12 @@ impl<T: Runtime> Intake<T> {
                     parent: parent.map(|p| p.to_string()),
                     raw: raw.to_string(),
                 };
-                match self.pipeline.arrive(arrival, read_at, &self.wake).await {
+                match self
+                    .pipeline
+                    .core
+                    .arrive(arrival, read_at, &self.wake)
+                    .await
+                {
                     Ok(Arrived::Full) => {
                         // Renew even an existing fence: an in-progress read cannot finish it.
                         self.scope().fence(room, parent);
@@ -1349,9 +1328,9 @@ impl<T: Runtime> Intake<T> {
     }
 
     /// A live message (DISC-IN req. 22): scope, gate, then the durable queue, which the hand-off
-    /// may overlap (decision 15, [`Pipeline::arrive`]).
+    /// may overlap (decision 15, [`Core::arrive`](crate::relay::pipeline::Core::arrive)).
     async fn arrive(&self, raw: Value, read_at: Instant) {
-        let Some((_, channel)) = types::ids(&raw) else {
+        let Some((message, channel)) = types::ids(&raw) else {
             return;
         };
         let room = self.scope().room(channel);
@@ -1363,6 +1342,10 @@ impl<T: Runtime> Intake<T> {
                 None => return,
             },
         };
+        // Its own MESSAGE_CREATE: any thread started from it is shown from here on.
+        if parent.is_none() && types::gate(&raw, self.owner) == Gate::Owner {
+            self.threadless.request(message);
+        }
         self.take(&raw, channel, parent, Some(read_at)).await;
         self.shared.set(|h| h.last_event_ms = Some(now_ms()));
     }
@@ -1454,12 +1437,16 @@ impl<T: Runtime> Intake<T> {
     async fn drain(self: &Arc<Self>) -> Result<(), String> {
         let me = Arc::clone(self);
         self.pipeline
+            .core
             .drain(move |row| {
                 let me = Arc::clone(&me);
                 async move {
                     if !me.in_scope(&row) {
                         log::info("queued message left scope; dropped", &[("room", &row.room)]);
-                        me.pipeline.finish(&row.room, &row.message, None).await?;
+                        me.pipeline
+                            .core
+                            .finish(&row.room, &row.message, None)
+                            .await?;
                         return Ok(Step::Done);
                     }
                     me.handle(&row).await
@@ -1484,7 +1471,7 @@ impl<T: Runtime> Intake<T> {
 
     async fn handle(self: &Arc<Self>, row: &QueueRow) -> Result<Step, String> {
         // A live arrival still committing: the next round hands it off with its read time.
-        let Ok(read_at) = self.pipeline.read_at(&row.room, &row.message) else {
+        let Ok(read_at) = self.pipeline.core.read_at(&row.room, &row.message) else {
             return Ok(Step::Deferred);
         };
         let inbound = match self.pipeline.relay.normalise(row) {
@@ -1494,16 +1481,19 @@ impl<T: Runtime> Intake<T> {
                     "owner message unreadable; skipped",
                     &[("message", &row.message), ("fault", &fault)],
                 );
-                self.pipeline.finish(&row.room, &row.message, None).await?;
+                self.pipeline
+                    .core
+                    .finish(&row.room, &row.message, None)
+                    .await?;
                 return Ok(Step::Done);
             }
         };
-        if let Some(step) = self.pipeline.resume(row, &inbound, read_at).await? {
+        if let Some(step) = self.pipeline.core.resume(row, &inbound, read_at).await? {
             return Ok(step);
         }
         // An answer to an open question goes there first (DISC-IN req. 40; DISC-OUT req. 71).
         if self.answer_by_text(row, &inbound).await {
-            self.pipeline.taken(row).await?;
+            self.pipeline.core.taken(row).await?;
             return Ok(Step::Done);
         }
         let previous = self
@@ -1515,8 +1505,12 @@ impl<T: Runtime> Intake<T> {
             .and_then(|v| v.parse::<i64>().ok());
         let away = crate::jobs::duration_ms(self.settings().away);
         // A stop word is no return: it would wake Cataly with a digest right after stopping it.
-        let stop_word = self.pipeline.stop_word(&inbound);
-        let step = self.pipeline.hand_off(row, &inbound, read_at, None).await;
+        let stop_word = self.pipeline.core.stop_word(&inbound);
+        let step = self
+            .pipeline
+            .core
+            .hand_off(row, &inbound, read_at, None)
+            .await;
         if let Some(previous) = previous
             && !stop_word
             && now_ms() - previous >= away
@@ -1590,6 +1584,7 @@ async fn listed(
 
 impl<T: Runtime> Handler for Arc<Intake<T>> {
     async fn established(&self, resumed: bool) {
+        self.threadless.established(resumed);
         *self
             .established
             .lock()
@@ -1613,6 +1608,7 @@ impl<T: Runtime> Handler for Arc<Intake<T>> {
     }
 
     async fn dispatch(&self, kind: &str, data: Value, read_at: Instant) {
+        self.threadless.dispatch(kind, &data);
         match kind {
             "MESSAGE_CREATE" => self.arrive(data, read_at).await,
             "THREAD_CREATE" | "THREAD_UPDATE" | "THREAD_DELETE" => {
@@ -1635,6 +1631,9 @@ impl<T: Runtime> Handler for Arc<Intake<T>> {
     }
 
     fn link(&self, down: Option<&str>) {
+        if down.is_some() {
+            self.threadless.down();
+        }
         if let (Some(tap), Some(_)) = (self.active_tap(), down) {
             (tap.seen)(Seen::Down);
         }
@@ -1648,6 +1647,10 @@ impl<T: Runtime> Handler for Arc<Intake<T>> {
             }
             None => h.state = "connected".into(),
         });
+    }
+
+    fn pulse(&self, answered: bool) {
+        self.threadless.pulse(answered);
     }
 }
 

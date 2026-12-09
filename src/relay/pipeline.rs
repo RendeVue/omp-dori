@@ -266,9 +266,23 @@ struct LaterTurns {
     refused: Option<(String, usize)>,
 }
 
-/// The pipeline of one relay.
+/// The pipeline of one relay: the posting of an answer's parts, which calls the relay itself, and
+/// everything else in [`Core`].
 pub(crate) struct Pipeline<R: Relay, T: Runtime> {
     pub(crate) relay: Arc<R>,
+    pub(crate) core: Arc<Core<T>>,
+}
+
+/// The part of a relay's pipeline that does not depend on the relay's type: the relay's facts are
+/// values here and its calls go through [`super::AnyRelay`], so this is built once for every relay.
+pub(crate) struct Core<T: Runtime> {
+    relay: Arc<dyn super::AnyRelay>,
+    /// [`Relay::NAME`].
+    name: &'static str,
+    /// [`Relay::LIVE_ONCE`].
+    live_once: bool,
+    /// [`Relay::POSITION_DEDUPE`].
+    position_dedupe: bool,
     store: Store,
     lead: Arc<Lead<T>>,
     /// The owning lane of a thread takes its owner messages (DISC-IN-14).
@@ -326,8 +340,12 @@ pub(crate) struct Parts<T: Runtime> {
 
 impl<R: Relay, T: Runtime> Pipeline<R, T> {
     pub(crate) fn new(relay: Arc<R>, parts: Parts<T>, shared: &Shared) -> Self {
-        Self {
-            relay,
+        let any: Arc<dyn super::AnyRelay> = Arc::<R>::clone(&relay);
+        let core = Core {
+            relay: any,
+            name: R::NAME,
+            live_once: R::LIVE_ONCE,
+            position_dedupe: R::POSITION_DEDUPE,
             store: parts.store,
             lead: parts.lead,
             lanes: parts.lanes,
@@ -351,9 +369,482 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
             stored: Mutex::default(),
             stop: parts.stop,
             tries: Arc::clone(&shared.tries),
+        };
+        Self {
+            relay,
+            core: Arc::new(core),
         }
     }
 
+    /// Reads finished answers from the lead's session file and posts them (DISC-OUT req. 21-28),
+    /// and after each answer the final text of every later turn OMP started by itself.
+    /// `turn_over` is true when the lead's last turn ended and nothing started since, which the
+    /// idle readback may not show yet ([`Core::store_answers`]).
+    pub(crate) async fn answers(self: &Arc<Self>, turn_over: bool) -> Result<(), String> {
+        match self.core.store_answers(turn_over).await? {
+            Some(restart_results) => self.post_answers(&restart_results).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Posts the answers being posted, one delivery at a time in request order (DISC-OUT req. 28).
+    async fn post_answers(self: &Arc<Self>, restart_results: &[HandoffRow]) -> Result<(), String> {
+        let (posting, restart_sources) = self.core.posting(restart_results).await?;
+        for h in posting.iter().filter(|h| h.answer == "posting") {
+            if !self.post_parts(h, &h.message, true).await? {
+                break;
+            }
+        }
+        for (h, source) in restart_results.iter().zip(&restart_sources) {
+            if !self.post_parts(h, source, true).await? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes the answers the lead gave with its tool and tells it each outcome (DISC-OUT req. 21).
+    pub(crate) async fn lead_answers(self: &Arc<Self>, shared: &super::intake::Shared) {
+        for a in shared.take_answers() {
+            let outcome = self.lead_answer(&a).await;
+            // The lead stopped waiting (its call timed out): the outcome is only logged.
+            if let Err(Err(why) | Ok(why)) = a.done.send(outcome) {
+                log::info(
+                    "answer outcome not read by Cataly",
+                    &[("message", &a.message), ("outcome", &why)],
+                );
+            }
+        }
+    }
+
+    /// The lead's answer to the owner message `message` in `room`, posted where its auto answer
+    /// would go (or in `to`). The first is stored in the outbox like an auto answer, so it is posted
+    /// once, in parts, and settles the owed reply; a later one is a follow-up posted at once. Named
+    /// `files` go as one more part after the text: the line naming them (EVR req. 68). With an
+    /// `occurrence` (a timer's), the answer is a follow-up of its own: the same text under another
+    /// occurrence posts again, under the same one it is a repeat.
+    async fn lead_answer(self: &Arc<Self>, answer: &LeadAnswer) -> Result<String, String> {
+        let (room, message) = (answer.room.as_str(), answer.message.as_str());
+        let tag = tag(R::NAME, room, message);
+        // A message in doubt may have reached the lead, which was told of it: it may answer.
+        let h = self
+            .core
+            .handoff(room, message)
+            .await?
+            .filter(|h| {
+                h.target == inbox::LEAD
+                    && matches!(h.state.as_str(), "handed" | "delivered" | "in_doubt")
+            })
+            .ok_or_else(|| format!("{tag} is not an owner message handed to Cataly"))?;
+        // Masked before it is split, stored or compared, as an automatic answer is.
+        let masked = secrets::mask(&answer.text);
+        let text: &str = &masked;
+        let mut parts = self.relay.parts(text)?;
+        let files = (!answer.files.is_empty()).then(|| {
+            parts.push(secrets::mask(&crate::lanes::attach::caption(&answer.files)).into_owned());
+            serde_json::to_string(&answer.files).unwrap_or_default()
+        });
+        let named = answer.to.as_deref();
+        let to = named.filter(|t| *t != room);
+        // A refused post never moves to the request's room on such a relay (Slack), so a room
+        // the bot cannot post in would hold its answers for good: none is taken.
+        if to.is_some() && !R::REFUSED_FALLBACK {
+            return Err(format!(
+                "room: an answer on {} goes only where the request is; nothing posted",
+                R::NAME
+            ));
+        }
+        if h.answer == "dropped" {
+            return Err(format!("{tag} was deleted: nothing posted"));
+        }
+        // An answer with its own occurrence is always a follow-up, kept under that occurrence: the
+        // first call posts it, any later one with the same occurrence is its repeat, whatever its
+        // text (never the request's reply, which a plain answer gives).
+        let occurrence = answer.occurrence.is_some();
+        if !occurrence && !answer.restart_result && h.answer == "waiting" {
+            return self.first_answer(h, parts, text, to, files).await;
+        }
+        if occurrence && h.answer == "posting" {
+            return Err(format!(
+                "the answer to {tag} is still being posted: call again for a follow-up once it is out"
+            ));
+        }
+        // The answer's own parts: a later turn's (#313, with `answers = "final"`) follow them under
+        // the same source and are no part of the answer a repeat is compared with.
+        let first: Vec<PartRow> = self
+            .core
+            .parts_of(room, message)
+            .await?
+            .into_iter()
+            .filter(|p| p.turn == 0)
+            .collect();
+        if occurrence {
+            return self.follow_up(h, &first, &parts, text, answer, files).await;
+        }
+        if answer.restart_result {
+            let allowed = self
+                .core
+                .restart_result_allowed(&h.room, &h.message)
+                .await?;
+            if !allowed {
+                return Err(format!("{tag} has no dispatched restart follow-up"));
+            }
+            return self.follow_up(h, &first, &parts, text, answer, files).await;
+        }
+        // An owed reply let go with nothing posted (DISC-OUT req. 21): a late answer is still the
+        // reply, and settles the request as posted.
+        if h.answer == "abandoned" && first.is_empty() {
+            return self.first_answer(h, parts, text, to, files).await;
+        }
+        // The same answer again (a retry after a timeout) posts nothing new, and only where it
+        // went.
+        if !first.is_empty()
+            && first.iter().map(|p| &p.text).eq(parts.iter())
+            && first.last().and_then(|p| p.files.as_ref()) == files.as_ref()
+        {
+            if let Some(named) = named {
+                let went = match last_tried(&first) {
+                    Some(part) => placed(part, room).map(str::to_string),
+                    None => self.core.answer_went(&h, &first).await.map_err(|why| {
+                        format!(
+                            "where the answer to {tag} went cannot be read now ({why}): try again"
+                        )
+                    })?,
+                };
+                same_room(&tag, named, went.as_deref().unwrap_or(room))?;
+            }
+            return if first.iter().all(|p| p.state == "confirmed") {
+                Ok(format!(
+                    "this answer to {tag} is already posted: nothing posted again"
+                ))
+            } else if h.answer == "posting" {
+                Ok(format!(
+                    "this answer to {tag} is already stored and still being posted by itself"
+                ))
+            } else {
+                Err(format!(
+                    "this answer to {tag} may already be posted, in part or whole (its outcome was uncertain): check the room before posting it again; nothing posted again"
+                ))
+            };
+        }
+        // Nothing goes ahead of the answer's remaining parts.
+        if h.answer == "posting" {
+            return Err(format!(
+                "the answer to {tag} is still being posted: call again for a follow-up once it is out"
+            ));
+        }
+        self.follow_up(h, &first, &parts, text, answer, files).await
+    }
+
+    /// The first answer: stored in the outbox and posted now, so the owed reply is settled before
+    /// the lead's turn goes on; what is not posted now is retried like an auto answer.
+    async fn first_answer(
+        self: &Arc<Self>,
+        h: HandoffRow,
+        parts: Vec<String>,
+        text: &str,
+        to: Option<&str>,
+        files: Option<String>,
+    ) -> Result<String, String> {
+        let count = parts.len();
+        let posting = self
+            .core
+            .store_first_answer(h, parts, text, to, files)
+            .await?;
+        self.post_parts(&posting, &posting.message, true).await?;
+        self.core.first_answer_outcome(&posting, count).await
+    }
+
+    /// A later answer: stored as its own outbox entry ([`Core::store_follow_up`]) and posted now.
+    /// A room that refuses the bot as such sends it to the request's room (DISC-OUT req. 21a).
+    async fn follow_up(
+        self: &Arc<Self>,
+        h: HandoffRow,
+        first: &[PartRow],
+        parts: &[String],
+        text: &str,
+        answer: &LeadAnswer,
+        files: Option<String>,
+    ) -> Result<String, String> {
+        // An occurrence's follow-up (a timer's) answers no request: it neither marks the message
+        // answered nor settles one let go.
+        let answers = answer.occurrence.is_none();
+        let abandoned = h.answer == "abandoned";
+        let stored = self
+            .core
+            .store_follow_up(h, first, parts, text, answer, files)
+            .await?;
+        let (posting, source) = match stored {
+            FollowUp::Stored(posting, source) => (posting, source),
+            FollowUp::Posted(said) => return Ok(said),
+        };
+        self.post_parts(&posting, &source, answers).await?;
+        self.core
+            .follow_up_outcome(&posting, &source, abandoned && answers)
+            .await
+    }
+
+    /// Posts `part` in `room`, with the files it carries (EVR req. 68).
+    async fn send(&self, room: &str, reply_to: Option<&str>, part: &PartRow) -> PartOutcome {
+        match &part.files {
+            Some(files) => {
+                let paths: Vec<String> = serde_json::from_str(files).unwrap_or_default();
+                self.relay
+                    .post_files(room, &part.text, &part.nonce, &paths)
+                    .await
+            }
+            None => {
+                self.relay
+                    .post(room, reply_to, &part.text, &part.nonce)
+                    .await
+            }
+        }
+    }
+
+    /// Posts one part where the answer goes: in the room bound to the request without a reply, else
+    /// in the request's room with the first part (or the first part moved there, after a note
+    /// pointing back to where the answer began) as the reply. A later turn's part is never a reply.
+    async fn post_part(
+        &self,
+        h: &HandoffRow,
+        source: &str,
+        part: &PartRow,
+        target: &mut Target,
+    ) -> Result<PartOutcome, String> {
+        let duplicate_safe = R::REPEATABLE
+            && part.attempted_ms.is_some_and(|at| {
+                (0..crate::relay::discord::NONCE_RETRY_MS).contains(&(now_ms() - at))
+            });
+        if part.uncertain && !crate::sys::retry_once(part.retry_done, duplicate_safe) {
+            return Ok(PartOutcome::Uncertain("earlier attempt is in doubt".into()));
+        }
+        loop {
+            // A try the exit would cut leaves its part in doubt for no reason; one under way
+            // finishes, and the rest waits for the next start.
+            if *self.core.stop.borrow() {
+                return Ok(PartOutcome::Rejected("the hub is stopping".into()));
+            }
+            let moved = target.room.is_none() && target.moved_from.is_some();
+            if moved && !target.noted {
+                self.core.post_moved_note(h, source, target).await;
+            }
+            let (room, reply_to) = target.room.as_deref().map_or_else(
+                || {
+                    let reply = part.turn == 0 && (part.idx == 0 || moved);
+                    (h.room.as_str(), reply.then_some(h.message.as_str()))
+                },
+                |room| (room, None),
+            );
+            let state = |uncertain| Self::part_state(h, source, part, room, uncertain);
+            // Commit before the external effect. A crash at any later point keeps this pin.
+            self.core
+                .store
+                .relay(state(true))
+                .await
+                .map_err(|e| e.to_string())?;
+            let posting = Instant::now();
+            let outcome = self.send(room, reply_to, part).await;
+            if matches!(outcome, PartOutcome::Posted { .. }) {
+                self.core.answer_latency.post.record(posting.elapsed());
+            }
+            if !part.uncertain
+                && matches!(
+                    outcome,
+                    PartOutcome::Rejected(_) | PartOutcome::Closed(_) | PartOutcome::SourceGone
+                )
+            {
+                self.core
+                    .store
+                    .relay(state(false))
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+            let bound = target.room.is_some();
+            match outcome {
+                PartOutcome::Closed(why) | PartOutcome::Rejected(why) if part.uncertain => {
+                    return Ok(PartOutcome::Uncertain(format!(
+                        "earlier attempt in {room} remains in doubt: {why}"
+                    )));
+                }
+                PartOutcome::SourceGone if part.uncertain => {
+                    return Ok(PartOutcome::Uncertain(
+                        "the source is gone but the earlier attempt remains in doubt".into(),
+                    ));
+                }
+                // The room bound to the request takes no posts at all (gone, locked, no access):
+                // this part and the rest go to the request's room, this part as the reply.
+                PartOutcome::Closed(why) if bound => {
+                    log::warn(
+                        "answer room closed; the rest of the answer goes to the request's room",
+                        &[
+                            ("message", &h.message),
+                            ("part", &part.idx),
+                            ("reason", &why),
+                        ],
+                    );
+                    let from = target.room.take().filter(|_| part.idx > 0);
+                    *target = Target {
+                        room: None,
+                        moved_from: from,
+                        noted: false,
+                    };
+                    self.core.set_target(source, target);
+                }
+                // Nothing was created there and nothing is in doubt: the first part goes as the
+                // linked reply in the request's room after all, with the same nonce.
+                PartOutcome::Rejected(why) if bound && part.idx == 0 && R::REFUSED_FALLBACK => {
+                    log::warn(
+                        "answer room refused the answer; replying in the request's room",
+                        &[("message", &h.message), ("reason", &why)],
+                    );
+                    *target = Target::default();
+                    self.core.set_target(source, target);
+                }
+                PartOutcome::Posted { id, linked } => {
+                    // In the room bound to the request the first part answers it as a linked
+                    // reply would (DISC-OUT req. 25, 33).
+                    let linked = linked || (bound && part.idx == 0);
+                    if !bound && target.moved_from.is_some() {
+                        target.moved_from = None;
+                        self.core.set_target(source, target);
+                    }
+                    return Ok(PartOutcome::Posted { id, linked });
+                }
+                other => return Ok(other),
+            }
+        }
+    }
+
+    /// The pin of `part` in `destination` before its try: committed before the external effect, so
+    /// a crash at any later point keeps it (`uncertain` while the try runs).
+    fn part_state(
+        h: &HandoffRow,
+        source: &str,
+        part: &PartRow,
+        destination: &str,
+        uncertain: bool,
+    ) -> RelayWrite {
+        RelayWrite::PartState {
+            relay: R::NAME.into(),
+            room: h.room.clone(),
+            source: source.to_string(),
+            idx: part.idx,
+            destination: destination.to_string(),
+            uncertain,
+        }
+    }
+
+    /// Posts the pending parts of one answer to `h` in order: the answer itself (`source` is its
+    /// message) or a follow-up (its own source); `false` when it stopped on a failure. The
+    /// answer's last part confirmed adds the done mark, when it `answers` the request (a timer
+    /// occurrence's follow-up does not).
+    async fn post_parts(
+        self: &Arc<Self>,
+        h: &HandoffRow,
+        source: &str,
+        answers: bool,
+    ) -> Result<bool, String> {
+        let parts = self.core.parts_of(&h.room, source).await?;
+        if !parts.iter().any(|p| p.state == "pending") {
+            return Ok(true);
+        }
+        let mut target = match self.core.target(h, source, &parts).await {
+            Ok(target) => target,
+            Err(why) => {
+                if self.core.first_stuck(source) {
+                    log::warn(
+                        "where the answer goes is not known yet; retrying",
+                        &[("message", &h.message), ("reason", &why)],
+                    );
+                }
+                return Ok(false);
+            }
+        };
+        let mut unresolved = parts
+            .iter()
+            .any(|p| p.turn == 0 && p.uncertain && p.state == "dropped");
+        for part in parts.iter().filter(|p| p.state == "pending") {
+            // The hub's stop waits for this try and the store of its outcome.
+            let _try = self.core.tries.read().await;
+            match self.post_part(h, source, part, &mut target).await? {
+                PartOutcome::Posted { id, linked } => {
+                    self.core
+                        .store
+                        .relay(RelayWrite::PartDone {
+                            relay: R::NAME.into(),
+                            room: h.room.clone(),
+                            source: source.to_string(),
+                            idx: part.idx,
+                            remote: id,
+                            linked,
+                        })
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    self.core.first_part_stored(source, part);
+                    if answers
+                        && !source.ends_with(RESTART_RESULT_SUFFIX)
+                        && !unresolved
+                        && answered(&parts, part.idx)
+                    {
+                        self.core.mark_done(&h.room, &h.message);
+                    }
+                }
+                PartOutcome::SourceGone => {
+                    log::info(
+                        "answer dropped: its request was deleted",
+                        &[("message", &h.message)],
+                    );
+                    self.core
+                        .store
+                        .relay(RelayWrite::Answer {
+                            relay: R::NAME.into(),
+                            room: h.room.clone(),
+                            message: source.to_string(),
+                            answer: "dropped".into(),
+                        })
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    return Ok(true);
+                }
+                PartOutcome::Uncertain(why) if part.uncertain || !R::REPEATABLE => {
+                    // No safe replay, or the one durable retry already ended without a receipt.
+                    log::warn(
+                        "answer part uncertain; not posted again",
+                        &[
+                            ("relay", &R::NAME),
+                            ("message", &h.message),
+                            ("part", &part.idx),
+                            ("reason", &why),
+                        ],
+                    );
+                    self.core.record_uncertain_answer(h, source).await?;
+                    unresolved |= part.turn == 0;
+                    if source != h.message {
+                        return Ok(true);
+                    }
+                }
+                PartOutcome::Rejected(why)
+                | PartOutcome::Closed(why)
+                | PartOutcome::Uncertain(why) => {
+                    if self.core.first_stuck(source) {
+                        log::warn(
+                            "answer part not posted; retrying with the same nonce",
+                            &[
+                                ("message", &h.message),
+                                ("part", &part.idx),
+                                ("reason", &why),
+                            ],
+                        );
+                    }
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+}
+
+impl<T: Runtime> Core<T> {
     fn live(&self) -> MutexGuard<'_, LiveMessages> {
         self.live.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -391,10 +882,10 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                 .map(|_| key.clone()),
         };
         let early = match arriving.key {
-            Some(_) if R::LIVE_ONCE && !Self::commit_first() => {
-                let (r, m, bytes) = (room.clone(), message.clone(), raw.len());
+            Some(_) if self.live_once && !Self::commit_first() => {
+                let (name, r, m, bytes) = (self.name, room.clone(), message.clone(), raw.len());
                 self.store
-                    .read(move |reads| reads.arrives_at_once(R::NAME, &r, &m, seq, bytes))
+                    .read(move |reads| reads.arrives_at_once(name, &r, &m, seq, bytes))
                     .await
                     .ok()
                     .flatten()
@@ -411,8 +902,8 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
             created_ms: now_ms(),
         });
         let write = RelayWrite::Arrive {
-            relay: R::NAME.into(),
-            position_dedupe: R::POSITION_DEDUPE,
+            relay: self.name.into(),
+            position_dedupe: self.position_dedupe,
             room,
             message,
             seq,
@@ -489,27 +980,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         F: FnMut(QueueRow) -> Fut,
         Fut: Future<Output = Result<Step, String>>,
     {
-        let queued = self.live().queued();
-        let (keys, positions) = self
-            .store
-            .read(|r| Ok((r.queue_keys(R::NAME)?, r.positions(R::NAME)?)))
-            .await
-            .map_err(|e| e.to_string())?;
-        let committing = {
-            let mut live = self.live();
-            live.prune(&queued, &keys);
-            live.early_rows(&keys)
-        };
-        let mut round: Vec<RoundItem> = keys.into_iter().map(RoundItem::Stored).collect();
-        if !committing.is_empty() {
-            round.extend(committing.into_iter().map(RoundItem::Early));
-            round.sort_by_key(RoundItem::seq);
-        }
-        let mut blocked: HashSet<String> = positions
-            .into_iter()
-            .filter(|p| p.held.is_some())
-            .map(|p| p.room)
-            .collect();
+        let (round, mut blocked) = self.round().await?;
         for item in round {
             if blocked.contains(item.room()) {
                 continue;
@@ -517,11 +988,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
             let row = match item {
                 RoundItem::Early(row) => row,
                 RoundItem::Stored(QueueKey { room, message, .. }) => {
-                    let found = self
-                        .store
-                        .read(move |r| r.queue_row(R::NAME, &room, &message))
-                        .await
-                        .map_err(|e| e.to_string())?;
+                    let found = self.queue_row(room, message).await?;
                     let Some(row) = found else {
                         continue;
                     };
@@ -537,13 +1004,50 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                 Err(e) => {
                     log::warn(
                         "hand-off not made",
-                        &[("relay", &R::NAME), ("room", &room), ("error", &e)],
+                        &[("relay", &self.name), ("room", &room), ("error", &e)],
                     );
                     blocked.insert(room);
                 }
             }
         }
         Ok(())
+    }
+
+    /// The messages of a round in queue order, the live ones whose arrival still commits among
+    /// them, and the rooms held now. A queued live message no longer in the queue is forgotten.
+    async fn round(&self) -> Result<(Vec<RoundItem>, HashSet<String>), String> {
+        let name = self.name;
+        let queued = self.live().queued();
+        let (keys, positions) = self
+            .store
+            .read(move |r| Ok((r.queue_keys(name)?, r.positions(name)?)))
+            .await
+            .map_err(|e| e.to_string())?;
+        let committing = {
+            let mut live = self.live();
+            live.prune(&queued, &keys);
+            live.early_rows(&keys)
+        };
+        let mut round: Vec<RoundItem> = keys.into_iter().map(RoundItem::Stored).collect();
+        if !committing.is_empty() {
+            round.extend(committing.into_iter().map(RoundItem::Early));
+            round.sort_by_key(RoundItem::seq);
+        }
+        let blocked: HashSet<String> = positions
+            .into_iter()
+            .filter(|p| p.held.is_some())
+            .map(|p| p.room)
+            .collect();
+        Ok((round, blocked))
+    }
+
+    /// The queue item of `message` in `room`; `None` when it left the queue.
+    async fn queue_row(&self, room: String, message: String) -> Result<Option<QueueRow>, String> {
+        let name = self.name;
+        self.store
+            .read(move |r| r.queue_row(name, &room, &message))
+            .await
+            .map_err(|e| e.to_string())
     }
 
     /// A queued message whose hand-off exists: its receipt is read again, it is finished, or it is
@@ -554,13 +1058,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         inbound: &Inbound,
         read_at: Option<Instant>,
     ) -> Result<Option<Step>, String> {
-        let found = {
-            let (room, message) = (row.room.clone(), row.message.clone());
-            self.store
-                .read(move |r| r.handoff(R::NAME, &room, &message))
-                .await
-                .map_err(|e| e.to_string())?
-        };
+        let found = self.handoff(&row.room, &row.message).await?;
         Ok(Some(match found {
             Some(h) if h.state == "handed" => self.recheck(row, &h, inbound).await?,
             Some(h) if h.state == "delivered" => {
@@ -573,39 +1071,35 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         }))
     }
 
-    /// The tag that names a request in the envelope and the session file.
-    pub(crate) fn tag(room: &str, message: &str) -> String {
-        format!("[{} {room}/{message}]", R::NAME)
+    fn prefix(&self) -> String {
+        format!("[{} ", self.name)
     }
 
-    fn prefix() -> String {
-        format!("[{} ", R::NAME)
-    }
-
-    fn request_id(room: &str, message: &str) -> String {
-        format!("{}:{room}:{message}", R::NAME)
+    fn request_id(&self, room: &str, message: &str) -> String {
+        format!("{}:{room}:{message}", self.name)
     }
 
     /// The envelope with the optional context lines (DISC-IN req. 53-58).
     async fn text_for(&self, inbound: &Inbound) -> String {
         let settings = self.config.borrow().context.clone();
-        let mut text = Self::envelope(inbound);
+        let mut text = envelope(self.name, inbound);
         let mut extra = Vec::new();
         if settings.facts {
             extra.push(
                 self.context
-                    .facts_line(&*self.relay, &settings, inbound)
+                    .facts_line(&*self.relay, self.name, &settings, inbound)
                     .await,
             );
         }
         if settings.lookup && context::refers_back(&inbound.text) {
-            let (space, since) = (
+            let (name, space, since) = (
+                self.name,
                 context::space(inbound).to_string(),
                 now_ms() - settings.lookup_days * 86_400_000,
             );
             let rows = self
                 .store
-                .read(move |r| r.recall(R::NAME, &space, since, context::RANKED_ROWS))
+                .read(move |r| r.recall(name, &space, since, context::RANKED_ROWS))
                 .await;
             match rows {
                 Ok(rows) => {
@@ -631,14 +1125,14 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         if !settings.lookup {
             return;
         }
-        let room_key = room.to_string();
+        let (name, room_key) = (self.name, room.to_string());
         let space = self
             .store
-            .read(move |r| r.recall_space(R::NAME, &room_key))
+            .read(move |r| r.recall_space(name, &room_key))
             .await
             .unwrap_or_else(|_| room.to_string());
         let write = RelayWrite::Recall {
-            relay: R::NAME.into(),
+            relay: self.name.into(),
             space,
             who: who.into(),
             conversation: room.into(),
@@ -651,31 +1145,6 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         }
     }
 
-    /// The text the lead receives (DISC-IN req. 35-38): the tag and the owner's authenticated
-    /// origin, data lines the owner did not write, attachments, then the owner's own words quoted.
-    pub(crate) fn envelope(inbound: &Inbound) -> String {
-        let mut text = format!(
-            "{}{} (authenticated), room {}",
-            Self::tag(&inbound.room, &inbound.message),
-            transcript::REQUEST_FROM_OWNER,
-            inbound.room
-        );
-        if let Some(parent) = &inbound.parent {
-            let _ = write!(text, " (a thread of {parent})");
-        }
-        for line in &inbound.data {
-            text.push_str("\n[data] ");
-            text.push_str(line);
-        }
-        for line in &inbound.attachments {
-            text.push_str("\n[file] ");
-            text.push_str(line);
-        }
-        text.push_str("\nThe owner wrote:\n");
-        text.push_str(&super::discord::types::quote(&inbound.text));
-        text
-    }
-
     /// Writes an oversized text to a private file and says where it is.
     fn spill(&self, inbound: &Inbound, text: String) -> String {
         if text.len() <= SPILL_BYTES {
@@ -683,9 +1152,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         }
         let path = self.spill_dir.join(format!(
             "{}-{}-{}.txt",
-            R::NAME,
-            inbound.room,
-            inbound.message
+            self.name, inbound.room, inbound.message
         ));
         let written = crate::sys::fs::ensure_private_dir(&self.spill_dir)
             .and_then(|()| crate::sys::fs::write_atomic(&path, text.as_bytes()));
@@ -693,7 +1160,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
             Ok(()) => format!(
                 "{} request from the owner (authenticated), room {}\nThe message is {} bytes; read it \
                  from {}",
-                Self::tag(&inbound.room, &inbound.message),
+                tag(self.name, &inbound.room, &inbound.message),
                 inbound.room,
                 text.len(),
                 path.display()
@@ -720,8 +1187,8 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
             let marked = me
                 .store
                 .read({
-                    let (room, message) = (room.clone(), message.clone());
-                    move |r| r.read_marked(R::NAME, &room, &message)
+                    let (name, room, message) = (me.name, room.clone(), message.clone());
+                    move |r| r.read_marked(name, &room, &message)
                 })
                 .await
                 .unwrap_or(false);
@@ -731,7 +1198,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
             match me.relay.seen(&room, &message).await {
                 Ok(()) => {
                     let write = RelayWrite::ReadMark {
-                        relay: R::NAME.into(),
+                        relay: me.name.into(),
                         room,
                         message,
                     };
@@ -741,7 +1208,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                 }
                 Err(e) => {
                     if !me.seen_failed.swap(true, Ordering::AcqRel) {
-                        log::warn("seen mark failed", &[("relay", &R::NAME), ("error", &e)]);
+                        log::warn("seen mark failed", &[("relay", &me.name), ("error", &e)]);
                     }
                 }
             }
@@ -767,9 +1234,9 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
             let (room, message) = &key;
             let mark = done_mark(message);
             let marked = {
-                let (room, mark) = (room.clone(), mark.clone());
+                let (name, room, mark) = (me.name, room.clone(), mark.clone());
                 me.store
-                    .read(move |r| r.read_marked(R::NAME, &room, &mark))
+                    .read(move |r| r.read_marked(name, &room, &mark))
                     .await
                     .unwrap_or(false)
             };
@@ -780,10 +1247,10 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                 if let Err(e) = me.relay.done(room, message).await
                     && !me.done_failed.swap(true, Ordering::AcqRel)
                 {
-                    log::warn("done mark failed", &[("relay", &R::NAME), ("error", &e)]);
+                    log::warn("done mark failed", &[("relay", &me.name), ("error", &e)]);
                 }
                 let write = RelayWrite::ReadMark {
-                    relay: R::NAME.into(),
+                    relay: me.name.into(),
                     room: room.clone(),
                     message: mark,
                 };
@@ -810,7 +1277,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
     ) -> Result<(), String> {
         self.store
             .relay(RelayWrite::Finish {
-                relay: R::NAME.into(),
+                relay: self.name.into(),
                 room: room.into(),
                 message: message.into(),
                 state: state.map(str::to_string),
@@ -858,7 +1325,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         let mut text = self.spill(inbound, self.text_for(inbound).await);
         self.remember(&inbound.room, &inbound.message, "owner", &inbound.text)
             .await;
-        let request_id = Self::request_id(&row.room, &row.message);
+        let request_id = self.request_id(&row.room, &row.message);
         let owed: String = {
             let mut units = 0;
             inbound
@@ -872,7 +1339,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         };
         // A thread one open lane names goes to that lane; two claimants hold the room (DISC-IN
         // req. 41-42). Lanes never answer the owner, so no reply is owed for it (OPC-57).
-        let mut route = self.lanes.route(R::NAME, &row.room).await;
+        let mut route = self.lanes.route(self.name, &row.room).await;
         // With `[lead] lane_threads = "lead"` the lead takes a lane's thread too, told whose it is
         // (or which lanes claim it), and passes the lane its part with `lane.send`.
         if self.config.borrow().lead_takes_lane_threads()
@@ -885,7 +1352,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         }
         let lane = route.and_then(Result::ok);
         let handed = RelayWrite::Handed {
-            relay: R::NAME.into(),
+            relay: self.name.into(),
             room: row.room.clone(),
             message: row.message.clone(),
             seq: row.seq,
@@ -942,12 +1409,12 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         read_at: Option<Instant>,
     ) -> Result<Step, String> {
         let taken = RelayWrite::Handed {
-            relay: R::NAME.into(),
+            relay: self.name.into(),
             room: row.room.clone(),
             message: row.message.clone(),
             seq: row.seq,
             target: STOP_TARGET.into(),
-            request_id: Self::request_id(&row.room, &row.message),
+            request_id: self.request_id(&row.room, &row.message),
             digest: inbox::digest("relay", &inbound.stable),
             owed: None,
         };
@@ -964,7 +1431,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         let sent = self.relay.sent_ms(row).map(|sent| sent.min(had_ms));
         let aim = match sent.filter(|_| stop::fresh(sent, now)) {
             None => Aim::None(None, Refusal::Late),
-            Some(sent) => match self.lanes.owner(R::NAME, &row.room).await {
+            Some(sent) => match self.lanes.owner(self.name, &row.room).await {
                 Err(why) => Aim::None(
                     None,
                     Refusal::Session(format!("this room's work session could not be read: {why}")),
@@ -995,7 +1462,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
             log::info(
                 "stop word",
                 &[
-                    ("relay", &R::NAME),
+                    ("relay", &me.name),
                     ("room", &room),
                     ("work", &what.as_deref().unwrap_or("Cataly")),
                     (
@@ -1013,7 +1480,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                 Err(why) => {
                     log::warn(
                         "stop reply refused",
-                        &[("relay", &R::NAME), ("error", &why)],
+                        &[("relay", &me.name), ("error", &why)],
                     );
                     return;
                 }
@@ -1024,7 +1491,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                 PartOutcome::Posted { .. } | PartOutcome::SourceGone => {}
                 outcome => log::warn(
                     "stop reply not posted",
-                    &[("relay", &R::NAME), ("outcome", &format!("{outcome:?}"))],
+                    &[("relay", &me.name), ("outcome", &format!("{outcome:?}"))],
                 ),
             }
         });
@@ -1086,7 +1553,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
             let _ = write!(
                 text,
                 "\n{}\n{}",
-                transcript::tool_request(R::NAME, &id),
+                transcript::tool_request(self.name, &id),
                 transcript::TOOL_REQUEST_NAME
             );
         }
@@ -1116,7 +1583,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                     self.mark_seen(&row.room, &row.message);
                     self.store
                         .relay(RelayWrite::Doubt {
-                            relay: R::NAME.into(),
+                            relay: self.name.into(),
                             room: row.room.clone(),
                             message: row.message.clone(),
                             state: "in_doubt".into(),
@@ -1297,7 +1764,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
             let mut text = format!(
                 "[in-doubt delivery] The owner's message {} may or may not have reached {target} \
                  ({reason}). It is not resent; later messages from room {} still come on.",
-                Self::tag(&row.room, &row.message),
+                tag(self.name, &row.room, &row.message),
                 row.room
             );
             if target == inbox::LEAD {
@@ -1330,7 +1797,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         log::warn(
             "relay hand-off in doubt; not sent again",
             &[
-                ("relay", &R::NAME),
+                ("relay", &self.name),
                 ("room", &room),
                 ("message", &message),
                 ("reason", &reason),
@@ -1354,12 +1821,12 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                 "[in-doubt delivery] The owner's message {} may or may not have reached you \
                  ({reason}). It is not handed to you again as a request; later messages from room \
                  {room} still come to you.{} It read:\n{text}",
-                Self::tag(room, message),
+                tag(self.name, room, message),
                 inbox::no_reply(self.lead.tool_answers())
             ),
             urgent: true,
             owner: false,
-            identity: Some(inbox::in_doubt_identity(&Self::request_id(room, message))),
+            identity: Some(inbox::in_doubt_identity(&self.request_id(room, message))),
             request_id: None,
         };
         self.lead
@@ -1375,7 +1842,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         let why = format!("message {message}: {reason}");
         self.store
             .relay(RelayWrite::Doubt {
-                relay: R::NAME.into(),
+                relay: self.name.into(),
                 room: room.into(),
                 message: message.into(),
                 state: "failed".into(),
@@ -1385,11 +1852,11 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
             .map_err(|e| e.to_string())?;
         log::warn(
             "relay room held",
-            &[("relay", &R::NAME), ("room", &room), ("reason", &why)],
+            &[("relay", &self.name), ("room", &room), ("reason", &why)],
         );
         (self.events)(
-            Emit::new(EventKind::RelayHeld, Severity::Warning, true, R::NAME)
-                .with("relay", R::NAME)
+            Emit::new(EventKind::RelayHeld, Severity::Warning, true, self.name)
+                .with("relay", self.name)
                 .with("room", room)
                 .with("reason", &why),
         );
@@ -1397,11 +1864,11 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         let note = match language {
             crate::config::Language::Korean => format!(
                 "이 메시지는 전달되지 않았습니다({reason}). 이 방은 보류 중입니다. `cataly {} status`로 확인하세요.",
-                R::NAME
+                self.name
             ),
             crate::config::Language::English => format!(
                 "This message was not handed on ({reason}). This room is held; check `cataly {} status`.",
-                R::NAME
+                self.name
             ),
         };
         let nonce = self.relay.nonce(room, message, 9_999);
@@ -1437,24 +1904,30 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
 
     /// The room and message of the newest request whose answer is still being written, for typing.
     pub(crate) async fn typing_room(&self) -> Option<(String, String)> {
-        let open = self.store.read(|r| r.answers_open(R::NAME)).await.ok()?;
+        let name = self.name;
+        let open = self.store.read(move |r| r.answers_open(name)).await.ok()?;
         open.into_iter()
             .rev()
             .find(|h| h.answer == "waiting")
             .map(|h| (h.room, h.message))
     }
 
-    /// Reads finished answers from the lead's session file and posts them (DISC-OUT req. 21-28),
-    /// and after each answer the final text of every later turn OMP started by itself.
-    /// `turn_over` is true when the lead's last turn ended and nothing started since, which the
-    /// idle readback may not show yet. The first call of a run adds the done marks that a stop
-    /// left owed on answers posted within the owed window.
-    pub(crate) async fn answers(self: &Arc<Self>, turn_over: bool) -> Result<(), String> {
+    /// Reads finished answers from the lead's session file and stores them for posting, and after
+    /// each answer the final text of every later turn OMP started by itself: the restart results
+    /// owed to be posted after them, or `None` when no answer is open, followed or owed, so nothing
+    /// is posted. `turn_over` is true when the lead's last turn ended and nothing started since,
+    /// which the idle readback may not show yet. The first call of a run adds the done marks that
+    /// a stop left owed on answers posted within the owed window.
+    async fn store_answers(
+        self: &Arc<Self>,
+        turn_over: bool,
+    ) -> Result<Option<Vec<HandoffRow>>, String> {
+        let name = self.name;
         if !self.swept.load(Ordering::Acquire) {
             let since = now_ms() - OWED_WINDOW_MS;
             let owed = self
                 .store
-                .read(move |r| r.done_owed(R::NAME, since))
+                .read(move |r| r.done_owed(name, since))
                 .await
                 .map_err(|e| e.to_string())?;
             for h in owed {
@@ -1464,12 +1937,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         }
         let (open, restart_results) = self
             .store
-            .read(|r| {
-                Ok((
-                    r.answers_open(R::NAME)?,
-                    r.restart_results_pending(R::NAME)?,
-                ))
-            })
+            .read(move |r| Ok((r.answers_open(name)?, r.restart_results_pending(name)?)))
             .await
             .map_err(|e| e.to_string())?;
         // Lookups are kept while their request's answer is open.
@@ -1479,7 +1947,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
             .retain(|m, _| open.iter().any(|h| h.message == *m));
         let newest = self
             .store
-            .read(|r| r.answer_newest(R::NAME, inbox::LEAD))
+            .read(move |r| r.answer_newest(name, inbox::LEAD))
             .await
             .map_err(|e| e.to_string())?
             .filter(|h| self.later().ended.as_deref() != Some(h.message.as_str()));
@@ -1488,7 +1956,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                 .reply_offsets
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner) = transcript::ReplyOffsets::default();
-            return Ok(());
+            return Ok(None);
         }
         let waiting: Vec<&HandoffRow> = open
             .iter()
@@ -1515,13 +1983,13 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                     .iter()
                     .copied()
                     .chain(later.as_ref())
-                    .map(|h| Self::tag(&h.room, &h.message))
+                    .map(|h| tag(self.name, &h.room, &h.message))
                     .collect();
                 let reading = Instant::now();
                 let mut replies = transcript::read_replies(
                     file.clone(),
                     tags,
-                    Self::prefix(),
+                    self.prefix(),
                     settled,
                     Arc::clone(&self.reply_offsets),
                 )
@@ -1546,7 +2014,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                 }
             }
         }
-        self.post_answers(&restart_results).await
+        Ok(Some(restart_results))
     }
 
     /// A rollover can bind the successor before a relay reads the previous turn's final answer.
@@ -1563,10 +2031,10 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         {
             return Ok(());
         }
-        let since = now_ms() - OWED_WINDOW_MS;
+        let (name, since) = (self.name, now_ms() - OWED_WINDOW_MS);
         let files = self
             .store
-            .read(move |r| r.retired_answer_files(R::NAME, since))
+            .read(move |r| r.retired_answer_files(name, since))
             .await
             .map_err(|e| e.to_string())?;
         let mut groups: HashMap<&str, Vec<_>> = HashMap::new();
@@ -1584,10 +2052,10 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         for (file, group) in groups {
             let tags = group
                 .iter()
-                .map(|(row, _)| Self::tag(&row.room, &row.message))
+                .map(|(row, _)| tag(self.name, &row.room, &row.message))
                 .collect();
             let archived =
-                transcript::read_replies(file.into(), tags, Self::prefix(), true, Arc::default())
+                transcript::read_replies(file.into(), tags, self.prefix(), true, Arc::default())
                     .await;
             match archived {
                 Ok(archived) => {
@@ -1609,11 +2077,16 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         Ok(())
     }
 
-    /// Posts the answers being posted, one delivery at a time in request order (DISC-OUT req. 28).
-    async fn post_answers(self: &Arc<Self>, restart_results: &[HandoffRow]) -> Result<(), String> {
+    /// The answers open now, the sources of `restart_results`, and the delivery state kept only for
+    /// sources still being posted: what [`Pipeline::post_answers`] posts.
+    async fn posting(
+        &self,
+        restart_results: &[HandoffRow],
+    ) -> Result<(Vec<HandoffRow>, Vec<String>), String> {
+        let name = self.name;
         let posting = self
             .store
-            .read(|r| r.answers_open(R::NAME))
+            .read(move |r| r.answers_open(name))
             .await
             .map_err(|e| e.to_string())?;
         let restart_sources: Vec<String> = restart_results
@@ -1635,181 +2108,36 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .retain(|m, _| still.contains(m.as_str()));
-        for h in posting.iter().filter(|h| h.answer == "posting") {
-            if !self.post_parts(h, &h.message, true).await? {
-                break;
-            }
-        }
-        for (h, source) in restart_results.iter().zip(&restart_sources) {
-            if !self.post_parts(h, source, true).await? {
-                break;
-            }
-        }
-        Ok(())
-    }
-
-    /// Takes the answers the lead gave with its tool and tells it each outcome (DISC-OUT req. 21).
-    pub(crate) async fn lead_answers(self: &Arc<Self>, shared: &super::intake::Shared) {
-        for a in shared.take_answers() {
-            let outcome = self.lead_answer(&a).await;
-            // The lead stopped waiting (its call timed out): the outcome is only logged.
-            if let Err(Err(why) | Ok(why)) = a.done.send(outcome) {
-                log::info(
-                    "answer outcome not read by Cataly",
-                    &[("message", &a.message), ("outcome", &why)],
-                );
-            }
-        }
-    }
-
-    /// The lead's answer to the owner message `message` in `room`, posted where its auto answer
-    /// would go (or in `to`). The first is stored in the outbox like an auto answer, so it is posted
-    /// once, in parts, and settles the owed reply; a later one is a follow-up posted at once. Named
-    /// `files` go as one more part after the text: the line naming them (EVR req. 68). With an
-    /// `occurrence` (a timer's), the answer is a follow-up of its own: the same text under another
-    /// occurrence posts again, under the same one it is a repeat.
-    async fn lead_answer(self: &Arc<Self>, answer: &LeadAnswer) -> Result<String, String> {
-        let (room, message) = (answer.room.as_str(), answer.message.as_str());
-        let tag = Self::tag(room, message);
-        // A message in doubt may have reached the lead, which was told of it: it may answer.
-        let h = self
-            .handoff(room, message)
-            .await?
-            .filter(|h| {
-                h.target == inbox::LEAD
-                    && matches!(h.state.as_str(), "handed" | "delivered" | "in_doubt")
-            })
-            .ok_or_else(|| format!("{tag} is not an owner message handed to Cataly"))?;
-        // Masked before it is split, stored or compared, as an automatic answer is.
-        let masked = secrets::mask(&answer.text);
-        let text: &str = &masked;
-        let mut parts = self.relay.parts(text)?;
-        let files = (!answer.files.is_empty()).then(|| {
-            parts.push(secrets::mask(&crate::lanes::attach::caption(&answer.files)).into_owned());
-            serde_json::to_string(&answer.files).unwrap_or_default()
-        });
-        let named = answer.to.as_deref();
-        let to = named.filter(|t| *t != room);
-        // A refused post never moves to the request's room on such a relay (Slack), so a room
-        // the bot cannot post in would hold its answers for good: none is taken.
-        if to.is_some() && !R::REFUSED_FALLBACK {
-            return Err(format!(
-                "room: an answer on {} goes only where the request is; nothing posted",
-                R::NAME
-            ));
-        }
-        if h.answer == "dropped" {
-            return Err(format!("{tag} was deleted: nothing posted"));
-        }
-        // An answer with its own occurrence is always a follow-up, kept under that occurrence: the
-        // first call posts it, any later one with the same occurrence is its repeat, whatever its
-        // text (never the request's reply, which a plain answer gives).
-        let occurrence = answer.occurrence.is_some();
-        if !occurrence && !answer.restart_result && h.answer == "waiting" {
-            return self.first_answer(h, parts, text, to, files).await;
-        }
-        if occurrence && h.answer == "posting" {
-            return Err(format!(
-                "the answer to {tag} is still being posted: call again for a follow-up once it is out"
-            ));
-        }
-        // The answer's own parts: a later turn's (#313, with `answers = "final"`) follow them under
-        // the same source and are no part of the answer a repeat is compared with.
-        let first: Vec<PartRow> = self
-            .parts_of(room, message)
-            .await?
-            .into_iter()
-            .filter(|p| p.turn == 0)
-            .collect();
-        if occurrence {
-            return self.follow_up(h, &first, &parts, text, answer, files).await;
-        }
-        if answer.restart_result {
-            let (room, message) = (h.room.clone(), h.message.clone());
-            let allowed = self
-                .store
-                .read(move |r| r.restart_result_allowed(R::NAME, &room, &message))
-                .await
-                .map_err(|e| e.to_string())?;
-            if !allowed {
-                return Err(format!("{tag} has no dispatched restart follow-up"));
-            }
-            return self.follow_up(h, &first, &parts, text, answer, files).await;
-        }
-        // An owed reply let go with nothing posted (DISC-OUT req. 21): a late answer is still the
-        // reply, and settles the request as posted.
-        if h.answer == "abandoned" && first.is_empty() {
-            return self.first_answer(h, parts, text, to, files).await;
-        }
-        // The same answer again (a retry after a timeout) posts nothing new, and only where it
-        // went.
-        if !first.is_empty()
-            && first.iter().map(|p| &p.text).eq(parts.iter())
-            && first.last().and_then(|p| p.files.as_ref()) == files.as_ref()
-        {
-            if let Some(named) = named {
-                let went = match last_tried(&first) {
-                    Some(part) => placed(part, room).map(str::to_string),
-                    None => self.answer_went(&h, &first).await.map_err(|why| {
-                        format!(
-                            "where the answer to {tag} went cannot be read now ({why}): try again"
-                        )
-                    })?,
-                };
-                Self::same_room(&tag, named, went.as_deref().unwrap_or(room))?;
-            }
-            return if first.iter().all(|p| p.state == "confirmed") {
-                Ok(format!(
-                    "this answer to {tag} is already posted: nothing posted again"
-                ))
-            } else if h.answer == "posting" {
-                Ok(format!(
-                    "this answer to {tag} is already stored and still being posted by itself"
-                ))
-            } else {
-                Err(format!(
-                    "this answer to {tag} may already be posted, in part or whole (its outcome was uncertain): check the room before posting it again; nothing posted again"
-                ))
-            };
-        }
-        // Nothing goes ahead of the answer's remaining parts.
-        if h.answer == "posting" {
-            return Err(format!(
-                "the answer to {tag} is still being posted: call again for a follow-up once it is out"
-            ));
-        }
-        self.follow_up(h, &first, &parts, text, answer, files).await
-    }
-
-    /// `Err` when a repeated answer names a room other than the one it `went` to.
-    fn same_room(tag: &str, named: &str, went: &str) -> Result<(), String> {
-        if named == went {
-            return Ok(());
-        }
-        Err(format!(
-            "this answer to {tag} already went to {went}: repeat it naming that room, or with no room; nothing posted"
-        ))
+        Ok((posting, restart_sources))
     }
 
     async fn handoff(&self, room: &str, message: &str) -> Result<Option<HandoffRow>, String> {
-        let (room, message) = (room.to_string(), message.to_string());
+        let (name, room, message) = (self.name, room.to_string(), message.to_string());
         self.store
-            .read(move |r| r.handoff(R::NAME, &room, &message))
+            .read(move |r| r.handoff(name, &room, &message))
             .await
             .map_err(|e| e.to_string())
     }
 
-    /// The first answer: stored in the outbox and posted now, so the owed reply is settled before
-    /// the lead's turn goes on; what is not posted now is retried like an auto answer.
-    async fn first_answer(
-        self: &Arc<Self>,
+    /// Whether the request `message` in `room` has a dispatched restart follow-up.
+    async fn restart_result_allowed(&self, room: &str, message: &str) -> Result<bool, String> {
+        let (name, room, message) = (self.name, room.to_string(), message.to_string());
+        self.store
+            .read(move |r| r.restart_result_allowed(name, &room, &message))
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// The first answer stored in the outbox, so it is posted like an auto answer: `h` as it is
+    /// being posted.
+    async fn store_first_answer(
+        &self,
         h: HandoffRow,
         parts: Vec<String>,
         text: &str,
         to: Option<&str>,
         files: Option<String>,
-    ) -> Result<String, String> {
-        let tag = Self::tag(&h.room, &h.message);
+    ) -> Result<HandoffRow, String> {
         if let Some(to) = to {
             let target = Target {
                 room: Some(to.to_string()),
@@ -1817,7 +2145,6 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
             };
             self.set_target(&h.message, &target);
         }
-        let count = parts.len();
         let parts = parts
             .into_iter()
             .enumerate()
@@ -1826,7 +2153,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         self.stored_now(&h.message);
         self.store
             .relay(RelayWrite::Outbox {
-                relay: R::NAME.into(),
+                relay: self.name.into(),
                 room: h.room.clone(),
                 source: h.message.clone(),
                 parts,
@@ -1839,11 +2166,19 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         // after a failed store keeps it once.
         self.remember(&h.room, &format!("{}:answer", h.message), "lead", text)
             .await;
-        let posting = HandoffRow {
+        Ok(HandoffRow {
             answer: "posting".into(),
             ..h
-        };
-        self.post_parts(&posting, &posting.message, true).await?;
+        })
+    }
+
+    /// What came of the first answer to `posting`, `count` parts, once they were tried.
+    async fn first_answer_outcome(
+        &self,
+        posting: &HandoffRow,
+        count: usize,
+    ) -> Result<String, String> {
+        let tag = tag(self.name, &posting.room, &posting.message);
         let now = self.handoff(&posting.room, &posting.message).await?;
         match now.map(|h| h.answer).as_deref() {
             Some("posted") => Ok(format!(
@@ -1859,22 +2194,21 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         }
     }
 
-    /// A later answer: stored as its own outbox entry (the request's message and a digest of its
-    /// text) for the room the answer went to, and posted now. The same text again posts only what
-    /// is missing, also after a restart; a room that refuses the bot as such sends it to the
-    /// request's room (DISC-OUT req. 21a). With an `occurrence` (a timer's) the entry is that
-    /// occurrence's, whatever the text: another occurrence is another follow-up, the same one a
-    /// repeat.
-    async fn follow_up(
-        self: &Arc<Self>,
+    /// A later answer stored as its own outbox entry (the request's message and a digest of its
+    /// text) for the room the answer went to, unless it was stored already: the same text again
+    /// posts only what is missing, also after a restart. With an `occurrence` (a timer's) the
+    /// entry is that occurrence's, whatever the text: another occurrence is another follow-up, the
+    /// same one a repeat.
+    async fn store_follow_up(
+        &self,
         h: HandoffRow,
         first: &[PartRow],
         parts: &[String],
         text: &str,
         answer: &LeadAnswer,
         files: Option<String>,
-    ) -> Result<String, String> {
-        let tag = Self::tag(&h.room, &h.message);
+    ) -> Result<FollowUp, String> {
+        let tag = tag(self.name, &h.room, &h.message);
         let suffix = if answer.restart_result {
             RESTART_RESULT_SUFFIX.to_string()
         } else {
@@ -1897,7 +2231,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                 // The same follow-up again goes only where it went.
                 let went = placed(part, &h.room).map(str::to_string);
                 if let Some(named) = named {
-                    Self::same_room(&tag, named, went.as_deref().unwrap_or(&h.room))?;
+                    same_room(&tag, named, went.as_deref().unwrap_or(&h.room))?;
                 }
                 went
             }
@@ -1915,7 +2249,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                 .collect();
             self.store
                 .relay(RelayWrite::Outbox {
-                    relay: R::NAME.into(),
+                    relay: self.name.into(),
                     room: h.room.clone(),
                     source: source.clone(),
                     parts,
@@ -1935,22 +2269,29 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
             )
             .await;
         } else if stored.iter().all(|p| p.state == "confirmed") {
-            return Ok(format!(
+            return Ok(FollowUp::Posted(format!(
                 "this follow-up to {tag} is already posted: nothing posted again"
-            ));
+            )));
         } else if stored.iter().any(|p| p.state == "dropped") {
-            return Err(Self::unsure(&tag));
+            return Err(unsure(&tag));
         }
-        // An occurrence's follow-up (a timer's) answers no request: it neither marks the message
-        // answered nor settles one let go.
-        let answers = answer.occurrence.is_none();
-        let abandoned = h.answer == "abandoned";
         let posting = HandoffRow {
             answer: "posting".into(),
             ..h
         };
-        self.post_parts(&posting, &source, answers).await?;
-        let now = self.parts_of(&posting.room, &source).await?;
+        Ok(FollowUp::Stored(posting, source))
+    }
+
+    /// What came of the follow-up `source` to `posting` once its parts were tried; `settles` when
+    /// it answers a request let go after an answer of uncertain outcome.
+    async fn follow_up_outcome(
+        &self,
+        posting: &HandoffRow,
+        source: &str,
+        settles: bool,
+    ) -> Result<String, String> {
+        let tag = tag(self.name, &posting.room, &posting.message);
+        let now = self.parts_of(&posting.room, source).await?;
         if now.is_empty() {
             return Err(format!(
                 "the follow-up to {tag} was no longer pending when it was stored"
@@ -1959,10 +2300,10 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         let out = now.iter().filter(|p| p.state == "confirmed").count();
         if out == now.len() {
             // A request let go after an answer of uncertain outcome is answered now.
-            if abandoned && answers {
+            if settles {
                 self.store
                     .relay(RelayWrite::Answer {
-                        relay: R::NAME.into(),
+                        relay: self.name.into(),
                         room: posting.room.clone(),
                         message: posting.message.clone(),
                         answer: "posted".into(),
@@ -1972,20 +2313,13 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
             }
             Ok(format!("follow-up to {tag} posted ({out} part(s))"))
         } else if now.iter().any(|p| p.state == "dropped") {
-            Err(Self::unsure(&tag))
+            Err(unsure(&tag))
         } else {
             Err(format!(
                 "follow-up to {tag}: {out} of {} part(s) posted; repeating the same text with no room posts only what is missing",
                 now.len()
             ))
         }
-    }
-
-    /// A follow-up whose outcome is unknown (no enforced nonce) or whose request was deleted.
-    fn unsure(tag: &str) -> String {
-        format!(
-            "this follow-up to {tag} may be posted, in part or whole (its outcome was uncertain, or the request was deleted): check the room before posting it again; nothing is posted again"
-        )
     }
 
     /// The room the answer to `h` went to, from its stored parts: the room its last confirmed part
@@ -2021,7 +2355,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         worked: Option<i64>,
     ) -> Result<(), String> {
         let answer = |answer: &str| RelayWrite::Answer {
-            relay: R::NAME.into(),
+            relay: self.name.into(),
             room: h.room.clone(),
             message: h.message.clone(),
             answer: answer.into(),
@@ -2039,7 +2373,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                     self.stored_now(&h.message);
                     self.store
                         .relay(RelayWrite::Outbox {
-                            relay: R::NAME.into(),
+                            relay: self.name.into(),
                             room: h.room.clone(),
                             source: h.message.clone(),
                             parts,
@@ -2115,13 +2449,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         if more.is_empty() {
             return Ok(());
         }
-        let stored = {
-            let (room, source) = (h.room.clone(), h.message.clone());
-            self.store
-                .read(move |r| r.parts(R::NAME, &room, &source))
-                .await
-                .map_err(|e| e.to_string())?
-        };
+        let stored = self.parts_of(&h.room, &h.message).await?;
         let (Some(last), Some(done)) = (stored.last(), stored.iter().map(|p| p.turn).max()) else {
             return Ok(());
         };
@@ -2159,7 +2487,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
             let count = i64::try_from(parts.len()).unwrap_or(i64::MAX);
             self.store
                 .relay(RelayWrite::Continue {
-                    relay: R::NAME.into(),
+                    relay: self.name.into(),
                     room: h.room.clone(),
                     source: h.message.clone(),
                     turn: i64::try_from(turn).unwrap_or(i64::MAX),
@@ -2228,9 +2556,9 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
     }
 
     async fn parts_of(&self, room: &str, source: &str) -> Result<Vec<PartRow>, String> {
-        let (room, source) = (room.to_string(), source.to_string());
+        let (name, room, source) = (self.name, room.to_string(), source.to_string());
         self.store
-            .read(move |r| r.parts(R::NAME, &room, &source))
+            .read(move |r| r.parts(name, &room, &source))
             .await
             .map_err(|e| e.to_string())
     }
@@ -2292,7 +2620,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         if let Some(thread) = &state.room
             && self
                 .lanes
-                .claims_thread(R::NAME, thread, room, source)
+                .claims_thread(self.name, thread, room, source)
                 .await
         {
             state.room = None;
@@ -2348,142 +2676,6 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         }
     }
 
-    /// Posts `part` in `room`, with the files it carries (EVR req. 68).
-    async fn send(&self, room: &str, reply_to: Option<&str>, part: &PartRow) -> PartOutcome {
-        match &part.files {
-            Some(files) => {
-                let paths: Vec<String> = serde_json::from_str(files).unwrap_or_default();
-                self.relay
-                    .post_files(room, &part.text, &part.nonce, &paths)
-                    .await
-            }
-            None => {
-                self.relay
-                    .post(room, reply_to, &part.text, &part.nonce)
-                    .await
-            }
-        }
-    }
-
-    /// Posts one part where the answer goes: in the room bound to the request without a reply, else
-    /// in the request's room with the first part (or the first part moved there, after a note
-    /// pointing back to where the answer began) as the reply. A later turn's part is never a reply.
-    async fn post_part(
-        &self,
-        h: &HandoffRow,
-        source: &str,
-        part: &PartRow,
-        target: &mut Target,
-    ) -> Result<PartOutcome, String> {
-        let duplicate_safe = R::REPEATABLE
-            && part.attempted_ms.is_some_and(|at| {
-                (0..crate::relay::discord::NONCE_RETRY_MS).contains(&(now_ms() - at))
-            });
-        if part.uncertain && !crate::sys::retry_once(part.retry_done, duplicate_safe) {
-            return Ok(PartOutcome::Uncertain("earlier attempt is in doubt".into()));
-        }
-        loop {
-            // A try the exit would cut leaves its part in doubt for no reason; one under way
-            // finishes, and the rest waits for the next start.
-            if *self.stop.borrow() {
-                return Ok(PartOutcome::Rejected("the hub is stopping".into()));
-            }
-            let moved = target.room.is_none() && target.moved_from.is_some();
-            if moved && !target.noted {
-                self.post_moved_note(h, source, target).await;
-            }
-            let (room, reply_to) = target.room.as_deref().map_or_else(
-                || {
-                    let reply = part.turn == 0 && (part.idx == 0 || moved);
-                    (h.room.as_str(), reply.then_some(h.message.as_str()))
-                },
-                |room| (room, None),
-            );
-            let state = |uncertain| RelayWrite::PartState {
-                relay: R::NAME.into(),
-                room: h.room.clone(),
-                source: source.to_string(),
-                idx: part.idx,
-                destination: room.to_string(),
-                uncertain,
-            };
-            // Commit before the external effect. A crash at any later point keeps this pin.
-            self.store
-                .relay(state(true))
-                .await
-                .map_err(|e| e.to_string())?;
-            let posting = Instant::now();
-            let outcome = self.send(room, reply_to, part).await;
-            if matches!(outcome, PartOutcome::Posted { .. }) {
-                self.answer_latency.post.record(posting.elapsed());
-            }
-            if !part.uncertain
-                && matches!(
-                    outcome,
-                    PartOutcome::Rejected(_) | PartOutcome::Closed(_) | PartOutcome::SourceGone
-                )
-            {
-                self.store
-                    .relay(state(false))
-                    .await
-                    .map_err(|e| e.to_string())?;
-            }
-            let bound = target.room.is_some();
-            match outcome {
-                PartOutcome::Closed(why) | PartOutcome::Rejected(why) if part.uncertain => {
-                    return Ok(PartOutcome::Uncertain(format!(
-                        "earlier attempt in {room} remains in doubt: {why}"
-                    )));
-                }
-                PartOutcome::SourceGone if part.uncertain => {
-                    return Ok(PartOutcome::Uncertain(
-                        "the source is gone but the earlier attempt remains in doubt".into(),
-                    ));
-                }
-                // The room bound to the request takes no posts at all (gone, locked, no access):
-                // this part and the rest go to the request's room, this part as the reply.
-                PartOutcome::Closed(why) if bound => {
-                    log::warn(
-                        "answer room closed; the rest of the answer goes to the request's room",
-                        &[
-                            ("message", &h.message),
-                            ("part", &part.idx),
-                            ("reason", &why),
-                        ],
-                    );
-                    let from = target.room.take().filter(|_| part.idx > 0);
-                    *target = Target {
-                        room: None,
-                        moved_from: from,
-                        noted: false,
-                    };
-                    self.set_target(source, target);
-                }
-                // Nothing was created there and nothing is in doubt: the first part goes as the
-                // linked reply in the request's room after all, with the same nonce.
-                PartOutcome::Rejected(why) if bound && part.idx == 0 && R::REFUSED_FALLBACK => {
-                    log::warn(
-                        "answer room refused the answer; replying in the request's room",
-                        &[("message", &h.message), ("reason", &why)],
-                    );
-                    *target = Target::default();
-                    self.set_target(source, target);
-                }
-                PartOutcome::Posted { id, linked } => {
-                    // In the room bound to the request the first part answers it as a linked
-                    // reply would (DISC-OUT req. 25, 33).
-                    let linked = linked || (bound && part.idx == 0);
-                    if !bound && target.moved_from.is_some() {
-                        target.moved_from = None;
-                        self.set_target(source, target);
-                    }
-                    return Ok(PartOutcome::Posted { id, linked });
-                }
-                other => return Ok(other),
-            }
-        }
-    }
-
     /// Posts the note pointing back to the room the rest of the answer to `h` moved from
     /// ([`Relay::moved_note`]): its own message with its own nonce, tried once per delivery and
     /// never in the place of a part, so no part's text changes and a failed note holds nothing up.
@@ -2510,113 +2702,6 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         }
     }
 
-    /// Posts the pending parts of one answer to `h` in order: the answer itself (`source` is its
-    /// message) or a follow-up (its own source); `false` when it stopped on a failure. The
-    /// answer's last part confirmed adds the done mark, when it `answers` the request (a timer
-    /// occurrence's follow-up does not).
-    async fn post_parts(
-        self: &Arc<Self>,
-        h: &HandoffRow,
-        source: &str,
-        answers: bool,
-    ) -> Result<bool, String> {
-        let parts = self.parts_of(&h.room, source).await?;
-        if !parts.iter().any(|p| p.state == "pending") {
-            return Ok(true);
-        }
-        let mut target = match self.target(h, source, &parts).await {
-            Ok(target) => target,
-            Err(why) => {
-                if self.first_stuck(source) {
-                    log::warn(
-                        "where the answer goes is not known yet; retrying",
-                        &[("message", &h.message), ("reason", &why)],
-                    );
-                }
-                return Ok(false);
-            }
-        };
-        let mut unresolved = parts
-            .iter()
-            .any(|p| p.turn == 0 && p.uncertain && p.state == "dropped");
-        for part in parts.iter().filter(|p| p.state == "pending") {
-            // The hub's stop waits for this try and the store of its outcome.
-            let _try = self.tries.read().await;
-            match self.post_part(h, source, part, &mut target).await? {
-                PartOutcome::Posted { id, linked } => {
-                    self.store
-                        .relay(RelayWrite::PartDone {
-                            relay: R::NAME.into(),
-                            room: h.room.clone(),
-                            source: source.to_string(),
-                            idx: part.idx,
-                            remote: id,
-                            linked,
-                        })
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    self.first_part_stored(source, part);
-                    if answers
-                        && !source.ends_with(RESTART_RESULT_SUFFIX)
-                        && !unresolved
-                        && answered(&parts, part.idx)
-                    {
-                        self.mark_done(&h.room, &h.message);
-                    }
-                }
-                PartOutcome::SourceGone => {
-                    log::info(
-                        "answer dropped: its request was deleted",
-                        &[("message", &h.message)],
-                    );
-                    self.store
-                        .relay(RelayWrite::Answer {
-                            relay: R::NAME.into(),
-                            room: h.room.clone(),
-                            message: source.to_string(),
-                            answer: "dropped".into(),
-                        })
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    return Ok(true);
-                }
-                PartOutcome::Uncertain(why) if part.uncertain || !R::REPEATABLE => {
-                    // No safe replay, or the one durable retry already ended without a receipt.
-                    log::warn(
-                        "answer part uncertain; not posted again",
-                        &[
-                            ("relay", &R::NAME),
-                            ("message", &h.message),
-                            ("part", &part.idx),
-                            ("reason", &why),
-                        ],
-                    );
-                    self.record_uncertain_answer(h, source).await?;
-                    unresolved |= part.turn == 0;
-                    if source != h.message {
-                        return Ok(true);
-                    }
-                }
-                PartOutcome::Rejected(why)
-                | PartOutcome::Closed(why)
-                | PartOutcome::Uncertain(why) => {
-                    if self.first_stuck(source) {
-                        log::warn(
-                            "answer part not posted; retrying with the same nonce",
-                            &[
-                                ("message", &h.message),
-                                ("part", &part.idx),
-                                ("reason", &why),
-                            ],
-                        );
-                    }
-                    return Ok(false);
-                }
-            }
-        }
-        Ok(true)
-    }
-
     /// A follow-up has no hand-off of its own; retain the uncertain answer or end that
     /// follow-up's parts so neither a handling round nor a repeated call can replay them.
     async fn record_uncertain_answer(&self, h: &HandoffRow, source: &str) -> Result<(), String> {
@@ -2627,7 +2712,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         };
         self.store
             .relay(RelayWrite::Answer {
-                relay: R::NAME.into(),
+                relay: self.name.into(),
                 room: h.room.clone(),
                 message: source.to_string(),
                 answer: answer.into(),
@@ -2636,6 +2721,63 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
             .map(drop)
             .map_err(|e| e.to_string())
     }
+}
+
+/// A follow-up as [`Core::store_follow_up`] leaves it.
+enum FollowUp {
+    /// Stored and to be posted under its source (the second field): its request's hand-off as it
+    /// is being posted.
+    Stored(HandoffRow, String),
+    /// Posted in whole already: nothing is posted again.
+    Posted(String),
+}
+
+/// The tag that names a request of the relay `relay` in the envelope and the session file.
+fn tag(relay: &str, room: &str, message: &str) -> String {
+    format!("[{relay} {room}/{message}]")
+}
+
+/// The text the lead receives from the relay `relay` (DISC-IN req. 35-38): the tag and the owner's
+/// authenticated origin, data lines the owner did not write, attachments, then the owner's own
+/// words quoted.
+pub(crate) fn envelope(relay: &str, inbound: &Inbound) -> String {
+    let mut text = format!(
+        "{}{} (authenticated), room {}",
+        tag(relay, &inbound.room, &inbound.message),
+        transcript::REQUEST_FROM_OWNER,
+        inbound.room
+    );
+    if let Some(parent) = &inbound.parent {
+        let _ = write!(text, " (a thread of {parent})");
+    }
+    for line in &inbound.data {
+        text.push_str("\n[data] ");
+        text.push_str(line);
+    }
+    for line in &inbound.attachments {
+        text.push_str("\n[file] ");
+        text.push_str(line);
+    }
+    text.push_str("\nThe owner wrote:\n");
+    text.push_str(&super::discord::types::quote(&inbound.text));
+    text
+}
+
+/// `Err` when a repeated answer names a room other than the one it `went` to.
+fn same_room(tag: &str, named: &str, went: &str) -> Result<(), String> {
+    if named == went {
+        return Ok(());
+    }
+    Err(format!(
+        "this answer to {tag} already went to {went}: repeat it naming that room, or with no room; nothing posted"
+    ))
+}
+
+/// A follow-up whose outcome is unknown (no enforced nonce) or whose request was deleted.
+fn unsure(tag: &str) -> String {
+    format!(
+        "this follow-up to {tag} may be posted, in part or whole (its outcome was uncertain, or the request was deleted): check the room before posting it again; nothing is posted again"
+    )
 }
 
 /// When the lead last worked (ms): now while its turn runs or waits on a dialog, else the last

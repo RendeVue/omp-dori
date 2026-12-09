@@ -58,7 +58,7 @@ fn status(hub: &TestHub, relay: &str) -> Value {
 /// Waits until the named relays are healthy and the lead is live.
 fn ready(hub: &TestHub, relays: &[&str]) {
     hub.until(WAIT, || {
-        let lead = hub.json(&["lead", "status", "--json"]);
+        let lead = hub.json(&["chat", "status", "--json"]);
         let all = relays.iter().all(|r| status(hub, r)["healthy"] == true);
         (all && lead["phase"] == "live").then_some(())
     });
@@ -69,14 +69,14 @@ fn ready(hub: &TestHub, relays: &[&str]) {
 /// handed off then waits for the readback and is not measured as a wake.
 fn lead_idle(hub: &TestHub) {
     hub.until(WAIT, || {
-        let lead = hub.json(&["lead", "status", "--json"]);
+        let lead = hub.json(&["chat", "status", "--json"]);
         (lead["session"]["status"] == "idle" && lead["sent"] == 0 && lead["waiting"] == 0)
             .then_some(())
     });
 }
 
 fn session_file(hub: &TestHub) -> PathBuf {
-    let lead = hub.json(&["lead", "status", "--json"]);
+    let lead = hub.json(&["chat", "status", "--json"]);
     PathBuf::from(lead["session"]["session_file"].as_str().unwrap())
 }
 
@@ -519,7 +519,7 @@ fn slack_retries_unadmitted(setup: &str, recover: &str, newer_first: bool) {
     // A queued fixture intentionally makes `healthy` false; wait for the live socket instead.
     hub.until(WAIT, || {
         let slack = status(&hub, "slack");
-        let lead = hub.json(&["lead", "status", "--json"]);
+        let lead = hub.json(&["chat", "status", "--json"]);
         (slack["health"]["state"] == "connected"
             && slack["health"]["caught_up"] == true
             && lead["phase"] == "live")
@@ -734,7 +734,7 @@ fn slack_acks_during_catch_up_without_overtaking_history() {
     assert!(ack.1 < Duration::from_secs(3), "late catch-up ack: {ack:?}");
     // The socket can acknowledge before the restarted lead has bound its transcript.
     hub.until(WAIT, || {
-        (hub.json(&["lead", "status", "--json"])["phase"] == "live").then_some(())
+        (hub.json(&["chat", "status", "--json"])["phase"] == "live").then_some(())
     });
     assert_eq!(
         requests(&hub, &format!("[slack {DM}/{live}]")),
@@ -805,7 +805,7 @@ fn slack_recovers_known_group_dms_but_not_private_channel_history() {
     let private_live = slack.say_typed(PRIVATE, "group", fake_slack::OWNER, "private live", None);
     slack.wait(WAIT, |f| (f.acks().len() >= acks + 3).then_some(()));
     hub.until(WAIT, || {
-        (hub.json(&["lead", "status", "--json"])["phase"] == "live").then_some(())
+        (hub.json(&["chat", "status", "--json"])["phase"] == "live").then_some(())
     });
     assert_eq!(
         requests(&hub, &format!("[slack {MPIM}/{live}]")),
@@ -974,7 +974,7 @@ fn slack_catch_up_reconnects_after_a_transient_failure() {
     let history = slack.calls("conversations.history");
     assert_eq!(history[reads].query, history[reads + 1].query);
     hub.until(WAIT, || {
-        (hub.json(&["lead", "status", "--json"])["phase"] == "live").then_some(())
+        (hub.json(&["chat", "status", "--json"])["phase"] == "live").then_some(())
     });
     hub.until(WAIT, || {
         (requests(&hub, &format!("[slack {DM}/{live}]")).len() == 1).then_some(())
@@ -1117,7 +1117,7 @@ fn telegram_rollover_recovers_a_final_reply_from_the_retired_conversation() {
     hub.fixture("omp", "hold", Some(message));
     hub.start();
     ready(&hub, &["telegram"]);
-    let old = hub.json(&["lead", "status", "--json"]);
+    let old = hub.json(&["chat", "status", "--json"]);
     let file = old["session"]["session_file"].as_str().unwrap();
     tg.push(
         "message",
@@ -1158,7 +1158,7 @@ fn telegram_rollover_recovers_a_final_reply_from_the_retired_conversation() {
     hub.start();
     ready(&hub, &["telegram"]);
     assert_ne!(
-        hub.json(&["lead", "status", "--json"])["session"]["session_file"],
+        hub.json(&["chat", "status", "--json"])["session"]["session_file"],
         file
     );
     let reply = tg.wait(WAIT, |f| tg_replies_to(f, 21).pop());

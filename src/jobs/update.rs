@@ -510,7 +510,7 @@ fn not_running(korean: bool, resumed: &Resumed) -> String {
         };
     }
     if resumed.lead_held {
-        // The raw reason stays in `lead status --json`; the owner reads what happened in plain words.
+        // The raw reason stays in `chat status --json`; the owner reads what happened in plain words.
         let cause =
             crate::host::lead::notice::Cause::of(resumed.lead_reason.as_deref().unwrap_or("-"));
         let (what, todo) = cause.text(if korean {

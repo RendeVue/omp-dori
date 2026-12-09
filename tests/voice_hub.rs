@@ -664,7 +664,7 @@ fn pass_outcomes(t: &str) -> Vec<String> {
         reply_ms: 200,
         summary_gate: Some(summary_gate.clone()),
         tools: vec![(
-            "pass_to_lead".into(),
+            "pass_to_cataly".into(),
             r#"{"request":"check the `build` $now","high_risk":false}"#.into(),
         )],
         ..Script::default()
@@ -672,9 +672,9 @@ fn pass_outcomes(t: &str) -> Vec<String> {
     let mut call = Call::start(t, script, 0, "idle_close_seconds = 2\n");
     call.voice.speaking(OWNER, OWNER_SSRC, true);
     let live = call.until(Duration::from_secs(60), |c| {
-        c.hub.json(&["lead", "status", "--json"])["phase"] == "live"
+        c.hub.json(&["chat", "status", "--json"])["phase"] == "live"
     });
-    assert!(live, "{}", call.hub.json(&["lead", "status", "--json"]));
+    assert!(live, "{}", call.hub.json(&["chat", "status", "--json"]));
     let outputs = |c: &Call| -> Vec<String> {
         c.events("response.item.create")
             .iter()
@@ -692,7 +692,7 @@ fn pass_outcomes(t: &str) -> Vec<String> {
         }),
         "presence session opens and closes before the first owner turn"
     );
-    let session_file = call.hub.json(&["lead", "status", "--json"])["session"]["session_file"]
+    let session_file = call.hub.json(&["chat", "status", "--json"])["session"]["session_file"]
         .as_str()
         .unwrap()
         .to_string();
@@ -704,7 +704,7 @@ fn pass_outcomes(t: &str) -> Vec<String> {
             call.hub.fixture("omp", "noentry", Some(""));
         }
         if step == 2 {
-            assert!(call.hub.cli(&["lead", "stop", "--force"]).status.success());
+            assert!(call.hub.cli(&["chat", "stop", "--force"]).status.success());
         }
         call.say(OWNER_SSRC, 600, true);
         let got = call.until(Duration::from_secs(25), |c| outputs(c).len() > step);
@@ -714,7 +714,7 @@ fn pass_outcomes(t: &str) -> Vec<String> {
             call.sessions(),
             outputs(&call),
             call.status(),
-            call.hub.json(&["lead", "status", "--json"]),
+            call.hub.json(&["chat", "status", "--json"]),
             call.server
                 .log
                 .lock()

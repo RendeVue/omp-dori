@@ -754,6 +754,32 @@ pub fn path_without_omp() -> std::ffi::OsString {
         .unwrap_or_default()
 }
 
+/// What every suite that runs stock OMP starts from (`contract_*.rs`).
+pub mod contract {
+    use std::path::PathBuf;
+
+    /// Whether the suite runs: only with `CATALY_CONTRACT_OMP=1`, and it says so when it does not.
+    pub fn enabled() -> bool {
+        let on = std::env::var("CATALY_CONTRACT_OMP").as_deref() == Ok("1");
+        if !on {
+            eprintln!("skipped: set CATALY_CONTRACT_OMP=1 to run the OMP contract suite");
+        }
+        on
+    }
+
+    /// The stock OMP under test: `CATALY_CONTRACT_OMP_PATH`, else the first `omp` on PATH.
+    pub fn installed_omp() -> PathBuf {
+        if let Some(path) = std::env::var_os("CATALY_CONTRACT_OMP_PATH") {
+            return PathBuf::from(path);
+        }
+        let path = std::env::var_os("PATH").expect("PATH");
+        std::env::split_paths(&path)
+            .map(|dir| dir.join("omp"))
+            .find(|p| p.is_file())
+            .expect("omp on PATH")
+    }
+}
+
 /// One pseudo-terminal step: the text to wait for, and what to do then (the answer to type).
 pub type Step<'a> = (&'a str, Box<dyn FnMut() -> Option<String> + 'a>);
 /// A probe job section.
@@ -780,7 +806,7 @@ impl LeadBridge {
     /// hello used the launch token); also returns the hello answer.
     pub fn connect(hub: &TestHub) -> (Self, Value) {
         let session = hub.until(Duration::from_secs(30), || {
-            let v = hub.json(&["lead", "status", "--json"]);
+            let v = hub.json(&["chat", "status", "--json"]);
             (v["phase"] == "live").then(|| v["session"]["session_id"].clone())
         });
         let file = hub

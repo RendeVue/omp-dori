@@ -677,7 +677,7 @@ async fn hello(worker: &Worker, image: &workspace::Image) -> Hello {
 
 /// What the worker's `cataly update` needs to find this user's program folder, files and OMP the
 /// way worker mode found them; commands otherwise get only [`command::PASS_ENV`].
-const LAYOUT_ENV: [&str; 7] = [
+const LAYOUT_ENV: [&str; 8] = [
     "HOME",
     "XDG_CONFIG_HOME",
     "XDG_STATE_HOME",
@@ -685,6 +685,7 @@ const LAYOUT_ENV: [&str; 7] = [
     "XDG_CACHE_HOME",
     "XDG_RUNTIME_DIR",
     "PI_CODING_AGENT_DIR",
+    "PI_CONFIG_DIR",
 ];
 
 /// The older Cataly this worker reports to be: none, it reports this build.

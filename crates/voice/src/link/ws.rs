@@ -15,6 +15,7 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use super::{Endpoint, Link, LinkEvent, Out, RealtimeLink, SESSIONS_PATH, classify};
 use crate::audio::samples;
 use crate::host::VoiceHost;
+use crate::text::short;
 
 /// Handshake deadline after the connection is open.
 const HANDSHAKE: Duration = Duration::from_secs(10);
@@ -125,10 +126,6 @@ fn decode(text: &str) -> LinkEvent {
         }
         other => other,
     }
-}
-
-fn short(s: &str) -> String {
-    s.chars().take(160).collect()
 }
 
 #[cfg(test)]

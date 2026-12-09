@@ -14,7 +14,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::text::one_line;
-use super::{Facts, Inbound, Relay};
+use super::{AnyRelay, Facts, Inbound};
 use crate::config::relays::ContextSettings;
 use crate::store::relay::RecallRow;
 
@@ -117,7 +117,7 @@ pub(crate) struct Context {
 }
 
 impl Context {
-    async fn lookup<R: Relay>(&self, relay: &R, room: &str) -> Result<Facts, String> {
+    async fn lookup(&self, relay: &dyn AnyRelay, room: &str) -> Result<Facts, String> {
         {
             let cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some((_, _, facts)) = cache
@@ -139,26 +139,29 @@ impl Context {
         facts
     }
 
-    /// The channel facts line (DISC-IN req. 53).
-    pub(crate) async fn facts_line<R: Relay>(
+    /// The channel facts line (DISC-IN req. 53) of the relay named `relay_name`.
+    pub(crate) async fn facts_line(
         &self,
-        relay: &R,
+        relay: &dyn AnyRelay,
+        relay_name: &str,
         settings: &ContextSettings,
         inbound: &Inbound,
     ) -> String {
         let mut line = "[channel]".to_string();
-        self.describe(relay, settings, &inbound.room, &mut line)
+        self.describe(relay, relay_name, settings, &inbound.room, &mut line)
             .await;
         if let Some(parent) = &inbound.parent {
             line.push_str("; in");
-            self.describe(relay, settings, parent, &mut line).await;
+            self.describe(relay, relay_name, settings, parent, &mut line)
+                .await;
         }
         line
     }
 
-    async fn describe<R: Relay>(
+    async fn describe(
         &self,
-        relay: &R,
+        relay: &dyn AnyRelay,
+        relay_name: &str,
         settings: &ContextSettings,
         room: &str,
         line: &mut String,
@@ -180,7 +183,7 @@ impl Context {
                 let _ = write!(line, " id {room}, error {}", one_line(&e, 200));
             }
         }
-        if let Some(note) = settings.notes.get(&format!("{}:{room}", R::NAME)) {
+        if let Some(note) = settings.notes.get(&format!("{relay_name}:{room}")) {
             let _ = write!(line, ", note {note}");
         }
     }

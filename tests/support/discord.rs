@@ -370,21 +370,26 @@ impl FakeDiscord {
     /// Starts a thread from a message as the Discord client does: the thread takes the message's
     /// ID, the message names it in `thread`, the active listing has it and `THREAD_CREATE` is sent.
     pub fn start_thread(&self, channel: &str, message: &str, by: &str) {
+        let thread = self.start_thread_unseen(channel, message, by);
+        self.gw(Gw::Dispatch("THREAD_CREATE", thread));
+    }
+
+    /// [`FakeDiscord::start_thread`] without its `THREAD_CREATE`: what a Gateway session that was
+    /// not there when the thread was made is left with. Returns the thread.
+    pub fn start_thread_unseen(&self, channel: &str, message: &str, by: &str) -> Value {
         let thread = json!({"id": message, "parent_id": channel, "type": 11, "guild_id": GUILD,
             "owner_id": by, "thread_metadata": {"archived": false, "locked": false}});
+        let mut s = self.state.lock().unwrap();
+        s.channels.insert(message.into(), thread.clone());
+        s.threads.push(thread.clone());
+        if let Some(m) = s
+            .history
+            .get_mut(channel)
+            .and_then(|l| l.iter_mut().find(|m| m["id"] == message))
         {
-            let mut s = self.state.lock().unwrap();
-            s.channels.insert(message.into(), thread.clone());
-            s.threads.push(thread.clone());
-            if let Some(m) = s
-                .history
-                .get_mut(channel)
-                .and_then(|l| l.iter_mut().find(|m| m["id"] == message))
-            {
-                m["thread"] = thread.clone();
-            }
+            m["thread"] = thread.clone();
         }
-        self.gw(Gw::Dispatch("THREAD_CREATE", thread));
+        thread
     }
 
     /// Every GET of `path` gets `status` from now on.

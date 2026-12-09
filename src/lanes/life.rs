@@ -512,14 +512,7 @@ impl<R: Runtime> Lanes<R> {
                     .receipt
                     .push(format!("empty workspace {} kept", rec.cwd));
             } else if intent.outcome == "completed" {
-                for w in &rec.worktrees {
-                    intent
-                        .receipt
-                        .push(match self.remove_worktree(&rec, w).await {
-                            Ok(()) => format!("worktree {w} removed"),
-                            Err(e) => format!("worktree {w} kept: {e}"),
-                        });
-                }
+                intent.receipt.extend(self.remove_worktrees(&mut rec).await);
             }
             if let Some(doubt) = self.delivery_doubt(&rec).await {
                 intent.receipt.push(doubt);
@@ -567,7 +560,10 @@ impl<R: Runtime> Lanes<R> {
                     },
                 ),
         );
-        Ok(format!("closed {}", intent.outcome))
+        Ok(super::preservation::close_answer(
+            &intent.outcome,
+            &rec.receipt,
+        ))
     }
 
     /// How many lanes other than `rec` are open on `thread` (closed lanes of any outcome do not

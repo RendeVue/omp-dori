@@ -11,8 +11,6 @@ struct Fake {
     refuse: Mutex<u32>,
     /// What Discord shows as pinned.
     shown: Mutex<Option<bool>>,
-    /// Deletes to refuse.
-    delete_fails: Mutex<bool>,
     /// The message of each edit that sent the board's images again.
     uploads: Mutex<Vec<String>>,
 }
@@ -72,18 +70,6 @@ impl Board for Fake {
             self.uploads.lock().unwrap().push(m.to_string());
         }
         Box::pin(async { Ok(()) })
-    }
-    fn board_delete<'a>(&'a self, _c: &'a str, m: &'a str) -> BoxFut<'a, Result<(), String>> {
-        self.calls
-            .lock()
-            .unwrap()
-            .push((format!("delete {m}"), String::new()));
-        let result = if *self.delete_fails.lock().unwrap() {
-            Err("503 Service Unavailable".to_string())
-        } else {
-            Ok(())
-        };
-        Box::pin(async move { result })
     }
     fn board_pin<'a>(&'a self, _c: &'a str, m: &'a str) -> BoxFut<'a, Result<(), (bool, String)>> {
         self.calls
@@ -862,6 +848,59 @@ async fn host_low_alert_resolves_in_place() {
     assert!(last.1.contains("🔋 anthropic 사용량 85%"));
 }
 
+/// A limit on its way to run out opens one alert post that says in how long.
+#[tokio::test]
+async fn a_pace_warning_posts_one_alert() {
+    let room = Room::new("ops-pace");
+    let before = room.fake.count("create");
+    let fields = r#"{"provider":"acme","percent":"60","runs_out_in":"1d2h"}"#;
+    let pace = event("quota.pace", "acme#1/week", START, Some(fields));
+    room.at(START, panel_with(40.0), vec![pace], &[], Language::English)
+        .await;
+    let calls = room.fake.calls();
+    // The alert is an embed; the panel quotes it too, in its recent lines.
+    let post = calls
+        .iter()
+        .find(|(c, t)| c.starts_with("create") && t.contains("\"embeds\""))
+        .unwrap();
+    let body: Value = serde_json::from_str(&post.1).unwrap();
+    let title = body["embeds"][0]["title"].as_str().unwrap();
+    assert!(
+        title.contains("acme") && title.contains("60%") && title.contains("1d2h"),
+        "{title}"
+    );
+    assert!(room.fake.count("create") > before);
+}
+
+/// A login OMP dropped opens one alert post that names the provider, as a usage level does; an
+/// event the ops channel has no alert for opens none.
+#[tokio::test]
+async fn a_dropped_login_posts_one_alert() {
+    let room = Room::new("ops-login");
+    let en = Language::English;
+    let calm = || panel_with(40.0);
+    let other = event("quota.recovered", "acme#1/five", START, None);
+    room.at(START, calm(), vec![other], &[], en).await;
+    let before = room.fake.count("create");
+    let fields = r#"{"provider":"acme","since":"1m"}"#;
+    let lost = event(
+        "quota.login_expired",
+        "login:acme:7",
+        START + MIN,
+        Some(fields),
+    );
+    room.at(START + MIN, calm(), vec![lost], &[], en).await;
+    assert_eq!(room.fake.count("create"), before + 1);
+    let calls = room.fake.calls();
+    let post = calls
+        .iter()
+        .rfind(|(c, _)| c.starts_with("create"))
+        .unwrap();
+    let body: Value = serde_json::from_str(&post.1).unwrap();
+    let title = body["embeds"][0]["title"].as_str().unwrap();
+    assert!(title.contains("acme"), "{title}");
+}
+
 /// The text display of a recorded panel body that starts with `head`.
 fn part(panel: &str, head: &str) -> String {
     let body: Value = serde_json::from_str(panel).unwrap();
@@ -960,51 +999,6 @@ async fn job_failing_twice_alerts_once_and_resolves() {
         .into_iter()
         .rfind(|(_, t)| t.contains("Cataly status"));
     assert!(panel.is_some_and(|(_, t)| t.contains("🔋 Usage")));
-}
-
-/// A panel an older Cataly posted as an embed is deleted with its record once the V2 panel is up,
-/// so a rolled-back hub posts its own panel instead of editing the V2 one, which Discord refuses.
-/// A failed delete keeps the record for the next pass.
-#[tokio::test]
-async fn the_embed_panel_is_deleted_once_the_v2_panel_is_up() {
-    let room = Room::new("ops-retire");
-    let ko = Language::Korean;
-    let old = "ops:100000000000000012";
-    let embed = Post {
-        message: Some("700000000000000099".into()),
-        body: r#"{"embeds":[]}"#.into(),
-        at_ms: START - MIN,
-        ..Post::default()
-    };
-    docs::put(&room.store, BOARD, old, &embed, None)
-        .await
-        .unwrap();
-    *room.fake.delete_fails.lock().unwrap() = true;
-    let ready = || panel_with(40.0);
-    room.at(START, ready(), Vec::new(), &[], ko).await;
-    let calls: Vec<String> = room.fake.calls().into_iter().map(|(c, _)| c).collect();
-    assert_eq!(
-        calls,
-        [
-            "create 700000000000000001",
-            "pin 700000000000000001",
-            "delete 700000000000000099"
-        ]
-    );
-    let kept = docs::get::<Post>(&room.store, BOARD, old).await.unwrap();
-    assert_eq!(kept.map(|(p, _)| p), Some(embed), "kept while undeleted");
-    *room.fake.delete_fails.lock().unwrap() = false;
-    room.at(START + MIN, ready(), Vec::new(), &[], ko).await;
-    assert_eq!(room.fake.count("delete 700000000000000099"), 2);
-    assert!(
-        docs::get::<Post>(&room.store, BOARD, old)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    room.at(START + 2 * MIN, ready(), Vec::new(), &[], ko).await;
-    assert_eq!(room.fake.count("delete"), 2, "nothing left to delete");
-    assert_eq!(room.fake.count("create"), 1);
 }
 
 /// The shapes stock OMP 19.2.1 printed on the owner's machine (account fields left out): every

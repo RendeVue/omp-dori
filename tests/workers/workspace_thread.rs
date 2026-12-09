@@ -21,7 +21,7 @@ fn threaded_hub(fake: &FakeDiscord) -> TestHub {
 
 fn admit_owner_request(fake: &FakeDiscord, hub: &TestHub, message: u64, text: &str) {
     hub.until(WAIT, || {
-        (hub.json(&["discord", "status", "--json"])["healthy"] == true).then_some(())
+        (hub.json(&["status", "discord", "--json"])["healthy"] == true).then_some(())
     });
     fake.say(FakeDiscord::message(CH, message, OWNER, text));
     let prompts = hub.root.join("bin/omp-data/prompts");
@@ -181,7 +181,7 @@ fn cancelling_an_offline_threaded_workspace_releases_its_unallocated_key() {
     hub.fixture("ssh", "down", Some(""));
     start(&mut hub);
     hub.until(WAIT, || {
-        (hub.json(&["discord", "status", "--json"])["healthy"] == true).then_some(())
+        (hub.json(&["status", "discord", "--json"])["healthy"] == true).then_some(())
     });
     let message = 800_000_000_000_000_104;
     fake.say(FakeDiscord::message(

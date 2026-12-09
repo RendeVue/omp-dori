@@ -29,29 +29,11 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+use support::contract::{enabled, installed_omp};
 use support::model::{CONTEXT_WINDOW, FakeModel, models_yml};
 use support::{LeadBridge, TestHub};
 
 const CASE: Duration = Duration::from_secs(30);
-
-fn enabled() -> bool {
-    let on = std::env::var("CATALY_CONTRACT_OMP").as_deref() == Ok("1");
-    if !on {
-        eprintln!("skipped: set CATALY_CONTRACT_OMP=1 to run the OMP contract suite");
-    }
-    on
-}
-
-fn installed_omp() -> PathBuf {
-    if let Some(path) = std::env::var_os("CATALY_CONTRACT_OMP_PATH") {
-        return PathBuf::from(path);
-    }
-    let path = std::env::var_os("PATH").expect("PATH");
-    std::env::split_paths(&path)
-        .map(|dir| dir.join("omp"))
-        .find(|p| p.is_file())
-        .expect("omp on PATH")
-}
 
 /// An isolated OMP profile: agent directory with the fake provider, home, cwd and session directory.
 struct Sandbox {
@@ -409,7 +391,7 @@ fn lead_config(model: &str, cwd: Option<&Path>, extra: &str) -> String {
 
 fn wait_lead(hub: &TestHub, pred: impl Fn(&Value) -> bool) -> Value {
     hub.until(Duration::from_secs(60), || {
-        let v = hub.json(&["lead", "status", "--json"]);
+        let v = hub.json(&["chat", "status", "--json"]);
         pred(&v).then_some(v)
     })
 }
@@ -511,7 +493,7 @@ fn lead_end_to_end_and_resume() {
         wait_lead(&hub, |v| {
             v["sent"] == 0 && v["waiting"] == 0 && v["session"]["status"] == "idle"
         });
-        let out = hub.cli(&["lead", "send", &format!("hello {n}"), "--json"]);
+        let out = hub.cli(&["chat", "send", &format!("hello {n}"), "--json"]);
         assert!(out.status.success(), "{out:?}");
         let receipt: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert!(
@@ -562,15 +544,15 @@ fn lead_end_to_end_and_resume() {
     assert_eq!(again["session"]["session_file"], file.as_str());
 
     // An explicit stop, then a second start refuses nothing and resumes again.
-    let stopped = hub.json(&["lead", "stop", "--json"]);
+    let stopped = hub.json(&["chat", "stop", "--json"]);
     assert_eq!(stopped["phase"], "stopped", "{stopped}");
-    let started = hub.json(&["lead", "start", "--json"]);
+    let started = hub.json(&["chat", "start", "--json"]);
     assert_eq!(
         started["session"]["session_id"],
         session.as_str(),
         "{started}"
     );
-    let refused = hub.cli(&["lead", "start"]);
+    let refused = hub.cli(&["chat", "start"]);
     assert!(!refused.status.success());
     assert!(hub.stop().success());
 }
@@ -591,7 +573,7 @@ fn lead_started_in_home_resumes_the_same_session() {
 
     let live = wait_lead(&hub, |v| v["phase"] == "live");
     let file = Path::new(live["session"]["session_file"].as_str().unwrap());
-    let sent = hub.cli(&["lead", "send", "remember HOME-1"]);
+    let sent = hub.cli(&["chat", "send", "remember HOME-1"]);
     assert!(sent.status.success(), "{sent:?}");
     wait_lead(&hub, |v| {
         v["sent"] == 0 && v["waiting"] == 0 && v["session"]["status"] == "idle"
@@ -610,8 +592,8 @@ fn lead_started_in_home_resumes_the_same_session() {
     assert_eq!(std::fs::canonicalize(recorded).unwrap(), home);
 
     // These are the same two operations lead.restart runs after the owner's reply.
-    assert_eq!(hub.json(&["lead", "stop", "--json"])["phase"], "stopped");
-    let again = hub.json(&["lead", "start", "--json"]);
+    assert_eq!(hub.json(&["chat", "stop", "--json"])["phase"], "stopped");
+    let again = hub.json(&["chat", "start", "--json"]);
     assert_eq!(again["phase"], "live", "{again}");
     for field in ["session_id", "session_file", "cwd"] {
         assert_eq!(again["session"][field], live["session"][field], "{again}");
@@ -643,7 +625,7 @@ fn lead_resumes_in_its_recorded_folder_after_the_default_changed() {
     hub.start();
     let live = wait_lead(&hub, |v| v["phase"] == "live");
     assert!(
-        hub.cli(&["lead", "send", "remember OSPREY-1"])
+        hub.cli(&["chat", "send", "remember OSPREY-1"])
             .status
             .success()
     );
@@ -685,7 +667,7 @@ fn lead_resumes_in_its_recorded_folder_after_the_default_changed() {
     assert_eq!(resumed["lead"], true, "{resumed}");
 
     assert!(
-        hub.cli(&["lead", "send", "and now OSPREY-2"])
+        hub.cli(&["chat", "send", "and now OSPREY-2"])
             .status
             .success()
     );
@@ -839,17 +821,17 @@ fn headless_model_switch_selects_the_stock_catalog_upstream() {
     });
 
     let wrong_route = format!("{ROUTED}@anthropic:low");
-    let refused = hub.cli(&["lead", "model", &wrong_route]);
+    let refused = hub.cli(&["chat", "model", &wrong_route]);
     assert!(!refused.status.success(), "{refused:?}");
-    let unchanged = hub.json(&["lead", "status", "--json"]);
+    let unchanged = hub.json(&["chat", "status", "--json"]);
     for field in ["model", "upstream", "thinking"] {
         assert_eq!(unchanged["session"][field], before["session"][field]);
     }
 
     let matching_route = format!("{ROUTED}@openai:low");
-    let changed = hub.cli(&["lead", "model", &matching_route]);
+    let changed = hub.cli(&["chat", "model", &matching_route]);
     assert!(changed.status.success(), "{changed:?}");
-    let live = hub.json(&["lead", "status", "--json"]);
+    let live = hub.json(&["chat", "status", "--json"]);
     assert_eq!(live["session"]["model"], ROUTED, "{live}");
     assert_eq!(live["session"]["upstream"], "openai", "{live}");
     assert_eq!(live["session"]["thinking"], "low", "{live}");
@@ -877,7 +859,7 @@ fn lead_falls_back_along_the_owner_chain() {
     )
     .unwrap();
     assert!(overlay.get("retry").is_none(), "{overlay}");
-    assert!(hub.cli(&["lead", "send", "hello"]).status.success());
+    assert!(hub.cli(&["chat", "send", "hello"]).status.success());
     let kinds = hub.until(Duration::from_secs(60), || {
         let kinds = hub.event_kinds();
         kinds
@@ -894,7 +876,7 @@ fn lead_falls_back_along_the_owner_chain() {
     let settled =
         |v: &Value| v["sent"] == 0 && v["waiting"] == 0 && v["session"]["status"] == "idle";
     wait_lead(&hub, settled);
-    assert!(hub.cli(&["lead", "send", "hello again"]).status.success());
+    assert!(hub.cli(&["chat", "send", "hello again"]).status.success());
     let idle = wait_lead(&hub, settled);
     assert_eq!(idle["session"]["model"], "fake/backup", "{idle}");
     let fallbacks: Vec<Value> = hub
@@ -941,7 +923,7 @@ fn a_refusal_fallback_ends_at_the_next_turn() {
     let settled =
         |v: &Value| v["sent"] == 0 && v["waiting"] == 0 && v["session"]["status"] == "idle";
     wait_lead(&hub, |v| v["phase"] == "live" && settled(v));
-    assert!(hub.cli(&["lead", "send", "REFUSE this"]).status.success());
+    assert!(hub.cli(&["chat", "send", "REFUSE this"]).status.success());
     let fallen = wait_lead(&hub, |v| settled(v) && v["session"]["fallback"].is_object());
     assert_eq!(fallen["session"]["model"], "fake/backup", "{fallen}");
     assert_eq!(fallen["session"]["fallback"]["limit"], false, "{fallen}");
@@ -952,7 +934,7 @@ fn a_refusal_fallback_ends_at_the_next_turn() {
             .starts_with("Request failed: Refusal (cyber)"),
         "{fallen}"
     );
-    assert!(hub.cli(&["lead", "send", "hello again"]).status.success());
+    assert!(hub.cli(&["chat", "send", "hello again"]).status.success());
     let back = wait_lead(&hub, |v| {
         settled(v)
             && v["session"]["fallback"].is_null()
@@ -1446,7 +1428,7 @@ fn lead_sleeps_and_wakes_against_stock_omp() {
             v["phase"] == "live" && v["sent"] == 0 && v["waiting"] == 0
         });
         assert!(
-            hub.cli(&["lead", "send", &format!("hello {marker}")])
+            hub.cli(&["chat", "send", &format!("hello {marker}")])
                 .status
                 .success()
         );
@@ -1473,13 +1455,13 @@ fn lead_sleeps_and_wakes_against_stock_omp() {
         let wake_marker = format!("WAKE-{n}");
         let sent = Instant::now();
         assert!(
-            hub.cli(&["lead", "send", &format!("wake {wake_marker}")])
+            hub.cli(&["chat", "send", &format!("wake {wake_marker}")])
                 .status
                 .success()
         );
         let (mut live, mut bridge, mut model) = (None, None, None);
         loop {
-            let v = hub.json(&["lead", "status", "--json"]);
+            let v = hub.json(&["chat", "status", "--json"]);
             if live.is_none() && v["phase"] == "live" {
                 assert_eq!(v["session"]["session_id"], session, "{v}");
                 live = Some(sent.elapsed());
@@ -1531,7 +1513,7 @@ fn tool_results(model: &FakeModel) -> Vec<(String, String, String)> {
 
 /// The lead's open approval dialogs.
 fn dialogs(hub: &TestHub) -> Vec<Value> {
-    let v = hub.json(&["lead", "status", "--json"]);
+    let v = hub.json(&["chat", "status", "--json"]);
     v["session"]["dialogs"]
         .as_array()
         .cloned()
@@ -1544,7 +1526,7 @@ fn dialogs(hub: &TestHub) -> Vec<Value> {
 fn lead_calls(hub: &TestHub, model: &FakeModel, tool: &str, args: &Value) -> String {
     let before = tool_results(model).len();
     let text = format!("Run this.\nCALL {tool} {args}");
-    assert!(hub.cli(&["lead", "send", &text]).status.success());
+    assert!(hub.cli(&["chat", "send", &text]).status.success());
     let result = hub.until(Duration::from_secs(60), || {
         let asked = dialogs(hub);
         assert!(asked.is_empty(), "{tool} {args} asked: {asked:?}");
@@ -1570,7 +1552,7 @@ fn lead_asks(
 ) -> (Value, String) {
     let before = tool_results(model).len();
     let text = format!("Run this.\nCALL {tool} {args}");
-    assert!(hub.cli(&["lead", "send", &text]).status.success());
+    assert!(hub.cli(&["chat", "send", &text]).status.success());
     let dialog = hub.until(Duration::from_secs(60), || dialogs(hub).first().cloned());
     let id = dialog["id"].as_str().unwrap();
     let option = dialog["options"]
@@ -1582,7 +1564,7 @@ fn lead_asks(
         })
         .unwrap_or_else(|| panic!("no {answer} option: {dialog}"));
     let answered = hub.cli(&[
-        "lead",
+        "chat",
         "answer",
         id,
         &json!({ "value": option }).to_string(),

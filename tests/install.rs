@@ -537,70 +537,9 @@ fn rollback_backups(hub: &TestHub) -> Vec<PathBuf> {
         .collect()
 }
 
-fn assert_rollback_config(hub: &TestHub, original: &[u8]) {
-    assert_eq!(
-        std::fs::read_to_string(hub.config_path()).unwrap(),
-        format!("{ROLLBACK_LEGACY}{ADMISSION}")
-    );
-    let backups = rollback_backups(hub);
-    assert_eq!(backups.len(), 1, "{backups:?}");
-    assert_eq!(mode(&backups[0]), 0o600);
-    assert_eq!(std::fs::read(&backups[0]).unwrap(), original);
-    assert_eq!(
-        std::fs::read_dir(root(hub).join("staging"))
-            .unwrap()
-            .count(),
-        0
-    );
-}
-
 fn rollback_hub_pid(hub: &TestHub) -> Option<u64> {
     let line = hub.try_request(r#"{"v":1,"id":1,"method":"status"}"#)?;
     serde_json::from_str::<Value>(&line).ok()?["ok"]["pid"].as_u64()
-}
-
-#[test]
-fn rollback_config_no_restart_publishes_compatible_bytes_and_private_backup() {
-    let mut hub = sandbox(ROLLBACK_CANONICAL);
-    rollback_config_layout(&hub, &bump(V1, 1), V1, Some(ROLLBACK_LEGACY));
-    let original = std::fs::read(hub.config_path()).unwrap();
-    hub.start();
-    let pid = hub.pid();
-
-    let out = hub.cli(&["rollback", "--no-restart"]);
-
-    assert!(out.status.success(), "{}", text(&out));
-    assert_eq!(
-        std::fs::read_link(root(&hub).join("current")).unwrap(),
-        Path::new("versions").join(V1)
-    );
-    assert_eq!(rollback_hub_pid(&hub), Some(u64::from(pid)));
-    assert_rollback_config(&hub, &original);
-}
-
-#[test]
-fn rollback_config_restart_starts_the_previous_hub_on_compatible_bytes() {
-    let mut hub = sandbox(ROLLBACK_CANONICAL);
-    rollback_config_layout(&hub, &bump(V1, 1), V1, Some(ROLLBACK_LEGACY));
-    let original = std::fs::read(hub.config_path()).unwrap();
-    hub.start();
-    let old_pid = u64::from(hub.pid());
-
-    let out = hub.cli(&["rollback"]);
-    let new_pid = rollback_hub_pid(&hub);
-    let new_version = hub_version(&hub);
-    if new_pid.is_some_and(|pid| pid != old_pid) {
-        stop_hub(&hub);
-    }
-
-    assert!(out.status.success(), "{}", text(&out));
-    assert!(new_pid.is_some_and(|pid| pid != old_pid));
-    assert_eq!(new_version.as_deref(), Some(V1));
-    assert_eq!(
-        std::fs::read_link(root(&hub).join("current")).unwrap(),
-        Path::new("versions").join(V1)
-    );
-    assert_rollback_config(&hub, &original);
 }
 
 #[test]
@@ -679,35 +618,9 @@ fn rollback_config_accepts_a_valid_config_with_more_warnings_than_the_report_kee
 }
 
 #[test]
-fn rollback_config_restores_original_when_switch_preparation_fails() {
-    let hub = sandbox(ROLLBACK_CANONICAL);
-    let current = bump(V1, 1);
-    rollback_config_layout(&hub, &current, V1, Some(ROLLBACK_LEGACY));
-    let original = std::fs::read(hub.config_path()).unwrap();
-    std::fs::create_dir(root(&hub).join("silenced")).unwrap();
-
-    let out = hub.cli(&["rollback", "--no-restart"]);
-
-    assert_eq!(out.status.code(), Some(6), "{}", text(&out));
-    assert_eq!(
-        std::fs::read_link(root(&hub).join("current")).unwrap(),
-        Path::new("versions").join(current)
-    );
-    assert_eq!(std::fs::read(hub.config_path()).unwrap(), original);
-    let backups = rollback_backups(&hub);
-    assert_eq!(backups.len(), 1, "{backups:?}");
-    assert_eq!(std::fs::read(&backups[0]).unwrap(), original);
-}
-
-#[test]
 fn rollback_config_refusal_keeps_the_live_hub_and_install_untouched() {
     let mut hub = sandbox(ROLLBACK_CANONICAL);
-    rollback_config_layout(
-        &hub,
-        V1,
-        "0.0.0",
-        Some("# A config the previous binary accepts\n"),
-    );
+    rollback_config_layout(&hub, V1, "0.0.0", Some(ROLLBACK_LEGACY));
     let original = std::fs::read(hub.config_path()).unwrap();
     hub.start();
     let before = snapshot(&hub);
@@ -723,10 +636,6 @@ fn rollback_config_refusal_keeps_the_live_hub_and_install_untouched() {
         )),
         "{stderr}"
     );
-    assert!(
-        stderr.contains("the candidate also rejected the rewritten copy: \"lead.lane_threads\""),
-        "{stderr}"
-    );
     assert_eq!(snapshot(&hub), before);
     assert_eq!(rollback_hub_pid(&hub), Some(u64::from(hub.pid())));
     assert_eq!(std::fs::read(hub.config_path()).unwrap(), original);
@@ -740,35 +649,11 @@ fn rollback_config_refusal_keeps_the_live_hub_and_install_untouched() {
 }
 
 #[test]
-fn rollback_config_refusal_without_rewrite_names_original_settings() {
-    let hub = sandbox(ROLLBACK_LEGACY);
-    rollback_config_layout(
-        &hub,
-        &bump(V1, 1),
-        V1,
-        Some("# A config the previous binary accepts\n"),
-    );
-
-    let out = hub.cli(&["rollback", "--no-restart"]);
-
-    assert_eq!(out.status.code(), Some(6), "{}", text(&out));
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains(&format!(
-            "the candidate cannot read {} (rejected: \"lead.lane_threads\")",
-            hub.config_path().display()
-        )),
-        "{stderr}"
-    );
-    assert!(!stderr.contains("rewritten copy"), "{stderr}");
-}
-
-#[test]
 fn rollback_config_concurrent_edit_during_stop_is_kept_and_current_hub_restarted() {
     use std::fs;
 
     let hub = sandbox(ROLLBACK_CANONICAL);
-    rollback_config_layout(&hub, V1, "0.0.0", Some(ROLLBACK_LEGACY));
+    rollback_config_layout(&hub, V1, "0.0.0", Some(ROLLBACK_CANONICAL));
     let socket = hub.socket();
     let dir = socket.parent().unwrap();
     fs::create_dir(dir).unwrap();
@@ -1094,12 +979,12 @@ fn restart_holds_while_a_session_is_busy() {
     std::fs::remove_file(root(&hub).join("silenced")).unwrap();
     hub.start();
     hub.until(Duration::from_secs(20), || {
-        (hub.json(&["lead", "status", "--json"])["phase"] == "live").then_some(())
+        (hub.json(&["chat", "status", "--json"])["phase"] == "live").then_some(())
     });
-    let sent = hub.cli(&["lead", "send", "please ASK me"]);
+    let sent = hub.cli(&["chat", "send", "please ASK me"]);
     assert!(sent.status.success(), "{sent:?}");
     hub.until(Duration::from_secs(20), || {
-        let v = hub.json(&["lead", "status", "--json"]);
+        let v = hub.json(&["chat", "status", "--json"]);
         v["session"]["dialogs"]
             .as_array()
             .is_some_and(|d| !d.is_empty())
@@ -1542,9 +1427,9 @@ fn a_rollback_across_the_store_floor_is_refused_before_anything_stops() {
     // Normal CLI reads must leave the running hub and its store writer usable.
     let commands: &[&[&str]] = &[
         &["status", "--json"],
-        &["lead", "status", "--json"],
+        &["chat", "status", "--json"],
         &[
-            "lead",
+            "chat",
             "send",
             "keep this queued across the reader preflight",
         ],

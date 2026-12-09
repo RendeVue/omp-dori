@@ -159,8 +159,6 @@ impl Hub {
             panics: self.supervisor.panics(),
             omp,
             sessions_refused: sessions,
-            // For 0.2.3 updaters only; removable once no 0.2.3 hub or CLI can still be updating.
-            quota_gate: crate::proto::legacy_gate(),
             lead,
             summary,
             resumed: self.resumed(),
@@ -216,6 +214,7 @@ impl Hub {
         let (lane_turns, lane_spend) = self.lanes.kept();
         Stats {
             rss_bytes: host::self_rss().await.ok(),
+            anon_bytes: host::self_anon(),
             tasks: u64::try_from(
                 tokio::runtime::Handle::current()
                     .metrics()

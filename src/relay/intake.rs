@@ -387,6 +387,7 @@ impl<R: Relay, T: Runtime> Round<R, T> {
             raw,
         };
         self.pipeline
+            .core
             .arrive(arrival, Some(read_at), &self.wake)
             .await
     }
@@ -455,7 +456,7 @@ impl<R: Relay, T: Runtime> Round<R, T> {
     }
 
     fn on_event(&self, event: &SessionEvent) {
-        self.pipeline.on_event(event);
+        self.pipeline.core.on_event(event);
         match event {
             SessionEvent::TurnStarted => {
                 self.turn_running.store(true, Ordering::Release);
@@ -479,6 +480,7 @@ impl<R: Relay, T: Runtime> Round<R, T> {
         let recovering = self.recovering.read().await;
         let drained = self
             .pipeline
+            .core
             .drain(|row| {
                 let me = Arc::clone(&me);
                 let blocked = recovering
@@ -512,7 +514,7 @@ impl<R: Relay, T: Runtime> Round<R, T> {
 
     async fn handle(&self, row: &QueueRow) -> Result<Step, String> {
         // A live arrival still committing: the next round hands it off with its read time.
-        let Ok(read_at) = self.pipeline.read_at(&row.room, &row.message) else {
+        let Ok(read_at) = self.pipeline.core.read_at(&row.room, &row.message) else {
             return Ok(Step::Deferred);
         };
         let inbound = match self.pipeline.relay.normalise(row) {
@@ -526,14 +528,20 @@ impl<R: Relay, T: Runtime> Round<R, T> {
                         ("fault", &fault),
                     ],
                 );
-                self.pipeline.finish(&row.room, &row.message, None).await?;
+                self.pipeline
+                    .core
+                    .finish(&row.room, &row.message, None)
+                    .await?;
                 return Ok(Step::Done);
             }
         };
-        if let Some(step) = self.pipeline.resume(row, &inbound, read_at).await? {
+        if let Some(step) = self.pipeline.core.resume(row, &inbound, read_at).await? {
             return Ok(step);
         }
-        self.pipeline.hand_off(row, &inbound, read_at, None).await
+        self.pipeline
+            .core
+            .hand_off(row, &inbound, read_at, None)
+            .await
     }
 }
 
