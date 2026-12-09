@@ -675,6 +675,11 @@ impl<R: Runtime> Lanes<R> {
                 SessionEvent::DialogOpened { .. } | SessionEvent::DialogClosed { .. } => {
                     self.dialogs_changed();
                 }
+                // The session tells it once until a model answer comes after it or the session
+                // starts again.
+                SessionEvent::CostCapped { message } => {
+                    self.alert(&key, "cost cap reached", &message, true).await;
+                }
                 SessionEvent::LinkLost => {
                     let why = "the terminal session's bridge was silent for 45 s";
                     self.keep(&key, |r| r.lost = Some(why.into())).await;

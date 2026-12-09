@@ -104,6 +104,16 @@ fn said(key: &str, what: &str) -> Said {
             "보류 중에 턴을 시작했습니다. 계속하라고 하실 때까지 보류 상태입니다.",
             "It started a turn while on hold; it stays on hold until you continue it.",
         ),
+        // Short first line; the ways to go on follow on lines of their own, so a post that cuts
+        // each line at 400 characters keeps them whatever the key.
+        "cost cap reached" => (
+            "OMP 비용 한도에 닿았습니다. 한도를 올리기 전까지 OMP가 모델 요청을 보내지 않아, 모델이 답해야 하는 이후 메시지도 모두 같은 오류로 끝납니다.\n\
+             - 한도가 OMP 설정 session.maxCost라면 거기서 올리세요. 다음 요청부터 적용되며 다시 시작할 필요가 없습니다.\n\
+             - [sessions] extra_flags의 --max-cost라면 고친 뒤 `cataly config reload`를 하고 Cataly에게 이 작업 세션을 다시 시작해 달라고 하세요.",
+            "It reached OMP's cost cap: until the cap is raised, OMP sends no model requests for it, and every later message that needs one ends with the same error.\n\
+             - If the cap is OMP's session.maxCost setting, raise it there: the next request uses it, no restart needed.\n\
+             - If it is --max-cost in [sessions] extra_flags, change it, run `cataly config reload` and ask Cataly to restart this work session.",
+        ),
         "connection lost" => (
             "세션 연결에서 응답이 없습니다. 작업 프로세스는 아직 실행 중일 수 있습니다.",
             "Its connection is not responding. Its process may still be running.",
@@ -552,5 +562,23 @@ mod tests {
             rig.posts()[1].1,
             "a-1: OMP가 목표를 받지 않아 목표 없이 진행합니다."
         );
+    }
+
+    /// The cost cap's words keep the ways to go on, each on its own line under the 400-character
+    /// cut of a post, with the longest work session key.
+    #[test]
+    fn the_cost_cap_alert_keeps_its_steps_with_a_long_key() {
+        let key = "k".repeat(61);
+        for language in [Language::Korean, Language::English] {
+            let words = said(&key, "cost cap reached").into_words(language);
+            assert_eq!(words.lines().count(), 3, "{words}");
+            assert!(
+                words.lines().all(|l| l.chars().count() < TEXT_MAX),
+                "{words}"
+            );
+            for step in ["session.maxCost", "--max-cost", "cataly config reload"] {
+                assert!(words.contains(step), "{step}: {words}");
+            }
+        }
     }
 }

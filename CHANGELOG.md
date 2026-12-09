@@ -128,6 +128,8 @@
 
 ### Fixes
 
+- When a headless work session is busy, a refused model change now tells the caller when to
+  retry. The request is not queued and does not change the current model.
 - The bridge link is placed and looked for where OMP reads it when `PI_CONFIG_DIR` names OMP's
   profile folder: `~/<PI_CONFIG_DIR>/agent/extensions`, as OMP 19.1.1 and later resolve it. Cataly
   passed the variable on to OMP but kept the link in `~/.omp/agent/extensions`, so a hub started
@@ -145,9 +147,28 @@
   replaces both and keeps the start, and `cataly pr list` shows them. A PR followed without a
   work session, or for one that is closed or gone, reports as before. 0.2.11 and 0.2.12 read a
   linked follow as a plain one.
+- A cost cap set in OMP no longer silences Cataly unnoticed. `docs/config.md` told owners to put
+  `--max-cost` or `--max-time` in `[sessions] extra_flags` as if they limited work sessions only;
+  those flags, like OMP's `session.maxCost`, reach every session Cataly hosts, its own chat too,
+  which lives for days. Once a session reaches its cost cap, OMP refuses every later request of it
+  until the cap is raised, and Cataly treated that as an ordinary failed turn. Now the hub tells
+  you once per session, until the model answers again or the session starts again: in your
+  home room when Cataly's chat is capped (event `session.cost_capped`), as an urgent alert in its
+  thread when a work session is, its own goal turns included. Each says how to go on: raise OMP's
+  `session.maxCost` (no restart), or change `--max-cost`, run `cataly config reload` and restart
+  the session. `cataly config check` warns once when `extra_flags` holds `--max-cost`,
+  `--warn-cost` or `--max-time`, by flag name: it names them, says they reach every hosted session,
+  Cataly's chat included, and that only the cost cap stops requests (after `--max-time` OMP runs
+  no more model turns). Values are left to OMP, which refuses an invalid one at start; the file
+  stays valid. A session in the terminal runtime
+  shows the cap in its terminal only.
 
 ### Internal
 
+- The hosted contract test against the latest OMP passes on OMP 19.4.10, where the `task` tool
+  always runs its subagent in the background and answers with a spawn receipt: the structured
+  child's result is read from the completion notice that follows. 19.1.1 and 19.4.2 still answer
+  in the tool result, and the test reads it there.
 - Unit tests and the npm package test no longer fail now and then with "Text file busy" when
   they run a script or binary they just wrote: `cp`, a child process, writes the file they run.
 - `docs/measurements.md` records the 0.2.12 baseline: the idle hub's own CPU and that of the
@@ -194,6 +215,10 @@
   run printed: linux-x64 21,080,984 bytes with voice and 12,384,656 without, linux-arm64
   17,190,712 and 10,636,976), and for the two macOS targets what `main` printed after it
   (darwin-arm64 16,140,688 and 9,560,992, darwin-x64 19,564,488 and 11,213,624).
+- The hub soak runs every week on one linux-x64 runner (`.github/workflows/soak.yml`), with the
+  service unit's allocator settings and a budget for the anonymous memory's slope
+  (`CATALY_SOAK_ANON_KIB`, measured in `docs/measurements.md`); a soak over it fails the run. It
+  never runs on a pull request.
 - CI's `cargo deny` job counts the packages the default and the voice release build depend on,
   proc macros included, on each release target (88 and 256 on linux-x64 today), and fails when a
   count differs from its line in `scripts/dependency-ceilings`. A pull request that adds a

@@ -487,6 +487,7 @@ fn config_check(file: Option<&Path>, default_file: &Path, as_json: bool) -> Resu
                 );
             }
             soon.extend(c.alias_warnings);
+            soon.extend(c.sessions.limit_warning());
             // A panel image the hub cannot use falls back to the embedded one; the file is still
             // valid configuration.
             soon.extend(crate::jobs::ops::media::warnings(&c.ops));

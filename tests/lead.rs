@@ -1041,6 +1041,60 @@ fn a_quota_block_survives_sleep_and_restart_until_a_turn_completes() {
     assert!(hub.stop().success());
 }
 
+/// The owner events `session.cost_capped` stored so far; read from the store, so also after a stop.
+fn cap_events(hub: &TestHub) -> Vec<String> {
+    let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
+    db.busy_timeout(Duration::from_secs(10)).unwrap();
+    let mut q = db
+        .prepare("SELECT text FROM events WHERE kind = 'session.cost_capped' ORDER BY id")
+        .unwrap();
+    q.query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// A turn reaching OMP's cost cap tells the owner once, directly: every later message that needs
+/// a model request ends there too until the cap is raised, and Cataly cannot answer. A model answer
+/// after the notice re-arms it. The cap is no usage-limit block. Counted after the hub stopped,
+/// every notice raised is stored: three capped turns with one answered between the second and
+/// third make exactly two.
+#[test]
+fn a_cost_cap_tells_the_owner_once_until_the_model_answers_again() {
+    let mut hub = sleepy_hub(&[], "1s", "idle_sleep = \"0s\"\n", "");
+    hub.fixture("omp", "cost-cap", Some("CAP-HIT"));
+    hub.start();
+    let lead = taking_input(&hub, &Value::Null);
+    let file = lead["session"]["session_file"].clone();
+    let send = |text: &str| {
+        assert!(hub.cli(&["chat", "send", text]).status.success());
+        hub.until(Duration::from_secs(20), || {
+            (user_entries(&file, text) == 1).then_some(())
+        });
+    };
+    send("CAP-HIT one");
+    hub.until(Duration::from_secs(20), || {
+        (cap_events(&hub).len() == 1).then_some(())
+    });
+    let first = cap_events(&hub);
+    for said in [
+        "session.maxCost",
+        "cataly config reload",
+        "cataly chat stop",
+    ] {
+        assert!(first[0].contains(said), "{said}: {first:?}");
+    }
+    assert!(lead_view(&hub)["session"]["quota_blocked"].is_null());
+    send("CAP-HIT two");
+    send("PLAIN-1");
+    send("CAP-HIT three");
+    hub.until(Duration::from_secs(20), || {
+        (cap_events(&hub).len() == 2).then_some(())
+    });
+    assert!(hub.stop().success());
+    assert_eq!(cap_events(&hub).len(), 2, "{:?}", cap_events(&hub));
+}
+
 /// `idle_sleep = "0s"` turns sleep off.
 #[test]
 fn zero_idle_sleep_never_sleeps() {
