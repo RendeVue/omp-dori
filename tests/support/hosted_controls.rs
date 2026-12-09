@@ -3,8 +3,9 @@ use std::process::{Child, Command, Stdio};
 
 use serde_json::{Value, json};
 
-use crate::hosted_harness::{Hosted, WAIT, installed_omp};
+use crate::hosted_harness::{Hosted, WAIT};
 use crate::policy::{self, Role};
+use crate::support::contract::installed_omp;
 use crate::support::path_without_omp;
 
 pub(crate) const UNKNOWN: &str = "unclassified_stock_fixture";

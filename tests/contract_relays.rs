@@ -13,11 +13,11 @@
 
 mod support;
 
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use support::TestHub;
+use support::contract::{enabled, installed_omp};
 use support::discord::FakeDiscord;
 use support::model::{FakeModel, models_yml};
 use support::slack::{self as fake_slack, FakeSlack};
@@ -28,25 +28,6 @@ const CH: &str = "600000000000000001";
 const DM: &str = "D0OWNER";
 const RELAYS: [&str; 3] = ["discord", "telegram", "slack"];
 const WAIT: Duration = Duration::from_secs(120);
-
-fn enabled() -> bool {
-    let on = std::env::var("CATALY_CONTRACT_OMP").as_deref() == Ok("1");
-    if !on {
-        eprintln!("skipped: set CATALY_CONTRACT_OMP=1 to run the OMP contract suite");
-    }
-    on
-}
-
-fn installed_omp() -> PathBuf {
-    if let Some(path) = std::env::var_os("CATALY_CONTRACT_OMP_PATH") {
-        return PathBuf::from(path);
-    }
-    let path = std::env::var_os("PATH").expect("PATH");
-    std::env::split_paths(&path)
-        .map(|dir| dir.join("omp"))
-        .find(|p| p.is_file())
-        .expect("omp on PATH")
-}
 
 /// A hub whose lead runs stock OMP on the fake model, with all three relays on their fakes.
 fn hub(tg: &FakeTelegram, slack: &FakeSlack, discord: &FakeDiscord, model: &FakeModel) -> TestHub {
@@ -81,7 +62,7 @@ fn hub(tg: &FakeTelegram, slack: &FakeSlack, discord: &FakeDiscord, model: &Fake
 fn settled(hub: &TestHub) {
     let deadline = Instant::now() + WAIT;
     loop {
-        let lead = hub.json(&["lead", "status", "--json"]);
+        let lead = hub.json(&["chat", "status", "--json"]);
         let relays: Vec<Value> = RELAYS
             .iter()
             .map(|r| hub.json(&["status", r, "--json"]))

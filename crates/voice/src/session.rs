@@ -1113,7 +1113,7 @@ impl<H: VoiceHost> Session<H> {
         ) {
             Err("the session is ending; nothing was run".to_string())
         } else {
-            tools::parse(name, args, |warning| self.host.log(warning))
+            tools::parse(name, args)
         };
         let status = matches!(parsed, Ok(Call::Status { .. }));
         if let Some(d) = self.delegations.iter_mut().find(|d| d.id == delegation) {

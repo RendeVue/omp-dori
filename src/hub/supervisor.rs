@@ -4,6 +4,7 @@
 
 use std::collections::VecDeque;
 use std::fmt::Display;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -86,17 +87,19 @@ impl Supervisor {
         Fut: Future<Output = Result<(), E>> + Send + 'static,
         E: Display + Send + 'static,
     {
+        let factory: Factory = Box::new(move || {
+            let run = factory();
+            Box::pin(async move { run.await.map_err(|e| e.to_string()) })
+        });
         let inner = Arc::clone(&self.0);
         tokio::spawn(async move { supervise(&inner, name, factory).await });
     }
 }
 
-async fn supervise<F, Fut, E>(inner: &Inner, name: &'static str, factory: F)
-where
-    F: Fn() -> Fut + Send + 'static,
-    Fut: Future<Output = Result<(), E>> + Send + 'static,
-    E: Display + Send + 'static,
-{
+/// A [`Supervisor::spawn`] factory with its future and error types erased.
+type Factory = Box<dyn Fn() -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>> + Send>;
+
+async fn supervise(inner: &Inner, name: &'static str, factory: Factory) {
     let policy = inner.policy;
     let mut shutdown = inner.shutdown.clone();
     let mut recent: VecDeque<Instant> = VecDeque::new();

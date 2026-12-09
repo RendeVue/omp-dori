@@ -124,11 +124,7 @@ impl Call {
 }
 
 /// Parses a call; the error is the explanatory failure returned to the backend.
-pub(crate) fn parse(
-    name: &str,
-    arguments: &str,
-    mut warn: impl FnMut(&str),
-) -> Result<Call, String> {
+pub(crate) fn parse(name: &str, arguments: &str) -> Result<Call, String> {
     let args: Value =
         serde_json::from_str(arguments).map_err(|_| "arguments are not JSON".to_string())?;
     let Some(obj) = args.as_object() else {
@@ -140,14 +136,9 @@ pub(crate) fn parse(
                 return Err("parts must be a list".into());
             };
             let mut parts = Vec::new();
-            if list.iter().any(|part| part == "lanes") {
-                warn(
-                    "voice status part lanes is now work; the old name is supported for one version",
-                );
-            }
             for p in list {
                 let part = match p.as_str() {
-                    Some("work" | "lanes") => StatusPart::Lanes,
+                    Some("work") => StatusPart::Lanes,
                     Some("reports") => StatusPart::Reports,
                     _ => return Err("parts may contain only work and reports".into()),
                 };
@@ -174,12 +165,7 @@ pub(crate) fn parse(
                 .map(Call::Note)
                 .ok_or_else(|| "the note is empty".into())
         }
-        "pass_to_cataly" | "pass_to_lead" => {
-            if name == "pass_to_lead" {
-                warn(
-                    "pass_to_lead is now pass_to_cataly; the old name is supported for one version",
-                );
-            }
+        "pass_to_cataly" => {
             let text = obj.get("request").and_then(Value::as_str).unwrap_or("");
             let high_risk = obj
                 .get("high_risk")
@@ -202,45 +188,12 @@ pub(crate) fn cut(text: &str, max: usize) -> String {
 mod tests {
     use super::*;
 
-    fn parse(name: &str, arguments: &str) -> Result<Call, String> {
-        super::parse(name, arguments, |_| {})
-    }
-
-    #[test]
-    fn old_voice_names_keep_the_same_calls_and_warn_once() {
-        for (old, new, args) in [
-            (
-                "pass_to_lead",
-                "pass_to_cataly",
-                r#"{"request":"check ci"}"#,
-            ),
-            (
-                "read_status",
-                "read_status",
-                r#"{"parts":["work","lanes","lanes"]}"#,
-            ),
-        ] {
-            let mut warnings = Vec::new();
-            let old_call =
-                super::parse(old, args, |warning| warnings.push(warning.to_string())).unwrap();
-            let canonical_args = if new == "read_status" {
-                r#"{"parts":["work"]}"#
-            } else {
-                args
-            };
-            let new_call =
-                super::parse(new, canonical_args, |warning| panic!("{warning}")).unwrap();
-            assert_eq!(old_call, new_call);
-            assert_eq!(warnings.len(), 1);
-        }
-    }
-
     #[test]
     fn status_arguments() {
         assert_eq!(
             parse(
                 "read_status",
-                r#"{"parts":["lanes","lanes"],"early_update":true}"#
+                r#"{"parts":["work","work"],"early_update":true}"#
             ),
             Ok(Call::Status {
                 parts: vec![StatusPart::Lanes],
@@ -254,7 +207,7 @@ mod tests {
         assert!(parse("run_shell", "{}").is_err());
         assert_eq!(
             parse(
-                "pass_to_lead",
+                "pass_to_cataly",
                 r#"{"request":"check `ci`","high_risk":false}"#
             ),
             Ok(Call::Pass {

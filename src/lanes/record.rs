@@ -47,7 +47,8 @@ impl State {
     }
 }
 
-/// No longer used; written for one version so 0.2.10 still reads the record after a rollback.
+/// No longer used; written because the 0.2.11 and 0.2.12 readers fail without it. This reader
+/// does not need it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Ceilings {
     pub(crate) minutes: Option<f64>,
@@ -91,24 +92,31 @@ pub(crate) struct Grant {
 /// The lane pass's memory of one run (WS req. 18, 24-27, LANE req. 47).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Watch {
-    /// No longer used; written for one version so 0.2.10 still reads the record after a rollback.
+    /// No longer used; written because the 0.2.11 and 0.2.12 readers fail without it. This reader
+    /// does not need it.
+    #[serde(default)]
     pub(crate) round_ms: i64,
     /// As `round_ms`.
+    #[serde(default)]
     pub(crate) reminders: u8,
     /// As `round_ms`.
+    #[serde(default)]
     pub(crate) alerted: bool,
     /// As `round_ms`.
+    #[serde(default)]
     pub(crate) stuck: bool,
     /// As `round_ms`.
+    #[serde(default)]
     pub(crate) active_ms: i64,
-    /// As `round_ms`.
+    /// No longer used; written for one version so 0.2.10 still reads the record after a rollback.
     pub(crate) ceiling: Option<String>,
     /// As `round_ms`.
+    #[serde(default)]
     pub(crate) ceiling_warned: Vec<String>,
     pub(crate) dialogs: Vec<String>,
     /// A held lane started a turn and the lead heard it for this active stretch (LANE req. 47).
     pub(crate) active_noticed: bool,
-    /// As `round_ms`.
+    /// As `ceiling`.
     pub(crate) thread_post_ms: Option<i64>,
     /// Why the owner's or the lead's messages wait undelivered, once the lead heard it.
     #[serde(default)]
@@ -130,7 +138,9 @@ pub(crate) struct Record {
     pub(crate) thinking: Option<String>,
     pub(crate) origin: Option<String>,
     pub(crate) look_only: bool,
-    /// No longer used; written for one version so 0.2.10 still reads the record after a rollback.
+    /// No longer used; written because the 0.2.11 and 0.2.12 readers fail without it. This reader
+    /// does not need it.
+    #[serde(default)]
     pub(crate) ceilings: Ceilings,
     pub(crate) worktrees: Vec<String>,
     pub(crate) state: State,
@@ -161,9 +171,13 @@ pub(crate) struct Record {
     pub(crate) intent: Option<Intent>,
     pub(crate) receipt: Vec<String>,
     pub(crate) lost: Option<String>,
-    /// Retired shell fields, still written for one version so 0.2.8 rollback can read the record.
+    /// Retired shell fields. `deny`, `allow` and `grants` are written because the 0.2.11 and 0.2.12
+    /// readers fail without them; this reader does not need them.
+    #[serde(default)]
     pub(crate) deny: Vec<String>,
+    #[serde(default)]
     pub(crate) allow: Vec<String>,
+    #[serde(default)]
     pub(crate) grants: Vec<Grant>,
     pub(crate) last_block: Option<(String, Vec<usize>)>,
     /// An uncertain delivery, retained for status and worktree preservation.

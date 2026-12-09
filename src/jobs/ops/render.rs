@@ -199,6 +199,17 @@ impl Default for People {
     }
 }
 
+impl People {
+    /// Whether the hub rests: the lead asleep or stopped, no work session open and no session
+    /// live. An unreadable work list counts as open.
+    pub(crate) fn resting(&self) -> bool {
+        matches!(self.lead, LeadState::Asleep | LeadState::Stopped)
+            && self.work.is_empty()
+            && self.work_error.is_none()
+            && self.models.is_empty()
+    }
+}
+
 /// A worker's state in a few words. One that is not connected while its lost lanes wait for it is
 /// reconnecting; an idle one whose check answered is reachable.
 fn worker_state(w: &WorkerLine, lang: Language) -> &'static str {
@@ -1359,6 +1370,20 @@ pub(crate) fn line(r: &Recent, lang: Language) -> String {
                 format!("🔋 {p} usage at {pc}%"),
             )
         }
+        "quota.pace" => {
+            let (p, pc, left) = (get(r, "provider"), get(r, "percent"), get(r, "runs_out_in"));
+            pick(
+                format!("🔋 {p} 사용량 {pc}%, 이 속도면 {left} 뒤 소진"),
+                format!("🔋 {p} usage at {pc}%, runs out in {left} at this rate"),
+            )
+        }
+        "quota.login_expired" => {
+            let p = get(r, "provider");
+            pick(
+                format!("🔑 {p} 로그인이 만료됐어요. `omp login`으로 다시 로그인해 주세요"),
+                format!("🔑 {p} login expired. Sign in again with `omp login`"),
+            )
+        }
         "quota.recovered" => {
             let (p, pc) = (get(r, "provider"), get(r, "percent"));
             pick(
@@ -2482,5 +2507,41 @@ pub(crate) mod tests {
             assert_eq!(line(&low(cause), Language::Korean), ko);
             assert_eq!(line(&low(cause), Language::English), en);
         }
+    }
+
+    #[test]
+    fn the_hub_rests_only_with_the_lead_down_and_nothing_open() {
+        let down = |lead| People {
+            lead,
+            ..People::default()
+        };
+        assert!(down(LeadState::Asleep).resting());
+        assert!(down(LeadState::Stopped).resting());
+        for lead in [
+            LeadState::Working,
+            LeadState::Idle,
+            LeadState::Blocked,
+            LeadState::Error,
+            LeadState::Starting,
+            LeadState::Recovering,
+            LeadState::Held,
+            LeadState::Off,
+        ] {
+            assert!(!down(lead).resting(), "{lead:?}");
+        }
+        let mut live = down(LeadState::Asleep);
+        live.models.push("p/m".into());
+        assert!(!live.resting());
+        let mut open = down(LeadState::Asleep);
+        open.work.push(work::Line {
+            key: "k".into(),
+            run: "r".into(),
+            title: "t".into(),
+            status: ThreadStatus::Done,
+        });
+        assert!(!open.resting());
+        let mut unread = down(LeadState::Asleep);
+        unread.work_error = Some("unreadable".into());
+        assert!(!unread.resting());
     }
 }

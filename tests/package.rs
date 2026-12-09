@@ -262,7 +262,17 @@ fn fake_path(hub: &TestHub) -> PathBuf {
 fn place_package(dir: &Path) -> PathBuf {
     std::fs::create_dir_all(dir).unwrap();
     let binary = dir.join("cataly");
-    std::fs::copy(BIN, &binary).unwrap();
+    // `cp`, a child, writes the copy: one this process opened for writing could still be open in
+    // a child another test forked and has not yet exec'd, and running it would fail with "Text
+    // file busy".
+    assert!(
+        Command::new("cp")
+            .arg(BIN)
+            .arg(&binary)
+            .status()
+            .unwrap()
+            .success()
+    );
     let ext = Command::new(BIN).arg("extension").output().unwrap();
     std::fs::write(dir.join("cataly.ts"), ext.stdout).unwrap();
     binary

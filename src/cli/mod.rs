@@ -55,29 +55,6 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// Bound for `job run`: the longest job time limit plus the kill grace and margin.
 const RUN_TIMEOUT: Duration = Duration::from_mins(24 * 60 + 2);
 
-/// `cataly slot <name> [flags] -- <command> [args]`, kept for one version after slots were
-/// removed: warns, then becomes the command (no slot is waited for), so it gets every signal and
-/// its exit status is the command's. 127 when the command cannot start, as before.
-fn retired_slot(words: &[String]) -> u8 {
-    use std::os::unix::process::CommandExt as _;
-    let command = words
-        .iter()
-        .position(|w| w == "--")
-        .and_then(|split| words.get(split + 1..))
-        .and_then(<[String]>::split_first);
-    let Some((program, rest)) = command else {
-        out::error_line("cataly slot: usage: cataly slot <name> -- <command> [args]");
-        return exit::USAGE;
-    };
-    out::error_line(
-        "cataly slot is deprecated and goes in the next version: the command runs now, without a \
-         slot. To run heavy commands one at a time, use flock <lock file> <command>.",
-    );
-    let error = std::process::Command::new(program).args(rest).exec();
-    out::error_line(&format!("cataly slot: {program}: {error}"));
-    127
-}
-
 /// Entry point of the binary.
 pub(crate) fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
@@ -94,10 +71,7 @@ pub(crate) fn main() -> ExitCode {
     else {
         return ExitCode::from(fail(exit::USAGE, "command arguments must be UTF-8"));
     };
-    if words.first().map(String::as_str) == Some("slot") {
-        return ExitCode::from(retired_slot(words.get(1..).unwrap_or_default()));
-    }
-    let parsed = match args::parse(&words, |warning| out::error_line(&warning)) {
+    let parsed = match args::parse(&words) {
         Ok(Invocation::Run(parsed)) => parsed,
         Ok(Invocation::Help(spec)) => {
             out::text(&help(spec, help_language()));
@@ -191,9 +165,6 @@ fn execute(p: &Parsed, paths: &Paths) -> Result<(), Failure> {
     }
     if let Some(done) = install::run(p, paths) {
         return done;
-    }
-    if p.is(&["limits"]) {
-        return omp_usage(p, paths);
     }
     let mut hub = Client::connect(&paths.socket)?;
     if let Some(done) = owner_verbs(p, &mut hub, as_json) {
@@ -604,11 +575,15 @@ fn status(p: &Parsed, hub: &mut Client, paths: &Paths, as_json: bool) -> Result<
     } else {
         p.args.first().map_or("hub", String::as_str)
     };
-    let area = serde_json::from_value::<StatusArea>(json!(typed)).map_err(|_| {
-        Failure::Usage(format!(
-            "unknown status area '{typed}'; see cataly status --help"
-        ))
-    })?;
+    // `lead` and `lanes` name the chat and work areas on the wire only.
+    let area = Some(typed)
+        .filter(|t| !matches!(*t, "lead" | "lanes"))
+        .and_then(|t| serde_json::from_value::<StatusArea>(json!(t)).ok())
+        .ok_or_else(|| {
+            Failure::Usage(format!(
+                "unknown status area '{typed}'; see cataly status --help"
+            ))
+        })?;
     let key = p.args.get(1).cloned();
     let all = p.flag("--all");
     let dialog = p.value("--dialog").map(str::to_string);
@@ -748,8 +723,10 @@ fn print_lanes(rows: &[Value]) {
         let minutes = row["opened_ms"]
             .as_i64()
             .map_or(0, |at| (now - at) / 60_000);
+        let progress = lead::progress_text(&row["progress"])
+            .map_or_else(String::new, |progress| format!(" | {progress}"));
         out::line(&format!(
-            "{key} [{}] {} | {minutes}m | agent {} | goal {} | approvals {} | {report}",
+            "{key} [{}] {} | {minutes}m | agent {} | goal {} | approvals {}{progress} | {report}",
             field("thread"),
             field("summary"),
             field("agent"),
@@ -835,66 +812,6 @@ fn print_voice(v: &Value) {
     }
 }
 
-/// 0.2.10's `pr follow` and `pr unfollow`, kept for one version.
-fn pr_follow(hub: &mut Client, p: &Parsed, verb: &str, as_json: bool) -> Result<(), Failure> {
-    let m = if verb == "follow" {
-        method::PR_FOLLOW
-    } else {
-        method::PR_UNFOLLOW
-    };
-    let params = json!({ "target": p.args.first(), "job": p.value("--job") });
-    let v = hub.call(m, params, CALL_TIMEOUT)?;
-    show(v, as_json, |v: Value| {
-        out::line(&format!(
-            "{verb}ing {}",
-            v.get("pr").and_then(Value::as_str).unwrap_or_default()
-        ));
-    })
-}
-
-/// 0.2.10's `job enable` and `job disable`, kept for one version.
-fn job_hold(hub: &mut Client, p: &Parsed, enable: bool, as_json: bool) -> Result<(), Failure> {
-    let name = p.args.first().cloned().unwrap_or_default();
-    let (m, params) = if enable {
-        (
-            method::JOB_ENABLE,
-            json!({ "name": name, "ack": p.flag("--ack") }),
-        )
-    } else {
-        (method::JOB_DISABLE, json!({ "name": name }))
-    };
-    let v = hub.call(m, params, CALL_TIMEOUT)?;
-    show(v, as_json, |_: Value| {
-        let state = if enable { "resumed" } else { "on hold" };
-        out::line(&format!("job {name} {state}"));
-    })
-}
-
-/// 0.2.10's `limits`, kept for one version: OMP's `usage`, which replaced it, run with the
-/// configured OMP (`--json` passed on). `--refresh` has no counterpart and reads now anyway.
-fn omp_usage(p: &Parsed, paths: &Paths) -> Result<(), Failure> {
-    let omp = config::load(&paths.config_file)
-        .map_or_else(|_| config::Config::default().omp.path, |c| c.omp.path);
-    let program = crate::omp::resolve(&omp)
-        .ok_or_else(|| Failure::Refused(format!("omp not found at '{omp}'; run omp usage")))?;
-    let mut command = std::process::Command::new(program);
-    command.arg("usage");
-    if p.flag("--json") {
-        command.arg("--json");
-    }
-    let status = command
-        .status()
-        .map_err(|e| Failure::Refused(format!("omp usage did not start: {e}")))?;
-    match status.code() {
-        Some(0) => Ok(()),
-        code => Err(Failure::Status(
-            code.and_then(|c| u8::try_from(c).ok())
-                .unwrap_or(exit::FAILED),
-            "omp usage failed".into(),
-        )),
-    }
-}
-
 /// Recovery and specialised owner verbs; `None` for anything else.
 fn owner_verbs(p: &Parsed, hub: &mut Client, as_json: bool) -> Option<Result<(), Failure>> {
     if let Some(done) = lead::verbs(p, hub, as_json) {
@@ -907,19 +824,6 @@ fn owner_verbs(p: &Parsed, hub: &mut Client, as_json: bool) -> Option<Result<(),
         ["health"] => health(hub, as_json),
         ["work", op @ ("interrupt" | "answer")] => lane_recovery(hub, p, op, as_json),
         ["voice", "reply"] => voice_reply(hub, p, as_json),
-        ["pr", verb @ ("follow" | "unfollow")] => pr_follow(hub, p, verb, as_json),
-        ["job", verb @ ("enable" | "disable")] => job_hold(hub, p, *verb == "enable", as_json),
-        ["voice", "restart"] => hub
-            .call(method::VOICE_RESTART, json!({}), CALL_TIMEOUT)
-            .map_err(Failure::from)
-            .and_then(|v| {
-                show(v, as_json, |v: Value| {
-                    out::line(&match v.get("lifted").and_then(Value::as_str) {
-                        Some(r) => format!("voice hold lifted ({r}); voice starts again"),
-                        None => "voice starts again".into(),
-                    });
-                })
-            }),
         ["pr", "list"] => hub
             .call(method::PR_LIST, json!({}), CALL_TIMEOUT)
             .map_err(Failure::from)
@@ -1002,10 +906,11 @@ fn mib(bytes: u64) -> String {
 }
 
 fn print_stats(s: &Stats) {
-    out::line(&format!(
-        "hub memory      {}",
-        s.rss_bytes.map_or_else(|| "unavailable".into(), mib)
-    ));
+    let mut memory = s.rss_bytes.map_or_else(|| "unavailable".into(), mib);
+    if let Some(anon) = s.anon_bytes {
+        let _ = write!(memory, ", {} of it its own data", mib(anon));
+    }
+    out::line(&format!("hub memory      {memory}"));
     if let Some(m) = &s.host_memory {
         let mut line = format!(
             "host memory     {} available of {}",

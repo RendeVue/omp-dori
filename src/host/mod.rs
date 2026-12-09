@@ -320,6 +320,9 @@ pub(crate) struct Snapshot {
     /// The latest thinking level reported by OMP for this conversation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) thinking: Option<String>,
+    /// The todo progress and context use of OMP's latest readback.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) progress: Option<dialogs::Progress>,
     pub(crate) requested_model: String,
     pub(crate) turn_started_ms: Option<i64>,
     /// When the last turn was seen over. Delivery confirmation times a follow-up, which waited

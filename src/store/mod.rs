@@ -28,8 +28,8 @@ use writer::Request;
 
 /// Read connections kept open.
 const READERS: usize = 2;
-/// Page cache per connection, in KiB (DESIGN 7.2: 2 MiB).
-const CACHE_KIB: i64 = 2048;
+/// Page cache of the writer's connection, in KiB (DESIGN 7.2: 1 MiB); a reader's is a quarter.
+const CACHE_KIB: i64 = 1024;
 /// How long the writer waits for the write lock while another connection holds it for a moment
 /// (a reader re-reading a WAL index it caught mid-update, a checkpoint, the owner's `sqlite3`).
 /// A lock held longer fails the write, and the hub exits.
@@ -49,6 +49,10 @@ pub(crate) enum StoreError {
         backup: PathBuf,
     },
 }
+
+/// A [`Store::read`] closure with its result type erased.
+type ErasedRead =
+    Box<dyn FnOnce(&Reads) -> Result<Box<dyn std::any::Any + Send>, rusqlite::Error> + Send>;
 
 impl StoreError {
     pub(crate) fn class(&self) -> ErrorClass {
@@ -432,6 +436,22 @@ impl Store {
         &self,
         f: impl FnOnce(&Reads) -> Result<T, rusqlite::Error> + Send + 'static,
     ) -> Result<T, StoreError> {
+        let value = self
+            .read_erased(Box::new(move |reads| {
+                f(reads).map(|v| Box::new(v) as Box<dyn std::any::Any + Send>)
+            }))
+            .await?;
+        value
+            .downcast::<T>()
+            .map(|v| *v)
+            .map_err(|_| StoreError::Io("read task: result type mismatch".into()))
+    }
+
+    /// The one copy of [`Store::read`]'s blocking-pool machinery, shared by every caller.
+    async fn read_erased(
+        &self,
+        f: ErasedRead,
+    ) -> Result<Box<dyn std::any::Any + Send>, StoreError> {
         let pool = Arc::clone(&self.readers);
         tokio::task::spawn_blocking(move || {
             let reads = pool.take()?;
@@ -505,9 +525,10 @@ impl ReaderPool {
             &self.path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
-        conn.execute_batch(
-            "PRAGMA busy_timeout=250; PRAGMA cache_size=-512; PRAGMA query_only=ON;",
-        )?;
+        conn.execute_batch(&format!(
+            "PRAGMA busy_timeout=250; PRAGMA cache_size=-{}; PRAGMA query_only=ON;",
+            CACHE_KIB / 4
+        ))?;
         Ok(Reads(conn))
     }
 

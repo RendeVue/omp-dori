@@ -107,7 +107,7 @@ pub(crate) async fn step<H: VoiceHost>(
                     .map_err(|_| "unreadable backend answer".to_string()),
                 Posted::Rejected(status, _) => Err(format!("the backend refused it ({status})")),
                 Posted::Uncertain(e) | Posted::Failed(e) => {
-                    Err(format!("the backend call failed: {}", short(&e)))
+                    Err(format!("the backend call failed: {}", text::short(&e)))
                 }
             }
         }
@@ -191,10 +191,6 @@ fn output(answer: &Value) -> impl Iterator<Item = &Value> {
 /// The result item for one call.
 pub(crate) fn call_output(call_id: &str, output: &str) -> Value {
     json!({"type": "function_call_output", "call_id": call_id, "output": output})
-}
-
-fn short(s: &str) -> String {
-    s.chars().take(160).collect()
 }
 
 #[cfg(test)]

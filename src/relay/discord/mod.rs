@@ -54,8 +54,6 @@ const ARCHIVED_THREAD: u64 = 50_083;
 const EPOCH_MS: u64 = 1_420_070_400_000;
 /// The receipt mark, hourglass not done (U+23F3), URL-encoded for the reaction route.
 pub(crate) const SEEN: &str = "%E2%8F%B3";
-/// 0.2.10's receipt mark, eyes (U+1F440): taken off a request it marked once that is answered.
-pub(crate) const SEEN_BEFORE: &str = "%F0%9F%91%80";
 /// The done mark once the answer is posted, a white heavy check mark (U+2705) (DISC-OUT req. 30).
 pub(crate) const DONE: &str = "%E2%9C%85";
 
@@ -978,27 +976,6 @@ impl Rest {
                 "DELETE channels/messages/reactions",
                 Method::DELETE,
                 &format!("/channels/{channel}/messages/{message}/reactions/{emoji}/@me"),
-                None,
-                Kind::Idempotent,
-            )
-            .await
-        {
-            Err(e) if e.status == Some(404) => Ok(()),
-            other => other.map(drop),
-        }
-    }
-
-    /// Deletes a bot message; a 404 (the message is gone) counts as deleted.
-    pub(crate) async fn delete(
-        &self,
-        channel: Snowflake,
-        message: Snowflake,
-    ) -> Result<(), RestError> {
-        match self
-            .call(
-                "DELETE channels/messages",
-                Method::DELETE,
-                &format!("/channels/{channel}/messages/{message}"),
                 None,
                 Kind::Idempotent,
             )

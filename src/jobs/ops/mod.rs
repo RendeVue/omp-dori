@@ -111,6 +111,14 @@ impl Ops {
         let _ = self.voice.set(voice);
     }
 
+    /// Whether the hub rests ([`People::resting`]); not before the hub wired the panel's people.
+    pub(crate) async fn resting(&self) -> bool {
+        match self.people.get() {
+            Some(people) => people().await.resting(),
+            None => false,
+        }
+    }
+
     /// Debug builds only: waits until the panel waits for its people.
     #[cfg(debug_assertions)]
     pub(crate) async fn asked(&self) {
@@ -236,7 +244,7 @@ fn act(e: &EventRecord) -> Act {
         // The key 0.2.10 gave its pressure alert, so a card opened before the update closes too.
         "host.low" => Act::Open("pressure".into(), AlertKind::Pressure),
         "host.cleared" => Act::Close("pressure".into()),
-        "quota.level" => Act::Once(AlertKind::Quota),
+        "quota.level" | "quota.login_expired" | "quota.pace" => Act::Once(AlertKind::Quota),
         "backup.refused" => Act::Open(key("backup"), AlertKind::Backup),
         "backup.clean" => Act::Close(key("backup")),
         "github.pr" | "github.notification" | "pr.feedback" | "pr.check_failed" | "pr.merged" => {
@@ -364,38 +372,12 @@ impl<B: Board + ?Sized> Turn<'_, B> {
             force,
         )
         .await;
-        let posted = message.is_some()
-            || match self.message(&key).await {
-                Some(m) => {
-                    self.keep_pin(&m).await;
-                    true
-                }
-                None => false,
-            };
-        if posted {
-            self.retire_embed_panel().await;
+        if message.is_none()
+            && let Some(m) = self.message(&key).await
+        {
+            self.keep_pin(&m).await;
         }
         due
-    }
-
-    /// Deletes the panel a Cataly before 0.2.9 posted as an embed, and its board record, once the
-    /// Components V2 panel is up. Discord never turns a V2 message back into an embed, so the old
-    /// panel keeps its own record (destination `ops:<channel id>`): a rolled-back hub finds none
-    /// and posts its panel again instead of editing the V2 one forever in vain.
-    async fn retire_embed_panel(&self) {
-        let key = format!("ops:{}", self.channel);
-        let Ok(Some((old, _))) = docs::get::<Post>(self.store, BOARD, &key).await else {
-            return;
-        };
-        if let Some(m) = &old.message
-            && let Err(e) = self.board.board_delete(self.channel, m).await
-        {
-            log::warn("old ops panel not deleted", &[("error", &e)]);
-            return;
-        }
-        if let Err(e) = docs::delete(self.store, BOARD, &key).await {
-            log::warn("old ops panel record not removed", &[("error", &e)]);
-        }
     }
 
     /// The panel's message, once created.
@@ -507,13 +489,6 @@ impl<B: Board + ?Sized> Board for NoPin<'_, B> {
         upload: bool,
     ) -> BoxFut<'a, Result<(), String>> {
         self.0.board_edit(channel, message, text, upload)
-    }
-    fn board_delete<'a>(
-        &'a self,
-        channel: &'a str,
-        message: &'a str,
-    ) -> BoxFut<'a, Result<(), String>> {
-        self.0.board_delete(channel, message)
     }
 }
 
@@ -778,17 +753,6 @@ impl Board for Messages<'_> {
         })
     }
 
-    fn board_delete<'a>(
-        &'a self,
-        channel: &'a str,
-        message: &'a str,
-    ) -> BoxFut<'a, Result<(), String>> {
-        Box::pin(async move {
-            let (channel, message) = (channel_id(channel)?, channel_id(message)?);
-            self.rest.delete(channel, message).await.map_err(|e| e.why)
-        })
-    }
-
     fn board_pin<'a>(
         &'a self,
         channel: &'a str,
@@ -886,7 +850,8 @@ async fn pass(ctx: &Arc<Ctx>, people: &PeopleFn) {
         }
     };
     let media = ctx.ops.media(&config.ops).await;
-    let panel = gather(ctx, &config, &jobs, people, &media).await;
+    let force = ctx.ops.refresh.swap(false, Ordering::SeqCst);
+    let panel = gather(ctx, &config, &jobs, people, &media, force).await;
     let board = Messages {
         rest,
         now,
@@ -905,18 +870,19 @@ async fn pass(ctx: &Arc<Ctx>, people: &PeopleFn) {
         pin: &ctx.ops.pin,
         media: &media,
     };
-    let force = ctx.ops.refresh.swap(false, Ordering::SeqCst);
     turn.run(panel, events, &jobs, force).await;
 }
 
 /// The panel's facts: the host, usage, people, unanswered messages, and jobs. The host is
-/// numbers only: the health job tells when it is low.
+/// numbers only: the health job tells when it is low. Usage is read again once the cached answer
+/// is five minutes old, or fifteen while the hub rests and the owner did not ask for a `refresh`.
 async fn gather(
     ctx: &Ctx,
     config: &Config,
     jobs: &[JobView],
     people: &PeopleFn,
     media: &Media,
+    refresh: bool,
 ) -> Panel {
     let limits = config
         .jobs
@@ -938,7 +904,15 @@ async fn gather(
         disk_free_gb: sample.disk_free_gb,
         sessions: people.models.len(),
     };
-    let read = ctx.omp.usage.read(ctx.omp.path().as_deref(), false).await;
+    let max_age_ms = crate::omp::usage::periodic_age_ms(
+        crate::omp::usage::CACHE_MS,
+        !refresh && people.resting(),
+    );
+    let read = ctx
+        .omp
+        .usage
+        .read_within(ctx.omp.path().as_deref(), Some(max_age_ms))
+        .await;
     let stale_usage_ms = read
         .snapshot
         .as_ref()

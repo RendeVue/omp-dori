@@ -1,7 +1,8 @@
 # Third-party code
 
-Every dependency of the `cataly` crate, with licence and source. All are declared crates from crates.io;
-no third-party source is included in this repository. Allowed by `DESIGN.md` 10.2.
+Every dependency of the `cataly` crate, with licence and source: declared crates from crates.io, and OMP
+extensions installed at run time (their own section below). No third-party source is included in this
+repository. Allowed by `DESIGN.md` 10.2.
 
 | Crate | Version | Licence | Source | Features enabled and why |
 | --- | --- | --- | --- | --- |
@@ -59,6 +60,13 @@ servers; dev-dependencies never enter a release build.
 | hyper | 1.13 | MIT | https://crates.io/crates/hyper | `server`, `http1`: the fake Discord REST server in `tests/support/discord.rs` (`DESIGN.md` 10.2 dev list) |
 
 The fake `gh` and fake `omp` in `tests/support/` are POSIX shell scripts written here.
+
+## OMP extensions installed at run time
+
+An OMP extension from another project that Cataly installs on the owner's machine (`DESIGN.md` 10.2). Its
+files are fetched from its own repository at the pinned commit when Cataly installs it; none is in this
+repository or in a release, and none links into the binary. The pull request that adds one adds its row
+here: name, pinned commit, licence, source, and what it gives the hosted sessions.
 
 ## Notices shipped with a release
 

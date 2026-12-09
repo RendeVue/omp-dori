@@ -116,6 +116,77 @@ pub(crate) struct ReadState {
     pub(crate) configured_thinking: Option<String>,
     /// `usageLimit` says the next request would bill extra usage (DESIGN 9.2).
     pub(crate) extra_usage: bool,
+    /// The todo progress and context use OMP reports; `None` when it reports neither.
+    pub(crate) progress: Option<Progress>,
+}
+
+/// Work progress as OMP reports it in `get_state`: its todo list and how full the context is.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct Progress {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) todos: Option<Todos>,
+    /// The share of the context window in use, in whole percent; over 100 when it overflows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) context_percent: Option<u64>,
+}
+
+/// The todo list in a few numbers, counted as OMP counts a phase's progress.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct Todos {
+    /// Tasks completed or abandoned.
+    pub(crate) done: usize,
+    pub(crate) total: usize,
+    /// The first task in progress, when one is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) current: Option<String>,
+}
+
+/// Reads `todoPhases` and `contextUsage`; a list without tasks or a context window OMP does not
+/// know (it then reports 0 %) is unknown, not zero.
+fn progress_of(data: &Map<String, Value>) -> Option<Progress> {
+    let todos = todos_of(data.get("todoPhases"));
+    let context_percent = object(data.get("contextUsage")).and_then(|usage| {
+        let tokens = usage.get("tokens")?.as_u64()?;
+        let window = usage.get("contextWindow")?.as_u64()?;
+        tokens
+            .checked_mul(100)?
+            .checked_add(window / 2)?
+            .checked_div(window)
+    });
+    (todos.is_some() || context_percent.is_some()).then_some(Progress {
+        todos,
+        context_percent,
+    })
+}
+
+/// Characters kept of the task in progress.
+const CURRENT_CHARS: usize = 80;
+
+fn todos_of(phases: Option<&Value>) -> Option<Todos> {
+    let mut todos = Todos {
+        done: 0,
+        total: 0,
+        current: None,
+    };
+    let tasks = phases?
+        .as_array()?
+        .iter()
+        .filter_map(|phase| phase.get("tasks")?.as_array())
+        .flatten()
+        .filter_map(|task| Some((task, task.get("status")?.as_str()?)));
+    for (task, status) in tasks {
+        todos.total += 1;
+        match status {
+            "completed" | "abandoned" => todos.done += 1,
+            "in_progress" if todos.current.is_none() => {
+                // The model wrote it: one status line's worth is kept.
+                todos.current =
+                    string(task.get("content")).map(|c| c.chars().take(CURRENT_CHARS).collect());
+            }
+            _ => {}
+        }
+    }
+    (todos.total > 0).then_some(todos)
 }
 
 impl ReadState {
@@ -166,6 +237,7 @@ pub(crate) fn read_state(data: Option<&Value>) -> Option<ReadState> {
         upstream: upstream_of(data.get("model")).map(str::to_owned),
         configured_thinking: string(data.get("configuredThinkingLevel")).map(str::to_owned),
         extra_usage,
+        progress: progress_of(data),
     })
 }
 
@@ -1138,6 +1210,85 @@ mod tests {
             data.as_object_mut().unwrap().remove(key);
             assert_eq!(read_state(Some(&data)), None, "{key}");
         }
+    }
+
+    fn progress(fields: &Value) -> Option<Progress> {
+        let mut data = fixture_state(true);
+        for (key, value) in fields.as_object().unwrap() {
+            data[key] = value.clone();
+        }
+        read_state(Some(&data)).unwrap().progress
+    }
+
+    /// `todoPhases` and `contextUsage` as OMP 19.1.1 to 19.4.9 report them in `get_state`.
+    #[test]
+    fn progress_reads_todos_and_context_like_omp_reports_them() {
+        let read = progress(&json!({
+            "todoPhases": [
+                { "name": "Parse", "tasks": [
+                    { "content": "Read the shape", "status": "completed" },
+                    { "content": "Write the parser", "status": "in_progress", "notes": ["n"] },
+                ]},
+                { "name": "Show", "tasks": [
+                    { "content": "Old idea", "status": "abandoned" },
+                    { "content": "Render the line", "status": "in_progress" },
+                    { "content": "Test it", "status": "pending" },
+                ]},
+            ],
+            "contextUsage": { "tokens": 84_500, "contextWindow": 200_000, "percent": 42.25 },
+        }));
+        assert_eq!(
+            read,
+            Some(Progress {
+                todos: Some(Todos {
+                    done: 2,
+                    total: 5,
+                    current: Some("Write the parser".into()),
+                }),
+                context_percent: Some(42),
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(read).unwrap(),
+            json!({ "todos": { "done": 2, "total": 5, "current": "Write the parser" }, "context_percent": 42 })
+        );
+        let long = json!([{ "tasks": [{ "content": "가".repeat(200), "status": "in_progress" }] }]);
+        let kept = progress(&json!({ "todoPhases": long })).and_then(|p| p.todos?.current);
+        assert_eq!(kept, Some("가".repeat(80)));
+        // OMP always sends `todoPhases` (empty without a list) and sends `contextUsage` with 0 %
+        // when the model's context window is unknown: neither is progress.
+        let unknown = json!({ "tokens": 1_000, "contextWindow": 0, "percent": 0 });
+        assert_eq!(progress(&json!({})), None);
+        assert_eq!(
+            progress(&json!({ "todoPhases": [], "contextUsage": unknown })),
+            None
+        );
+        let empty = json!([{ "name": "Later", "tasks": [] }]);
+        assert_eq!(progress(&json!({ "todoPhases": empty })), None);
+        let malformed = json!([
+            "phase", { "name": "Odd", "tasks": "none" },
+            { "tasks": [7, { "content": "No status" }, { "status": "pending" }] },
+        ]);
+        let context = json!({ "tokens": "many", "contextWindow": 200_000 });
+        assert_eq!(
+            progress(&json!({ "todoPhases": malformed, "contextUsage": context })),
+            Some(Progress {
+                todos: Some(Todos {
+                    done: 0,
+                    total: 1,
+                    current: None,
+                }),
+                context_percent: None,
+            })
+        );
+        let fresh = json!({ "tokens": 0, "contextWindow": 128_000, "percent": 0 });
+        assert_eq!(
+            progress(&json!({ "todoPhases": {}, "contextUsage": fresh })),
+            Some(Progress {
+                todos: None,
+                context_percent: Some(0),
+            })
+        );
     }
 
     #[test]

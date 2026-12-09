@@ -82,6 +82,7 @@ impl<R: Runtime> Lanes<R> {
                 "agent": agent,
                 "model_check": self.model_finding(&rec.key),
                 "goal": goal,
+                "progress": snap.as_ref().and_then(|s| s.progress.as_ref()),
                 "approvals": approvals,
                 "dialogs": dialogs,
                 "last_report": report,

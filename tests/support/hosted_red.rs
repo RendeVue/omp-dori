@@ -2,10 +2,11 @@
 use super::hosted_controls::{
     CHILD_POLICY_CONTROL, Control, UNKNOWN, UNKNOWN_EXTENSION, eval_call,
 };
-use super::hosted_harness::{Hosted, enabled};
+use super::hosted_harness::Hosted;
 use super::hosted_surface::{Purpose, Surface, Violation, execution_violations};
 use super::policy::Role;
 use super::{Witness, request};
+use crate::support::contract::enabled;
 
 #[test]
 fn removing_either_kernel_gate_exposes_a_hidden_capability() {

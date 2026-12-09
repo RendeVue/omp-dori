@@ -23,6 +23,28 @@ pub(super) fn text(v: &Value, key: &str) -> String {
     }
 }
 
+/// A session's todo progress and context use, as OMP last reported them (`todos 2/5 (Write the
+/// parser), context 41%`); `None` when OMP reported neither.
+pub(super) fn progress_text(progress: &Value) -> Option<String> {
+    let todos = progress.get("todos").filter(|t| t.is_object()).map(|t| {
+        let current = t
+            .get("current")
+            .and_then(Value::as_str)
+            .map_or_else(String::new, |c| {
+                format!(" ({})", c.replace(char::is_control, " "))
+            });
+        format!("todos {}/{}{current}", text(t, "done"), text(t, "total"))
+    });
+    let context = progress
+        .get("context_percent")
+        .and_then(Value::as_u64)
+        .map(|p| format!("context {p}%"));
+    match (todos, context) {
+        (Some(todos), Some(context)) => Some(format!("{todos}, {context}")),
+        (todos, context) => todos.or(context),
+    }
+}
+
 pub(super) fn print_view(v: &Value) {
     let held = v.get("phase").and_then(Value::as_str) == Some("held");
     let reason = v
@@ -100,6 +122,9 @@ pub(super) fn print_view(v: &Value) {
             .map_or(0, Vec::len);
         if dialogs > 0 {
             out::line(&format!("dialogs  {dialogs} pending"));
+        }
+        if let Some(progress) = s.get("progress").and_then(progress_text) {
+            out::line(&format!("progress {progress}"));
         }
     }
     if let Some(reports) = v.get("tools").and_then(Value::as_array) {

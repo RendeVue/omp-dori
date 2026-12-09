@@ -63,13 +63,16 @@ jobs:
   # macOS ones. `patience` stretches the tests' waits (CATALY_TEST_PATIENCE) on the slower macOS
   # runners; what a test checks is the same everywhere. `max_voice_bytes`, `max_bytes` and
   # `max_idle_kb` are the release binary sizes (with and without voice) and the idle hub's resident
-  # memory the release build job allows. Sizes: about 2 % above the figures CI printed for `main`
-  # once SQLite was built without its unused parts and Cataly at `opt-level = "z"` (c67df3eb:
-  # linux-x64 with voice 21,966,616 and 13,230,864 without, linux-arm64 17,911,608 and 11,292,336,
-  # darwin-arm64 16,756,496 and 10,143,648, darwin-x64 20,463,912 and 12,084,288;
-  # docs/measurements.md). Memory: 8 %
-  # above the higher of two 0.2.9 runs. A change that lowers a figure lowers its limit in the same
-  # pull request. `runs_on` is `os`; the build jobs run linux-x64 on the cue runners when
+  # memory the release build job allows. Sizes: about 2 % above the figures CI printed once the
+  # store read, the supervisor loop and the relay pipeline were built once (docs/measurements.md):
+  # linux-x64 21,080,984 with voice and 12,384,656 without, linux-arm64 17,190,712 and 10,636,976
+  # (that pull request's run), darwin-arm64 16,140,688 and 9,560,992, darwin-x64 19,564,488 and
+  # 11,213,624 (`main` at 6d3f7f62). Memory: 8 %
+  # above the higher of two 0.2.9 runs. `max_idle_anon_kb` is the part of that memory that is the
+  # hub's own data, which Linux tells apart: half again above the first figures printed
+  # (linux-x64 3,140 kB, linux-arm64 3,488 kB; eight local runs ranged from 2,828 to 3,616), since
+  # it is the part a change to what the hub keeps moves. A change that lowers a figure lowers its
+  # limit in the same pull request. `runs_on` is `os`; the build jobs run linux-x64 on the cue runners when
   # `targets` itself ran there. `linux_runner` is where `cargo deny` runs. The latest stock
   # OMP is resolved here once, so every target's contract job runs the same release; the omp follow
   # workflow reads it from the `OMP latest release:` line.
@@ -111,10 +114,10 @@ jobs:
             fi
           fi
           all='[
-            {"target": "linux-x64", "family": "linux", "os": "ubuntu-latest", "patience": 1, "test_jobs": "", "format": "ELF 64-bit LSB.*x86-64", "max_voice_bytes": 22400000, "max_bytes": 13510000, "max_idle_kb": 17720},
-            {"target": "linux-arm64", "family": "linux", "os": "ubuntu-24.04-arm", "patience": 1, "test_jobs": "", "format": "ELF 64-bit LSB.*ARM aarch64", "max_voice_bytes": 18270000, "max_bytes": 11520000, "max_idle_kb": 15900},
-            {"target": "darwin-arm64", "family": "macos", "os": "macos-latest", "patience": 3, "test_jobs": "1", "format": "Mach-O 64-bit.*arm64", "max_voice_bytes": 17100000, "max_bytes": 10350000, "max_idle_kb": 11300},
-            {"target": "darwin-x64", "family": "macos", "os": "macos-15-intel", "patience": 3, "test_jobs": "1", "format": "Mach-O 64-bit.*x86_64", "max_voice_bytes": 20880000, "max_bytes": 12330000, "max_idle_kb": 7930}
+            {"target": "linux-x64", "family": "linux", "os": "ubuntu-latest", "patience": 1, "test_jobs": "", "format": "ELF 64-bit LSB.*x86-64", "max_voice_bytes": 21510000, "max_bytes": 12640000, "max_idle_kb": 17720, "max_idle_anon_kb": 4700},
+            {"target": "linux-arm64", "family": "linux", "os": "ubuntu-24.04-arm", "patience": 1, "test_jobs": "", "format": "ELF 64-bit LSB.*ARM aarch64", "max_voice_bytes": 17540000, "max_bytes": 10850000, "max_idle_kb": 15900, "max_idle_anon_kb": 5200},
+            {"target": "darwin-arm64", "family": "macos", "os": "macos-latest", "patience": 3, "test_jobs": "1", "format": "Mach-O 64-bit.*arm64", "max_voice_bytes": 16470000, "max_bytes": 9760000, "max_idle_kb": 11300, "max_idle_anon_kb": 0},
+            {"target": "darwin-x64", "family": "macos", "os": "macos-15-intel", "patience": 3, "test_jobs": "1", "format": "Mach-O 64-bit.*x86_64", "max_voice_bytes": 19960000, "max_bytes": 11440000, "max_idle_kb": 7930, "max_idle_anon_kb": 0}
           ]'
           linux_runner=$(jq -nc --argjson cue "$CUE" 'if $cue then ["self-hosted", "linux", "x64", "cue"] else "ubuntu-latest" end')
           echo "linux_runner=$linux_runner" >> "$GITHUB_OUTPUT"
@@ -233,9 +236,13 @@ jobs:
           sleep 10
           kb=$(ps -o rss= -p "$P" | tr -d ' ')
           echo "hub idle resident memory kB: $kb (limit ${{ matrix.max_idle_kb }})"
+          # The hub's own data, without the pages of the program file (Linux tells them apart).
+          anon=$(awk '/^RssAnon:/ {print $2}' "/proc/$P/status" 2> /dev/null || true)
+          echo "hub idle anonymous memory kB: ${anon:-not told by this OS} (limit ${{ matrix.max_idle_anon_kb }})"
           kill -TERM "$P"
           wait "$P"
           [ "$kb" -le ${{ matrix.max_idle_kb }} ] || { echo "::error::the idle hub's memory grew past its limit"; exit 1; }
+          [ -z "$anon" ] || [ "$anon" -le ${{ matrix.max_idle_anon_kb }} ] || { echo "::error::the idle hub's own data grew past its limit"; exit 1; }
 
   # cargo-deny 0.22.1, the release cargo-deny-action v2.1.4 ran in its container, checked against
   # its published SHA-256; a plain binary, so the cue runners need no Docker.
@@ -262,6 +269,10 @@ jobs:
           tar -xzf "$name.tar.gz" "$name/cargo-deny"
           cd "$GITHUB_WORKSPACE"
           "$RUNNER_TEMP/$name/cargo-deny" --log-level warn check
+      # The packages each build depends on, against scripts/dependency-ceilings (DESIGN 10.2).
+      - name: Dependency count
+        if: success() || failure()
+        run: sh scripts/dependency-count.sh
 
   # Every contract binary against both minimum and latest stock OMP on every event, including
   # workflow_call: release.yml requires a green full CI on the tagged commit before building.

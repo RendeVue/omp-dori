@@ -88,18 +88,6 @@ fn protocol_version_mismatch_and_unknown_method() {
     hub.stop();
 }
 
-/// `cataly slot` stays for one version after slots were removed: it warns and runs the command
-/// without a hub, ending with the command's exit status; without a command it is a usage error.
-#[test]
-fn a_retired_slot_still_runs_its_command_for_one_version() {
-    let hub = TestHub::new("");
-    let out = hub.cli(&["slot", "heavy", "--", "sh", "-c", "echo ran; exit 7"]);
-    assert_eq!(out.status.code(), Some(7), "{out:?}");
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "ran\n");
-    assert!(!out.stderr.is_empty(), "the command warns first: {out:?}");
-    assert_eq!(hub.cli(&["slot", "heavy"]).status.code(), Some(2));
-}
-
 #[test]
 fn status_stats_and_usage_errors() {
     let mut hub = TestHub::new("");
@@ -125,7 +113,12 @@ fn status_stats_and_usage_errors() {
         hub.cli(&["status"]);
     }
     let figures = hub.json(&["status", "stats", "--json"]);
-    assert!(figures["rss_bytes"].as_u64().unwrap() > 0);
+    let resident = figures["rss_bytes"].as_u64().unwrap();
+    assert!(resident > 0);
+    if cfg!(target_os = "linux") {
+        let anon = figures["anon_bytes"].as_u64().unwrap();
+        assert!(anon > 0 && anon < resident, "{anon} of {resident}");
+    }
     assert!(figures["control_latency"]["count"].as_u64().unwrap() >= 5);
     assert!(figures["store_commit_latency"]["count"].as_u64().unwrap() >= 1);
     let usage = hub.cli(&["job", "run"]);
@@ -138,41 +131,46 @@ fn status_stats_and_usage_errors() {
     hub.stop();
 }
 
+/// Spellings 0.2.11 kept for two versions are refused as any unknown command, argument or flag
+/// is: a usage error that runs nothing.
 #[test]
-fn cli_status_aliases_preserve_json_and_warn_on_stderr() {
+fn removed_spellings_are_refused_as_unknown() {
     let mut hub = TestHub::new("");
     hub.start();
-    for (legacy, canonical) in [
-        (["lead", "status"], ["chat", "status"]),
-        (["status", "lead"], ["status", "chat"]),
-        (["status", "lanes"], ["status", "work"]),
+    let unknown = hub.cli(&["nosuch"]).status.code();
+    assert_eq!(unknown, Some(2));
+    assert_eq!(hub.cli(&["status", "nosuch"]).status.code(), unknown);
+    for removed in [
+        &["slot", "heavy", "--", "sh", "-c", "echo ran"][..],
+        &["pr", "follow", "o/r#1"],
+        &["pr", "unfollow", "o/r#1"],
+        &["job", "enable", "nightly"],
+        &["job", "disable", "nightly"],
+        &["voice", "restart"],
+        &["limits"],
+        &["lead", "status"],
+        &["lead", "send", "hi"],
+        &["lane", "interrupt", "w-1"],
+        &["lane", "answer", "w-1", "d-1", "{}"],
+        &["lane", "list"],
+        &["lane", "board"],
+        &["lane", "status", "w-1"],
+        &["job", "list"],
+        &["stats"],
+        &["discord", "status"],
+        &["telegram", "status"],
+        &["slack", "status"],
+        &["voice", "status"],
+        &["worker", "list"],
+        &["status", "lead"],
+        &["status", "lanes"],
+        &["setup", "--lead-model", "fake/x"],
+        &["setup", "--lead-cwd", "/srv/x"],
+        &["worker", "add", "a@b", "--lanes", "2"],
     ] {
-        let read = |args: &[&str]| {
-            let out = hub.cli(&[args[0], args[1], "--json"]);
-            assert!(out.status.success(), "{out:?}");
-            let json = serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap();
-            (out, json)
-        };
-        // The hub may add a quiet note between two reads (its OMP probe runs meanwhile), so the
-        // old spelling is compared with the new one read just before and just after it unchanged.
-        let old = hub.until(Duration::from_secs(20), || {
-            let (new, before) = read(&canonical);
-            assert!(new.stderr.is_empty(), "{new:?}");
-            let (old, legacy_json) = read(&legacy);
-            let (_, after) = read(&canonical);
-            (before == after).then(|| {
-                assert_eq!(legacy_json, after);
-                old
-            })
-        });
-        let warning = String::from_utf8_lossy(&old.stderr);
-        let replacement = format!("cataly {}", canonical.join(" "));
-        assert!(
-            warning.contains(&replacement)
-                && warning.contains("deprecated")
-                && warning.contains("one version"),
-            "{warning}"
-        );
+        let out = hub.cli(removed);
+        assert_eq!(out.status.code(), unknown, "{removed:?}: {out:?}");
+        assert!(out.stdout.is_empty(), "{removed:?}: {out:?}");
     }
     hub.stop();
 }

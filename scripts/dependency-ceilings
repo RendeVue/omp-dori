@@ -1,0 +1,11 @@
+# The packages each build depends on, per release target (scripts/dependency-count.sh, proc
+# macros included). A pull request that changes a count sets it here, and one that adds a package
+# says why. One line per build and target: <build> <target> <count>.
+default linux-x64 88
+default linux-arm64 88
+default darwin-arm64 92
+default darwin-x64 92
+voice linux-x64 256
+voice linux-arm64 255
+voice darwin-arm64 258
+voice darwin-x64 259

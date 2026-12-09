@@ -293,7 +293,7 @@ fn in_doubt_deliveries_allow_lifecycle_settlement_but_keep_worktrees() {
     });
     for key in keys {
         let tree = work.join(key);
-        let status = hub.json(&["status", "lanes", key, "--json"]);
+        let status = hub.json(&["status", "work", key, "--json"]);
         match key {
             "stop" => {
                 lane(&hub, key, &json!({"key":key,"reason":"owner stop"})).unwrap();

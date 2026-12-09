@@ -15,10 +15,10 @@
 
 mod support;
 
-use std::path::PathBuf;
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use support::contract::{enabled, installed_omp};
 use support::model::{FakeModel, models_yml};
 use support::release::{
     V1, bump, command_link, hub_version, installed_hub, release, run, stop_hub, text,
@@ -27,25 +27,6 @@ use support::release::{
 use support::{BIN, TestHub};
 
 const WAIT: Duration = Duration::from_secs(90);
-
-fn enabled() -> bool {
-    let on = std::env::var("CATALY_CONTRACT_OMP").as_deref() == Ok("1");
-    if !on {
-        eprintln!("skipped: set CATALY_CONTRACT_OMP=1 to run the OMP contract suite");
-    }
-    on
-}
-
-fn installed_omp() -> PathBuf {
-    if let Some(path) = std::env::var_os("CATALY_CONTRACT_OMP_PATH") {
-        return PathBuf::from(path);
-    }
-    let path = std::env::var_os("PATH").expect("PATH");
-    std::env::split_paths(&path)
-        .map(|dir| dir.join("omp"))
-        .find(|p| p.is_file())
-        .expect("omp on PATH")
-}
 
 /// The isolated OMP profile (agent directory with the fake provider, work directory); removed with
 /// the hub's own sandbox when the test ends.
@@ -354,12 +335,12 @@ fn update_resumes_the_lead_and_lanes_with_their_history() {
             .is_object()
             .then_some(())
     });
-    let lead = |h: &TestHub| h.json(&["lead", "status", "--json"]);
+    let lead = |h: &TestHub| h.json(&["chat", "status", "--json"]);
     let settled =
         |v: &Value| v["sent"] == 0 && v["waiting"] == 0 && v["session"]["status"] == "idle";
     hub.until(WAIT, || (lead(hub)["phase"] == "live").then_some(()));
     assert!(
-        hub.cli(&["lead", "send", "remember PELICAN-1"])
+        hub.cli(&["chat", "send", "remember PELICAN-1"])
             .status
             .success()
     );
@@ -420,7 +401,7 @@ fn update_resumes_the_lead_and_lanes_with_their_history() {
 
     // The conversations came back: each next prompt carries the earlier turn.
     assert!(
-        hub.cli(&["lead", "send", "and now PELICAN-2"])
+        hub.cli(&["chat", "send", "and now PELICAN-2"])
             .status
             .success()
     );
@@ -609,7 +590,7 @@ fn a_lane_subagent_ignores_retired_shell_rules_and_cannot_run_eval_in_stock_omp(
     assert!(l.hub.stop().success());
 }
 
-/// The answers to a lane's pending dialogs, as the owner gives them with `cataly lane answer`:
+/// The answers to a lane's pending dialogs, as the owner gives them with `cataly work answer`:
 /// waits for one dialog, answers it with its first option starting with `answer`, returns it.
 fn owner_answers(l: &Lanes, key: &str, answer: &str) -> Value {
     let dialog = l.hub.until(WAIT, || {

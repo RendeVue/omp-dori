@@ -11,13 +11,11 @@ use super::{FILE_MAX, WORK_CAPACITY, describe, parse, sha256_hex};
 use crate::sys::fs::{create_atomic, read_private, write_atomic};
 
 mod lead_model;
-mod rollback;
 mod source;
 
 pub(crate) use lead_model::{
     Thinking, add_lead_instructions, cataly_section, set_cataly_cwd, set_lead_model,
 };
-pub(crate) use rollback::legacy_rollback_text;
 
 /// Device, inode, mode, owner, group, size and the modification and change times.
 type Identity = (u64, u64, u32, u32, u32, u64, i64, i64, i64, i64);

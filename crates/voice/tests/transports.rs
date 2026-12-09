@@ -396,7 +396,7 @@ async fn pass_outcomes(t: Transport) -> Vec<String> {
         call_gap_ms: 300,
         tools: vec![
             ("pass_to_cataly".into(), args("check the build")),
-            ("pass_to_lead".into(), args("rerun the tests")),
+            ("pass_to_cataly".into(), args("rerun the tests")),
             ("pass_to_cataly".into(), args("deploy `prod` $now")),
             (
                 "read_status".into(),

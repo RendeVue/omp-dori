@@ -218,6 +218,7 @@ mod tests {
             ctx,
             job,
             dry: false,
+            scheduled: true,
             first: false,
             memory: Memory::new("host", false, Vec::new()),
             emits: Vec::new(),

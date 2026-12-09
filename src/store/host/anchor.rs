@@ -15,7 +15,7 @@ pub(crate) struct Selection {
 }
 
 /// The opening of the hold 0011/0013 put on an anchored session ID recorded with more than one
-/// transcript. An owner's `cataly lead start` lifts it once the anchored transcript verifies.
+/// transcript. An owner's `cataly chat start` lifts it once the anchored transcript verifies.
 const AMBIGUOUS: &str = "ambiguous lead binding history";
 
 /// Whether `hold` is only the ambiguity of the anchored session ID's transcripts.

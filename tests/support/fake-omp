@@ -72,6 +72,8 @@
 #                               frame after receiving it, leaving the outcome uncertain.
 #                               omp-data/no-boundary: a running turn takes no steer in until it ends.
 #                               omp-data/goal-refuse makes every goal create fail, as OMP refusing it.
+#                               omp-data/progress (JSON object members, such as OMP's todoPhases and
+#                               contextUsage) is added to every get_state answer while it exists.
 #   with omp-data/slow-start     the first rpc-ui start answers nothing until its input closes, then
 #                               exits 1 (a start slower than the probe allows, as after an OMP update
 #                               under load); the fixture is used up and later starts are normal.
@@ -504,7 +506,8 @@ rpc() {
             [ -f "$dir/queued" ] && count=$((count + $(wc -l < "$dir/queued")))
             [ "$count" -gt 0 ] && settled=false
             data=$(printf '{%s}' "$current" | sed "s/\"isStreaming\":false/\"isStreaming\":$streaming/; s/\"isSettled\":true/\"isSettled\":$settled/; s/\"goal\":null/\"goal\":$goal/; s/\"queuedMessageCount\":0/\"queuedMessageCount\":$count/")
-            data=$(printf '%s,"queuedMessages":{"steering":[%s],"followUp":[%s]}}' "${data%\}}" "$steering" "$followup") ;;
+            data=$(printf '%s,"queuedMessages":{"steering":[%s],"followUp":[%s]}}' "${data%\}}" "$steering" "$followup")
+            [ -s "$dir/progress" ] && data="${data%\}},$(cat "$dir/progress")}" ;;
         set_model)
             model=$(printf '%s' "$line" | sed -n 's/.*"provider":"\([^"]*\)".*/\1/p')/$(printf '%s' "$line" | sed -n 's/.*"modelId":"\([^"]*\)".*/\1/p')
             data='{}' ;;

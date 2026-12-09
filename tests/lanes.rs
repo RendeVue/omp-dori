@@ -795,6 +795,57 @@ fn a_refused_goal_warns_and_the_lane_runs() {
     hub.stop();
 }
 
+/// A work session's status shows the todo progress and context use OMP reported once its turn
+/// ended, and none while OMP reports none.
+#[test]
+fn status_shows_the_progress_omp_reported_after_a_turn() {
+    let (mut hub, _) = lane_hub("");
+    start(&mut hub);
+    open(&hub, "p-1", &json!({}));
+    let rec = hub.until(WAIT, || {
+        let rec = record(&hub, "p-1");
+        (rec["agent"] == "idle").then_some(rec)
+    });
+    let file = PathBuf::from(rec["session_file"].as_str().unwrap());
+    let line = || String::from_utf8(hub.cli(&["status", "work", "p-1"]).stdout).unwrap();
+    assert!(rec["progress"].is_null(), "{rec}");
+    assert!(!line().contains("| todos"), "{}", line());
+    hub.fixture(
+        "omp",
+        "progress",
+        Some(
+            r#""todoPhases":[{"name":"Parse","tasks":[{"content":"Read the shape","status":"completed"},{"content":"Write the parser","status":"in_progress"},{"content":"Test it","status":"pending"}]}],"contextUsage":{"tokens":84500,"contextWindow":200000,"percent":42.25}"#,
+        ),
+    );
+    // The status reads the snapshot of OMP's latest readback, which follows the turn's end.
+    let turn = |text: &str, progress: &Value| {
+        lane(&hub, "send", &json!({ "key": "p-1", "text": text })).unwrap();
+        hub.until(WAIT, || {
+            std::fs::read_to_string(&file)
+                .unwrap()
+                .contains(text)
+                .then_some(())
+        });
+        hub.until(WAIT, || {
+            let rec = record(&hub, "p-1");
+            (rec["agent"] == "idle" && rec["progress"] == *progress).then_some(())
+        });
+    };
+    turn(
+        "Go on with the parser",
+        &json!({ "todos": { "done": 1, "total": 3, "current": "Write the parser" }, "context_percent": 42 }),
+    );
+    assert!(
+        line().contains("| todos 1/3 (Write the parser), context 42% |"),
+        "{}",
+        line()
+    );
+    hub.fixture("omp", "progress", None);
+    turn("Carry on", &Value::Null);
+    assert!(!line().contains("| todos"), "{}", line());
+    hub.stop();
+}
+
 /// Plan §7: a long answer to a lane's dialog is judged by the dialog, not by its size (answers
 /// over 64 KiB were refused before 0.2.9).
 #[test]
@@ -825,17 +876,17 @@ fn local_status_exposes_the_original_dialog_and_owner_cli_can_answer() {
     )
     .unwrap();
     let status = hub.until(WAIT, || {
-        let status = hub.json(&["status", "lanes", "local-dialog", "--json"]);
+        let status = hub.json(&["status", "work", "local-dialog", "--json"]);
         (status[0]["dialogs"][0]["id"] == "Eval-Local1").then_some(status)
     });
     let id = status[0]["dialogs"][0]["id"].as_str().unwrap();
-    let dialog = hub.json(&["status", "lanes", "local-dialog", "--dialog", id, "--json"]);
+    let dialog = hub.json(&["status", "work", "local-dialog", "--dialog", id, "--json"]);
     assert_eq!(
         dialog["title"],
         "Allow tool: eval\nLanguage: javascript\nCode:\nconsole.log(1)"
     );
     assert_eq!(dialog["options"], json!(["Approve", "Deny"]));
-    let shown = hub.cli(&["status", "lanes", "local-dialog", "--dialog", id]);
+    let shown = hub.cli(&["status", "work", "local-dialog", "--dialog", id]);
     assert!(shown.status.success(), "{shown:?}");
     let shown = String::from_utf8(shown.stdout).unwrap();
     assert!(
@@ -843,7 +894,7 @@ fn local_status_exposes_the_original_dialog_and_owner_cli_can_answer() {
         "{shown}"
     );
     let answered = hub.cli(&[
-        "lane",
+        "work",
         "answer",
         "local-dialog",
         dialog["id"].as_str().unwrap(),
@@ -851,7 +902,7 @@ fn local_status_exposes_the_original_dialog_and_owner_cli_can_answer() {
     ]);
     assert!(answered.status.success(), "{answered:?}");
     hub.until(WAIT, || {
-        let status = hub.json(&["status", "lanes", "local-dialog", "--json"]);
+        let status = hub.json(&["status", "work", "local-dialog", "--json"]);
         (status[0]["dialogs"] == json!([])).then_some(())
     });
     let responses = hub.until(WAIT, || {
@@ -884,7 +935,7 @@ fn status_lists_large_dialogs_and_reads_one_in_bounded_pages() {
         lane(&hub, "send", &json!({"key":key,"text":"EVALASK"})).unwrap();
     }
     let status = hub.until(WAIT, || {
-        let status = hub.json(&["status", "lanes", "--json"]);
+        let status = hub.json(&["status", "work", "--json"]);
         let rows = status.as_array().unwrap();
         (rows.len() == 2 && rows.iter().all(|row| row["dialogs"][0]["id"] == "eval-1"))
             .then_some(status)
@@ -894,7 +945,7 @@ fn status_lists_large_dialogs_and_reads_one_in_bounded_pages() {
     }
     let dialog = hub.json(&[
         "status",
-        "lanes",
+        "work",
         "large-one",
         "--dialog",
         "eval-1",
@@ -906,7 +957,7 @@ fn status_lists_large_dialogs_and_reads_one_in_bounded_pages() {
         format!("Allow tool: eval\nLanguage: javascript\nCode:\n{code}")
     );
     assert_eq!(dialog["options"], json!(["Approve", "Deny"]));
-    let missing = hub.cli(&["status", "lanes", "large-one", "--dialog", "missing"]);
+    let missing = hub.cli(&["status", "work", "large-one", "--dialog", "missing"]);
     assert!(!missing.status.success());
     assert!(String::from_utf8_lossy(&missing.stderr).contains("no such pending dialog"));
     hub.stop();
@@ -1833,7 +1884,7 @@ fn in_catalys_thread_lane_text_goes_to_cataly_not_the_thread() {
 
 /// The attachment values read from the lead's actual OMP transcript, without touching the path.
 fn offered_to_lead(hub: &TestHub, marker: &str) -> Vec<String> {
-    let snapshot = hub.json(&["lead", "status", "--json"]);
+    let snapshot = hub.json(&["chat", "status", "--json"]);
     let transcript = snapshot["session"]["session_file"].as_str().unwrap();
     // Use what OMP actually received, not the filename used to construct the fixture.
     hub.until(WAIT, || {
@@ -2446,7 +2497,7 @@ fn oversight_cpu_with_eight_lanes() {
 /// The lead's bridge, connected with the lead session's launch token.
 fn lead_bridge(hub: &TestHub) -> (Bridge, Value) {
     let session = hub.until(WAIT, || {
-        let v = hub.json(&["lead", "status", "--json"]);
+        let v = hub.json(&["chat", "status", "--json"]);
         (v["phase"] == "live").then(|| v["session"]["session_id"].clone())
     });
     let (bridge, hello) = Bridge::connect(
@@ -2618,7 +2669,7 @@ fn host_pressure_and_old_lane_cap_do_not_hold_session_starts() {
     ));
     start(&mut hub);
     hub.until(WAIT, || {
-        let status = hub.json(&["lead", "status", "--json"]);
+        let status = hub.json(&["chat", "status", "--json"]);
         status["session"]["session_id"].is_string().then_some(())
     });
     for key in ["pressure-one", "pressure-two"] {
@@ -2915,7 +2966,7 @@ fn hub_restart_delivers_the_explicit_follow_up_to_its_original_request() {
 
     let (mut bridge, resumed) = lead_bridge(&hub);
     assert_eq!(resumed["session"], *session);
-    let file = hub.json(&["lead", "status", "--json"])["session"]["session_file"]
+    let file = hub.json(&["chat", "status", "--json"])["session"]["session_file"]
         .as_str()
         .unwrap()
         .to_string();
@@ -2981,7 +3032,7 @@ fn hub_restart_runs_when_its_follow_up_cannot_be_recorded() {
     let (accepted, err) = lead_tool(&mut bridge, session, "restart-joined", restart);
     assert!(!err && accepted.contains("still restarts"), "{accepted}");
     fake.say(FakeDiscord::message(CH, later, OWNER, "Also say hello"));
-    let file = hub.json(&["lead", "status", "--json"])["session"]["session_file"]
+    let file = hub.json(&["chat", "status", "--json"])["session"]["session_file"]
         .as_str()
         .unwrap()
         .to_string();
@@ -3079,7 +3130,7 @@ fn model_setting_requires_owner_authority_and_preserves_the_live_model() {
     let session = &meta["session"];
     let said = owner_says(&fake, &hub, 800_000_000_000_000_701, "set fake/backup");
     let before = std::fs::read_to_string(hub.config_path()).unwrap();
-    let live_model = hub.json(&["status", "lead", "--json"])["session"]["model"].clone();
+    let live_model = hub.json(&["status", "chat", "--json"])["session"]["model"].clone();
     for (index, message) in [
         Value::Null,
         json!(said.stranger),
@@ -3109,7 +3160,7 @@ fn model_setting_requires_owner_authority_and_preserves_the_live_model() {
         toml::from_str(&std::fs::read_to_string(hub.config_path()).unwrap()).unwrap();
     assert_eq!(configured["lead"]["model"].as_str(), Some("fake/backup"));
     assert_eq!(
-        hub.json(&["status", "lead", "--json"])["session"]["model"],
+        hub.json(&["status", "chat", "--json"])["session"]["model"],
         live_model,
         "model.set changes the next start, not the live session"
     );
@@ -3611,7 +3662,7 @@ fn nonstock_capabilities_reach_status_and_stay_scoped_to_live_connections() {
     let session = meta["session"].as_str().unwrap();
     let empty = json!({ "session": session, "nonstock": [] });
     assert_eq!(bridge.call("bridge.capabilities", empty.clone()), json!({}));
-    for args in [&["status"][..], &["lead", "status"][..]] {
+    for args in [&["status"][..], &["chat", "status"][..]] {
         let output = hub.cli(args);
         assert!(output.status.success());
         assert!(
@@ -3629,10 +3680,10 @@ fn nonstock_capabilities_reach_status_and_stay_scoped_to_live_connections() {
     );
     assert_eq!(bridge.call("bridge.capabilities", report), json!({}));
     let expected = json!([{ "session": session, "nonstock": ["mcp__owner_search", "owner_tool"] }]);
-    for args in [&["status", "--json"][..], &["lead", "status", "--json"][..]] {
+    for args in [&["status", "--json"][..], &["chat", "status", "--json"][..]] {
         assert_eq!(hub.json(args)["tools"], expected);
     }
-    for args in [&["status"][..], &["lead", "status"][..]] {
+    for args in [&["status"][..], &["chat", "status"][..]] {
         let output = hub.cli(args);
         assert!(output.status.success());
         assert!(
@@ -3681,7 +3732,7 @@ fn nonstock_capabilities_reach_status_and_stay_scoped_to_live_connections() {
     both.sort_by(|a, b| a["session"].as_str().cmp(&b["session"].as_str()));
     assert_eq!(hub.json(&["status", "--json"])["tools"], json!(both));
     assert_eq!(
-        hub.json(&["lead", "status", "--json"])["tools"],
+        hub.json(&["chat", "status", "--json"])["tools"],
         json!(both)
     );
     drop(sub);
@@ -3741,7 +3792,7 @@ fn the_leads_shell_veto_refuses_spend_and_requires_direct_tool_calls() {
     );
     // A `cataly` line passes the veto: the socket's roles refuse a session's owner verbs (DESIGN 8;
     // `lead.rs` checks that), so rule 0 no longer refuses it (it did before 0.2.9).
-    assert_eq!(shell(&mut b, "cataly lead send hello")["allow"], true);
+    assert_eq!(shell(&mut b, "cataly chat send hello")["allow"], true);
     // The lead's own tool named in bash (the owner's line) is refused with a pointer to the direct
     // call, which is the only form OMP offers (DESIGN 12.2 A13). This bridge did not announce the
     // renamed tools, so the pointer names the tool it registered, for either spelling of the line.
@@ -3869,7 +3920,7 @@ fn the_lead_delegates_to_a_lane_in_a_thread_and_a_split_opens_another() {
     });
     let (mut b, meta) = lead_bridge(&hub);
     let s = meta["session"].clone();
-    let lead_file = hub.json(&["lead", "status", "--json"])["session"]["session_file"].clone();
+    let lead_file = hub.json(&["chat", "status", "--json"])["session"]["session_file"].clone();
     // The owner asks in the channel; the request reaches the lead. Its turn ends only after the
     // lane is open, as a lead's turn that calls `lane.open` does.
     std::fs::write(data(&hub).join("hold"), "fix the login bug").unwrap();
@@ -4073,7 +4124,7 @@ fn a_work_session_starts_from_the_owners_own_words() {
     });
     let (mut b, meta) = lead_bridge(&hub);
     let s = meta["session"].clone();
-    let lead_file = hub.json(&["lead", "status", "--json"])["session"]["session_file"].clone();
+    let lead_file = hub.json(&["chat", "status", "--json"])["session"]["session_file"].clone();
     let words = "fix the login bug\nthe form loses the password";
     std::fs::write(data(&hub).join("hold"), "the form loses the password").unwrap();
     let asked = 800_000_000_000_000_121u64;
@@ -4172,7 +4223,7 @@ fn a_lane_from_an_owner_message_is_a_tagged_post_in_the_work_forum() {
     });
     let (mut b, meta) = lead_bridge(&hub);
     let s = meta["session"].clone();
-    let lead_file = hub.json(&["lead", "status", "--json"])["session"]["session_file"].clone();
+    let lead_file = hub.json(&["chat", "status", "--json"])["session"]["session_file"].clone();
     std::fs::write(data(&hub).join("hold"), "tidy the docs").unwrap();
     let asked = 800_000_000_000_000_201u64;
     fake.say(FakeDiscord::message(CH, asked, OWNER, "tidy the docs"));
@@ -4274,7 +4325,7 @@ fn forum_lane(case: Forum, key: &str, asked: u64) -> (FakeDiscord, TestHub) {
     }
     let (mut b, meta) = lead_bridge(&hub);
     let s = meta["session"].clone();
-    let lead_file = hub.json(&["lead", "status", "--json"])["session"]["session_file"].clone();
+    let lead_file = hub.json(&["chat", "status", "--json"])["session"]["session_file"].clone();
     std::fs::write(data(&hub).join("hold"), "do the work").unwrap();
     fake.say(FakeDiscord::message(CH, asked, OWNER, "do the work"));
     hub.until(WAIT, || holds(&lead_file, "do the work").then_some(()));
@@ -4380,7 +4431,7 @@ fn an_answer_while_its_lane_thread_is_made_stays_in_the_channel() {
         (hub.json(&["status", "discord", "--json"])["healthy"] == true).then_some(())
     });
     let (mut b, meta) = lead_bridge(&hub);
-    let lead_file = hub.json(&["lead", "status", "--json"])["session"]["session_file"].clone();
+    let lead_file = hub.json(&["chat", "status", "--json"])["session"]["session_file"].clone();
     std::fs::write(data(&hub).join("hold"), "start the work").unwrap();
     let asked = 800_000_000_000_000_101u64;
     fake.say(FakeDiscord::message(CH, asked, OWNER, "start the work"));
@@ -4436,7 +4487,7 @@ fn a_lane_report_wakes_the_sleeping_lead_on_its_session() {
     hub.env
         .push(("CATALY_IDLE_SLEEP".into(), PathBuf::from("2s")));
     start(&mut hub);
-    let lead = |hub: &TestHub| hub.json(&["lead", "status", "--json"]);
+    let lead = |hub: &TestHub| hub.json(&["chat", "status", "--json"]);
     let slept = hub.until(WAIT, || {
         let v = lead(&hub);
         (v["phase"] == "asleep").then_some(v)
@@ -4735,6 +4786,191 @@ fn completed_close_preserves_ignored_files() {
         "irreplaceable"
     );
     assert!(rec["receipt"].to_string().contains("kept"), "{rec}");
+    hub.stop();
+}
+
+/// A close keeps a worktree that only ignored files keep and names it and them in its answer.
+/// `work.clean` removes it with them on the owner's own message: not without one, not on someone
+/// else's words, and never a worktree with an untracked file or one of an open session.
+#[test]
+fn owner_word_cleans_a_worktree_only_ignored_files_keep() {
+    let (fake, mut hub, work) = discord_lane_hub();
+    let repo = pushed_repo(&work);
+    let (cache, mixed, live) = (
+        work.join("cache-tree"),
+        work.join("mixed-tree"),
+        work.join("live-tree"),
+    );
+    for (key, tree) in [("cache-only", &cache), ("mixed", &mixed), ("live", &live)] {
+        let worktree = json!({"path": tree, "branch": format!("{key}-work"), "base": "HEAD"});
+        open(&hub, key, &json!({"cwd": repo, "worktree": worktree}));
+        std::fs::write(tree.join("ignored.txt"), "build output").unwrap();
+    }
+    std::fs::write(mixed.join("notes.txt"), "untracked work").unwrap();
+    let close = |key: &str| {
+        let closed = lane(&hub, "close", &json!({"key": key, "note": "done"})).unwrap();
+        closed.as_str().unwrap().to_string()
+    };
+    let closed = close("cache-only");
+    assert!(
+        closed.contains(cache.to_str().unwrap()) && closed.contains("ignored.txt"),
+        "{closed}"
+    );
+    assert_eq!(close("mixed"), "closed completed");
+    assert!(cache.join("ignored.txt").exists() && mixed.join("ignored.txt").exists());
+
+    let clean = |key: &str| json!({"op": "work.clean", "key": key});
+    lane(&hub, "clean", &json!({"key": "cache-only"})).unwrap_err();
+    let (mut bridge, meta) = lead_bridge(&hub);
+    let session = &meta["session"];
+    let words = owner_says(
+        &fake,
+        &hub,
+        800_000_000_000_002_001,
+        "delete the build caches of cache-only, mixed and live",
+    );
+    for (n, message) in [&words.stranger, &words.forward, &words.quoted]
+        .into_iter()
+        .enumerate()
+    {
+        let mut input = clean("cache-only");
+        input["message"] = json!(message);
+        let (why, error) = lead_tool(&mut bridge, session, &format!("clean-data-{n}"), input);
+        assert!(error, "{why}");
+        assert!(cache.join("ignored.txt").exists(), "{why}");
+    }
+    let own = |key: &str| {
+        let mut input = clean(key);
+        input["message"] = json!(words.own);
+        input
+    };
+    let (why, error) = lead_tool(&mut bridge, session, "clean-live", own("live"));
+    assert!(error && live.join("ignored.txt").exists(), "{why}");
+    let (why, error) = lead_tool(&mut bridge, session, "clean-mixed", own("mixed"));
+    assert!(!error && why.contains("kept"), "{why}");
+    assert_eq!(
+        std::fs::read_to_string(mixed.join("notes.txt")).unwrap(),
+        "untracked work"
+    );
+    // One message cleans one session once: it does not reach the same worktree again later.
+    std::fs::remove_file(mixed.join("notes.txt")).unwrap();
+    let (why, error) = lead_tool(&mut bridge, session, "clean-mixed-again", own("mixed"));
+    assert!(error && why.contains("once per owner message"), "{why}");
+    assert!(mixed.join("ignored.txt").exists(), "{why}");
+    let (why, error) = lead_tool(&mut bridge, session, "clean-cache", own("cache-only"));
+    assert!(!error, "{why}");
+    assert!(!cache.exists(), "{why}");
+    let rec = record(&hub, "cache-only");
+    assert!(rec["receipt"].to_string().contains("ignored.txt"), "{rec}");
+    assert_eq!(rec["worktrees"], json!([]), "{rec}");
+    assert_eq!(
+        record(&hub, "mixed")["worktrees"],
+        json!([mixed]),
+        "kept ones stay"
+    );
+    let history = lane(&hub, "history", &json!({"key": "cache-only"})).unwrap();
+    assert!(history.to_string().contains(&words.own), "{history}");
+    hub.stop();
+}
+
+/// The owner's word does not reach a worktree whose ignored folder holds a repository of its
+/// own (its commits are on no remote), nor one a stopped session still names.
+#[test]
+fn owner_word_keeps_a_nested_repository_and_another_sessions_place() {
+    let (fake, mut hub, work) = discord_lane_hub();
+    let repo = pushed_repo(&work);
+    let (nested, shared) = (work.join("nested-tree"), work.join("shared-tree"));
+    for (key, tree) in [("nested", &nested), ("shared", &shared)] {
+        let worktree = json!({"path": tree, "branch": format!("{key}-work"), "base": "HEAD"});
+        open(&hub, key, &json!({"cwd": repo, "worktree": worktree}));
+    }
+    // `ignored.txt` is the ignored name here; as a folder it hides the repository inside it.
+    let vendored = nested.join("ignored.txt/vendored");
+    std::fs::create_dir_all(&vendored).unwrap();
+    git(&vendored, &["init", "-q"]);
+    std::fs::write(vendored.join("fix.txt"), "a fix that was never pushed").unwrap();
+    git(&vendored, &["add", "."]);
+    git(&vendored, &["commit", "-qm", "local fix"]);
+    std::fs::write(shared.join("ignored.txt"), "the reader's output").unwrap();
+    open(&hub, "reader", &json!({"cwd": shared, "look_only": true}));
+    lane(&hub, "stop", &json!({"key": "reader", "reason": "paused"})).unwrap();
+    // A bare repository has no `.git` entry at all.
+    let bare = work.join("bare-tree");
+    let worktree = json!({"path": bare, "branch": "bare-work", "base": "HEAD"});
+    open(&hub, "bare", &json!({"cwd": repo, "worktree": worktree}));
+    let mirror = bare.join("ignored.txt/mirror.git");
+    std::fs::create_dir_all(&mirror).unwrap();
+    git(&mirror, &["init", "-q", "--bare"]);
+    for key in ["nested", "shared", "bare"] {
+        lane(&hub, "close", &json!({"key": key, "note": "done"})).unwrap();
+    }
+
+    let (mut bridge, meta) = lead_bridge(&hub);
+    let words = owner_says(
+        &fake,
+        &hub,
+        800_000_000_000_003_001,
+        "delete the build caches of nested and shared",
+    );
+    for (key, why_kept) in [
+        ("nested", "repository"),
+        ("shared", "reader"),
+        ("bare", "repository"),
+    ] {
+        let input = json!({"op": "work.clean", "key": key, "message": words.own});
+        let (said, error) = lead_tool(&mut bridge, &meta["session"], key, input);
+        assert!(
+            !error && said.contains("kept") && said.contains(why_kept),
+            "{said}"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(vendored.join("fix.txt")).unwrap(),
+        "a fix that was never pushed"
+    );
+    assert_eq!(
+        std::fs::read_to_string(shared.join("ignored.txt")).unwrap(),
+        "the reader's output"
+    );
+    assert!(mirror.join("HEAD").exists());
+    hub.stop();
+}
+
+/// A session whose close removed its worktree no longer claims the place: a later session's
+/// worktree there is cleaned on the owner's word.
+#[test]
+fn a_place_freed_by_a_close_is_cleaned_for_its_next_session() {
+    let (fake, mut hub, work) = discord_lane_hub();
+    let repo = pushed_repo(&work);
+    let tree = work.join("reused-tree");
+    let worktree = |branch: &str| json!({"path": tree, "branch": branch, "base": "HEAD"});
+    open(
+        &hub,
+        "first",
+        &json!({"cwd": repo, "worktree": worktree("first-work")}),
+    );
+    lane(&hub, "close", &json!({"key": "first", "note": "done"})).unwrap();
+    assert!(!tree.exists());
+    assert_eq!(record(&hub, "first")["worktrees"], json!([]));
+    open(
+        &hub,
+        "second",
+        &json!({"cwd": repo, "worktree": worktree("second-work")}),
+    );
+    std::fs::write(tree.join("ignored.txt"), "build output").unwrap();
+    lane(&hub, "close", &json!({"key": "second", "note": "done"})).unwrap();
+    assert!(tree.join("ignored.txt").exists());
+
+    let (mut bridge, meta) = lead_bridge(&hub);
+    let words = owner_says(
+        &fake,
+        &hub,
+        800_000_000_000_004_001,
+        "delete the build cache of second",
+    );
+    let input = json!({"op": "work.clean", "key": "second", "message": words.own});
+    let (said, error) = lead_tool(&mut bridge, &meta["session"], "clean-second", input);
+    assert!(!error && !tree.exists(), "{said}");
     hub.stop();
 }
 
@@ -5051,12 +5287,12 @@ fn status_lanes_selects_the_positional_key() {
     start(&mut hub);
     open(&hub, "cli-one", &json!({}));
     open(&hub, "cli-two", &json!({}));
-    let status = hub.cli(&["status", "lanes", "cli-one"]);
+    let status = hub.cli(&["status", "work", "cli-one"]);
     assert!(status.status.success(), "{status:?}");
     let text = String::from_utf8(status.stdout).unwrap();
     assert!(text.contains("cli-one"), "{text}");
     assert!(!text.contains("cli-two"), "{text}");
-    let json_status = hub.json(&["status", "lanes", "cli-two", "--json"]);
+    let json_status = hub.json(&["status", "work", "cli-two", "--json"]);
     assert_eq!(json_status.as_array().unwrap().len(), 1, "{json_status}");
     assert_eq!(json_status[0]["key"], "cli-two", "{json_status}");
     hub.stop();

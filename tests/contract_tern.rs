@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use support::TestHub;
+use support::contract::{enabled, installed_omp};
 use support::discord::FakeDiscord;
 use support::model::{FakeModel, models_yml};
 
@@ -27,25 +28,6 @@ const OWNER: &str = "400000000000000001";
 const CH: &str = "600000000000000001";
 const OPS: &str = "600000000000000002";
 const FLAGS: &str = "extra_flags = [\"--no-skills\", \"--no-rules\", \"--no-context-files\"]\n";
-
-fn enabled() -> bool {
-    let on = std::env::var("CATALY_CONTRACT_OMP").as_deref() == Ok("1");
-    if !on {
-        eprintln!("skipped: set CATALY_CONTRACT_OMP=1 to run the OMP contract suite");
-    }
-    on
-}
-
-fn installed_omp() -> PathBuf {
-    if let Some(path) = std::env::var_os("CATALY_CONTRACT_OMP_PATH") {
-        return PathBuf::from(path);
-    }
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    std::env::split_paths(&path)
-        .map(|d| d.join("omp"))
-        .find(|p| p.is_file())
-        .expect("omp on PATH")
-}
 
 /// Isolated stock OMP profile and launcher settings shared by both runtimes.
 fn session_profile(catalog: &str, runtime: &str, omp_settings: &str) -> (TestHub, String) {
@@ -89,7 +71,7 @@ fn sandbox(
 /// The lead live and idle with nothing pending (and, in tern, its bridge connected).
 fn settled(hub: &TestHub) -> Value {
     hub.until(WAIT, || {
-        let v = hub.json(&["lead", "status", "--json"]);
+        let v = hub.json(&["chat", "status", "--json"]);
         let linked = v["session"]["runtime"] == "headless" || v["bridge"]["connected"] == true;
         (v["phase"] == "live"
             && linked
@@ -100,7 +82,7 @@ fn settled(hub: &TestHub) -> Value {
     })
 }
 
-/// `n` wakes through `cataly lead send`: for each, the CLI start to the model request that carries
+/// `n` wakes through `cataly chat send`: for each, the CLI start to the model request that carries
 /// the wake (from the request's arrival time, not the next request of any kind) and to the CLI's
 /// exit.
 fn wakes(hub: &TestHub, model: &FakeModel, n: usize) -> Vec<(Duration, Duration)> {
@@ -110,7 +92,7 @@ fn wakes(hub: &TestHub, model: &FakeModel, n: usize) -> Vec<(Duration, Duration)
             let before = model.arrivals().len();
             let text = format!("wake {i}");
             let sent = Instant::now();
-            let out = hub.cli(&["lead", "send", &text]);
+            let out = hub.cli(&["chat", "send", &text]);
             let cli = sent.elapsed();
             assert!(out.status.success(), "{out:?}");
             let arrived = hub.until(WAIT, || {
@@ -272,7 +254,7 @@ fn model_picker_reads_a_terminal_side_change_in_stock_omp() {
     let path = Path::new(first["session"]["session_file"].as_str().unwrap());
     // OMP creates the durable journal on the first real turn.
     assert!(
-        hub.cli(&["lead", "send", "initial panel check"])
+        hub.cli(&["chat", "send", "initial panel check"])
             .status
             .success()
     );
@@ -536,13 +518,13 @@ fn tern_lead_in_stock_omp() {
         .as_u64()
         .unwrap()
         .to_string();
-    let out = hub.cli(&["lead", "stop"]);
+    let out = hub.cli(&["chat", "stop"]);
     assert!(out.status.success(), "{out:?}");
     // The stop answers once OMP is gone, so the start finds its session free.
     let running = Command::new("kill").args(["-0", &pid]).status().unwrap();
     assert!(!running.success(), "OMP {pid} still runs after the stop");
     let input = typing(&hub);
-    let out = hub.cli(&["lead", "start"]);
+    let out = hub.cli(&["chat", "start"]);
     assert!(out.status.success(), "{out:?}");
     let mut input = input.join().unwrap();
     let live = settled(&hub);
@@ -550,7 +532,7 @@ fn tern_lead_in_stock_omp() {
     let with = workload(live["session"]["pid"].as_u64().unwrap(), || {
         typed_turns(&hub, &model, &mut input);
     });
-    assert!(hub.cli(&["lead", "stop"]).status.success());
+    assert!(hub.cli(&["chat", "stop"]).status.success());
     drop(input);
     let argv = omp_argv(&calls, &file);
     let without = without_bridge(&hub, &model, &argv);
@@ -723,7 +705,7 @@ fn tern_dialogs_in_stock_omp() {
         "TOOL please",
     ));
     let blocked = hub.until(WAIT, || {
-        let v = hub.json(&["lead", "status", "--json"]);
+        let v = hub.json(&["chat", "status", "--json"]);
         (v["session"]["status"] == "blocked").then_some(v)
     });
     let dialog = blocked["session"]["dialogs"][0]["id"]
@@ -731,21 +713,21 @@ fn tern_dialogs_in_stock_omp() {
         .unwrap()
         .to_string();
     let asked = model.arrivals().len();
-    let out = hub.cli(&["lead", "answer", &dialog, r#"{"value":"Allow"}"#]);
+    let out = hub.cli(&["chat", "answer", &dialog, r#"{"value":"Allow"}"#]);
     assert!(!out.status.success());
     assert!(
         format!("{out:?}").contains("person at the terminal"),
         "{out:?}"
     );
     std::thread::sleep(Duration::from_secs(3));
-    let still = hub.json(&["lead", "status", "--json"]);
+    let still = hub.json(&["chat", "status", "--json"]);
     assert_eq!(still["session"]["status"], "blocked", "{still}");
     assert_eq!(
         model.arrivals().len(),
         asked,
         "the tool ran without an answer"
     );
-    assert!(hub.cli(&["lead", "interrupt"]).status.success());
+    assert!(hub.cli(&["chat", "interrupt"]).status.success());
     settled(&hub);
 
     // A mirrored form answered from Discord.

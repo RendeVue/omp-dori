@@ -593,7 +593,7 @@ pub(crate) fn unverified(reason: &str) -> bool {
 /// than the hub, or none that connected) in plain words and the fix. A `held` session (a terminal
 /// one) also names the accept command; a headless one keeps working on the model OMP runs and
 /// shows the check in its status (O11). The raw reason stays in the log, the event's `reason` and
-/// `cataly lead status --json`.
+/// `cataly chat status --json`.
 pub(crate) fn unverified_text(language: Language, reason: &str, held: bool) -> String {
     let silent = reason.contains(NO_BRIDGE);
     match language {
