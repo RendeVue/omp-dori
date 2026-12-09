@@ -605,9 +605,10 @@ inviting the bot.
 
 The shell veto is an accidental-command guard, not a sandbox. It inspects submitted shell lines for
 recognizable spend commands (rule 0, `hub::shell_rule`: the command word past shell keywords, the
-words after a command that runs its arguments (`env`, `sudo`, `xargs`, `timeout`, `nohup`, `nice`,
-`exec`, `command`, `time`, `stdbuf`, `setsid`, `eval`, `ssh` or a shell), the command lines given to
-`eval`, `ssh` and shells, and command substitutions; other words are text), but cannot contain
+words after a command that runs its arguments (`env`, `sudo`, `doas`, `xargs`, `timeout`, `nohup`,
+`nice`, `exec`, `command`, `time`, `stdbuf`, `setsid`, `eval`, `ssh` or a shell), the command lines
+given to `eval`, `ssh` and shells and in an `env -S` string, the commands `find -exec`, `-execdir`,
+`-ok` and `-okdir` run, and command substitutions; other words are text), but cannot contain
 arbitrary scripts, decoded commands, inherited variables or later subprocesses. It does not judge
 `cataly` commands; the role checks above refuse a session's owner verbs. Debug adapters and
 language servers can execute without a bash call. Owner-installed MCP and extensions are trusted

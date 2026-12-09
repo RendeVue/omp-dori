@@ -10,9 +10,9 @@ use std::collections::HashMap;
 
 /// Commands that run another command named among their arguments: after one of them every later
 /// word of the segment is judged as a possible command.
-const RUNNERS: [&str; 18] = [
-    "env", "sudo", "xargs", "eval", "ssh", "sh", "bash", "zsh", "dash", "ksh", "timeout", "nohup",
-    "nice", "exec", "command", "time", "stdbuf", "setsid",
+const RUNNERS: [&str; 19] = [
+    "env", "sudo", "doas", "xargs", "eval", "ssh", "sh", "bash", "zsh", "dash", "ksh", "timeout",
+    "nohup", "nice", "exec", "command", "time", "stdbuf", "setsid",
 ];
 /// Runners that take a command line as one word (`sh -c '…'`, `eval '…'`, `ssh host '…'`): their
 /// words with spaces are judged as command lines. Other commands' words with spaces are text.
@@ -251,7 +251,25 @@ fn segment_blocked(raw: &[Word], at: usize, words: &[Option<String>], depth: usi
     // A command line is judged as resolved, or as written when the hub cannot resolve it: the shell
     // that runs it reads its own quotes and substitutions.
     let command_line = |w: &str| w.chars().any(char::is_whitespace) && blocked_at(w, depth + 1);
+    // `env -S` and `find`'s actions, where a command stands (first, or after a runner): the first
+    // of them only, which reads the words after it.
+    let wrapped = words
+        .iter()
+        .take(if runner { words.len() } else { 1 })
+        .position(|w| matches!(w.as_deref().map(base), Some("env" | "find")))
+        .is_some_and(
+            |i| match words.get(i).and_then(Option::as_deref).map(base) {
+                Some("env") => env_split(words.get(i + 1..).unwrap_or_default())
+                    .is_some_and(|line| blocked_at(&line, depth + 1)),
+                _ => find_blocked(
+                    raw.get(i + 1..).unwrap_or_default(),
+                    words.get(i + 1..).unwrap_or_default(),
+                    depth,
+                ),
+            },
+        );
     nested
+        || wrapped
         || blocked_here(0, first)
         || (runner && later().any(|(i, w)| blocked_here(i, w)))
         || (runs_code
@@ -259,6 +277,78 @@ fn segment_blocked(raw: &[Word], at: usize, words: &[Option<String>], depth: usi
                 Some(w) => command_line(w),
                 None => raw.get(i).is_some_and(|r| command_line(&r.text)),
             }))
+}
+
+/// The command line `env -S` (`--split-string`, `-iS`) splits from its string, with the words
+/// after it kept as single words (`$_` where unknown), when `args` (env's words) carry one before
+/// the command.
+fn env_split(all: &[Option<String>]) -> Option<String> {
+    let mut args = all.iter().map(|w| w.as_deref().unwrap_or_default());
+    while let Some(arg) = args.next() {
+        let split = if let Some(long) = arg.strip_prefix("--") {
+            match long.split_once('=') {
+                Some(("split-string", value)) => Some(value),
+                None if long == "split-string" => Some(args.next()?),
+                None if matches!(long, "unset" | "chdir") => args.next().map(|_| None)?,
+                _ => None,
+            }
+        } else {
+            let cluster = arg.strip_prefix('-').filter(|c| !c.is_empty())?;
+            match cluster.find(['S', 'u', 'C']) {
+                Some(at) if cluster.get(at..at + 1) == Some("S") => {
+                    match cluster.get(at + 1..).filter(|v| !v.is_empty()) {
+                        Some(value) => Some(value),
+                        None => Some(args.next()?),
+                    }
+                }
+                Some(at) if cluster.len() == at + 1 => args.next().map(|_| None)?,
+                _ => None,
+            }
+        };
+        if let Some(split) = split {
+            let after = all.get(all.len() - args.len()..).unwrap_or_default();
+            let words = after.iter().map(|w| match w {
+                Some(w) => format!("'{}'", w.replace('\'', "'\\''")),
+                None => "$_".to_string(),
+            });
+            return Some(
+                std::iter::once(split.to_string())
+                    .chain(words)
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            );
+        }
+    }
+    None
+}
+
+/// Rule 0 for the commands `find`'s `-exec`, `-execdir`, `-ok` and `-okdir` run: the words after
+/// each, up to `;` (or `{} +`), judged as a segment of their own.
+fn find_blocked(raw: &[Word], words: &[Option<String>], depth: usize) -> bool {
+    if depth >= NESTING {
+        return true;
+    }
+    let word = |i: usize| words.get(i).and_then(Option::as_deref);
+    let mut at = 0;
+    while at < words.len() {
+        at += 1;
+        if !matches!(word(at - 1), Some("-exec" | "-execdir" | "-ok" | "-okdir")) {
+            continue;
+        }
+        let end = (at..words.len())
+            .find(|&i| word(i) == Some(";") || (word(i) == Some("+") && word(i - 1) == Some("{}")))
+            .unwrap_or(words.len());
+        if segment_blocked(
+            raw.get(at..end).unwrap_or_default(),
+            0,
+            words.get(at..end).unwrap_or_default(),
+            depth + 1,
+        ) {
+            return true;
+        }
+        at = end + 1;
+    }
+    false
 }
 
 fn blocked_at(command: &str, depth: usize) -> bool {
@@ -437,6 +527,54 @@ mod tests {
         }
         for cmd in ["find . -name x", "watch -n1 ls", "timeout 5 cargo test"] {
             assert!(!rule_zero(cmd), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn rule_zero_reads_env_split_strings_and_find_actions() {
+        for cmd in [
+            "doas omp usage reset",
+            "env -S 'omp usage reset'",
+            "env -S'omp usage reset'",
+            "env -iS 'omp usage reset'",
+            "env --split-string='omp usage reset'",
+            "env -u HOME -S 'omp usage' reset",
+            "sudo env -S 'omp usage reset'",
+            "find . -exec omp usage reset \\;",
+            "find . -execdir omp usage reset {} +",
+            "find . -ok omp usage reset ';'",
+            "find . -name x -okdir sudo omp usage reset \\;",
+            "find . -exec sh -c 'omp usage reset' \\;",
+            "nice find . -exec omp usage reset \\;",
+        ] {
+            assert!(rule_zero(cmd), "{cmd}");
+        }
+        for cmd in [
+            "doas ls",
+            "env -S 'cargo test' --quiet",
+            "env -u HOME ls",
+            "find . -name omp -o -name usage -o -name reset",
+            "find . -exec grep -l omp {} \\; -name reset",
+            "find . -exec grep 'usage reset' {} + -name omp",
+        ] {
+            assert!(!rule_zero(cmd), "{cmd}");
+        }
+        // Words after the `-S` string stay single words.
+        let printed = format!("x; {}", ["omp", "usage", "reset"].join(" "));
+        assert!(!rule_zero(&format!("env -S 'printf %s' '{printed}'")));
+    }
+
+    #[test]
+    fn rule_zero_stays_bounded_on_nested_finds() {
+        for prefix in ["find . -exec ", "sudo find . -exec "] {
+            let line = prefix.repeat(10_000);
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::Builder::new()
+                .stack_size(2 << 20)
+                .spawn(move || tx.send(rule_zero(&line)))
+                .expect("thread");
+            let verdict = rx.recv_timeout(std::time::Duration::from_secs(10));
+            assert!(verdict.is_ok(), "{prefix}");
         }
     }
 
