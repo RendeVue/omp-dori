@@ -16,6 +16,10 @@ pub(crate) struct ReportInput {
     pub(crate) attach: Vec<String>,
     /// Who the lane needs to hear from, if anyone.
     pub(crate) needs: Option<Needs>,
+    /// Optional schema default passed on `report` (only `None` or blank is accepted).
+    pub(crate) evidence: Option<String>,
+    /// Optional schema default passed on `report` (only `None` or blank is accepted).
+    pub(crate) path: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -37,6 +41,15 @@ impl Needs {
 
 /// Checks report text before any files are opened or anything is stored.
 pub(crate) fn check_report(r: &ReportInput) -> Result<(), String> {
+    if r.evidence
+        .as_deref()
+        .is_some_and(|ev| !ev.trim().is_empty())
+    {
+        return Err("evidence is for op submit, not report".into());
+    }
+    if r.path.as_deref().is_some_and(|p| !p.trim().is_empty()) {
+        return Err("path is for op worktree, not report".into());
+    }
     let text = r.text.trim();
     if text.is_empty() || text.chars().count() > TEXT_MAX {
         return Err("text must hold 1 to 8000 characters".into());
@@ -332,5 +345,49 @@ mod tests {
             thread_text("https://h.io/?email=a@b.c https://h.io#a@b"),
             "https://h.io/ [link removed]"
         );
+    }
+
+    #[test]
+    fn report_input_accepts_blank_evidence_and_path_defaults_only() {
+        let defaults: ReportInput = serde_json::from_str(
+            r#"{"attach":[],"evidence":"","needs":"cataly","path":"","text":"built it"}"#,
+        )
+        .unwrap();
+        assert!(check_report(&defaults).is_ok());
+
+        let null_and_whitespace: ReportInput = serde_json::from_str(
+            r#"{"attach":[],"evidence":null,"needs":null,"path":"  \t ","text":"built it"}"#,
+        )
+        .unwrap();
+        assert!(check_report(&null_and_whitespace).is_ok());
+
+        let blank_evidence = ReportInput {
+            text: "built it".into(),
+            evidence: Some("   ".into()),
+            ..ReportInput::default()
+        };
+        assert!(check_report(&blank_evidence).is_ok());
+
+        let bad_evidence: ReportInput = serde_json::from_str(
+            r#"{"attach":[],"evidence":"  https://example.com/run/1  ","path":"","text":"built it"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            check_report(&bad_evidence).unwrap_err(),
+            "evidence is for op submit, not report"
+        );
+
+        let bad_path: ReportInput = serde_json::from_str(
+            r#"{"attach":[],"evidence":"","path":"/tmp/wt","text":"built it"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            check_report(&bad_path).unwrap_err(),
+            "path is for op worktree, not report"
+        );
+
+        let unknown =
+            serde_json::from_str::<ReportInput>(r#"{"text":"built it","kind":"progress"}"#);
+        assert!(unknown.is_err());
     }
 }
