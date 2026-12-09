@@ -92,7 +92,7 @@ impl<R: Runtime> Lead<R> {
             return;
         }
         if selected.intent != "resume" {
-            self.set_phase(Phase::Held, Some("fresh start did not bind; choose `lead start --fresh` or `lead start` to resume old".into()));
+            self.set_phase(Phase::Held, Some("fresh start did not bind; choose `chat start --fresh` or `chat start` to resume old".into()));
             return;
         }
         let last = selected.row;

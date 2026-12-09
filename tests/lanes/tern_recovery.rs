@@ -189,7 +189,7 @@ fn tern_lane_reconciles_its_exit_journal_after_block_shutdown() {
 fn terminal_pause_keeps_the_answer_until_stop_and_explicit_reopen() {
     let (mut hub, file, bridge) = open_terminal_lane(true);
     hub.until(WAIT, || {
-        let status = hub.json(&["status", "lanes", "tern-lane", "--json"]);
+        let status = hub.json(&["status", "work", "tern-lane", "--json"]);
         (status[0]["goal"] == "paused").then_some(())
     });
     lane(

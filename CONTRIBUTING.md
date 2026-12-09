@@ -65,7 +65,10 @@ Cargo cache per OS, CPU, target and `Cargo.lock`, and Bun with its cache per `ex
   the self-hosted runners below (which share one machine) and one at a time on macOS.
 - `release build (<target>)`: both release builds, binary size and idle memory, beside `build`.
 - `cargo deny`: advisories, bans, licences and sources (cargo-deny 0.22.1, checked against its
-  published SHA-256).
+  published SHA-256), then `scripts/dependency-count.sh`: the packages the default and the voice
+  release build depend on (proc macros included) on each of the four release targets, each equal
+  to its line in `scripts/dependency-ceilings`. A pull request that changes a count sets it there,
+  and one that adds a dependency says why.
 - `contract against OMP (<target>)`: every `contract*` test against stock OMP 19.1.1, the
   minimum supported release.
 - `contract against latest OMP (<target>)`: the same tests against the latest stock release,
@@ -167,6 +170,13 @@ against the fake `gh`.
    publishes the npm packages. A failed step is fixed and the same command run again; it continues
    where it stopped. `--dry-run` shows every change to GitHub and npm without making it, and
    `cargo test --test publish` runs both scripts against the fake `gh` and `npm`.
+
+### Supported range
+
+A release supports `cataly update` straight from the two releases before it, and `cataly rollback`
+to them: it reads what they wrote (the store, the config file, session records), and what it writes
+they can read. Code that only an older release needs may be removed; the changelog says so when it
+is.
 
 ## Hosted-tool safety
 

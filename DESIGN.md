@@ -95,7 +95,8 @@ Targets are budgets for review, not promises; each is measured before anything i
 
 | Measure | Target | How measured |
 | --- | --- | --- |
-| Hub resident memory, idle, three relays connected, owner jobs configured, no sessions | ≤ 30 MiB | `VmRSS` from `/proc/self/status` (Linux), `ru_maxrss` from `getrusage` (macOS), sampled by `cataly stats` and printed by the contract suite after a scripted scenario. CI's release build job starts the hub on an empty config and fails when its resident memory 10 s after `status` answers is above that target's limit in `.github/workflows/ci.yml`; a change that lowers the figure lowers the limit with it. |
+| Hub resident memory, idle, three relays connected, owner jobs configured, no sessions | ≤ 30 MiB | `VmRSS` from `/proc/self/status` (Linux), `ru_maxrss` from `getrusage` (macOS), sampled by `cataly status stats` and printed by the contract suite after a scripted scenario. CI's release build job starts the hub on an empty config and fails when its resident memory 10 s after `status` answers is above that target's limit in `.github/workflows/ci.yml`; a change that lowers the figure lowers the limit with it. |
+| Of that, the hub's own data (anonymous memory), idle on an empty config | The limit per target in `.github/workflows/ci.yml` (about 3 MiB measured) | `RssAnon` from `/proc/self/status` (Linux; macOS does not tell it apart), as `anon_bytes` in `cataly status stats --json` and in the same CI step. Most of the resident figure is pages of the program file, which no change to what the hub keeps moves; this is the figure to judge such a change by. |
 | Added per attached session (rings, buffers, actor), OMP excluded | ≤ 1 MiB | Same benchmark with 8 headless sessions on a fake model. |
 | Added by all owner jobs | < 5 MiB | Benchmark with every owner job enabled (OJ requirement 14). |
 | Added during a voice call | ≤ 25 MiB | Voice benchmark with recorded audio (milestone 5). |
@@ -506,7 +507,7 @@ relay destinations, or kept locally. Messenger posts never mention anyone and pa
   are refused (HOST-37).
 - **Bounds.** Every growing table has a retention rule from its spec (7 days of delivered hand-offs, 512 receipts
   per session, 1,000 backlog events or 7 days, 30 days of once-only identities, ...) applied by
-  a daily maintenance job; page cache capped at 2 MiB.
+  a daily maintenance job; the writer's page cache is capped at 1 MiB and each reader's at 256 KiB.
 - **Migrations.** Ordered SQL files embedded in the binary; `PRAGMA user_version` is the schema version. Before
   a migration the hub writes `VACUUM INTO <state>/backup/cataly-v<N>.db`. Each migration declares whether it is
   additive; the store records the lowest schema a binary must know to open it (`meta.min_reader`). A binary
@@ -652,10 +653,7 @@ not establish a hard no-spend guarantee:
   exhausted, stop, save progress and report. This replaces the stricter "no switching" wording in LANE req. 13
   and OPC-63/64.
 - Usage never holds a session start (OJ-08 dropped in 0.2.4): the `quota` job only warns once per level.
-  Leftovers, to be removed later: a quota job's `hold` key is accepted and ignored (`cataly config check`
-  warns about it), and the status reply keeps an always-open `quota_gate` value
-  for `cataly update` of 0.2.3 and older, which requires it; the field is removable once no 0.2.3 hub or CLI
-  can still be updating.
+  Leftover: a quota job's `hold` key is accepted and ignored (`cataly config check` warns about it).
 - Voice has its own paid budget: explicit opt-in, owner-entered prices, daily, total and spending caps
   checked before every call starts, hold after any failure, never a paid retry (VOICE-19, VOICE-20).
 
@@ -786,7 +784,9 @@ the Cargo manifest at release time (IR requirement 6).
 Policy: few, well-known crates; each recorded in `docs/third-party.md` with licence and source
 (`docs/provenance.md`); `cargo deny` allows only MIT, Apache-2.0, BSD-2/3-Clause, ISC, Zlib, Unicode-3.0, CDLA-Permissive-2.0 and
 public domain (SQLite); no copyleft in the binary. Default features off; each enabled feature is justified.
-A crate stays only if writing its job in-house would be large or risky; each row says what it saves. Licences
+A crate stays only if writing its job in-house would be large or risky; each row says what it saves.
+CI holds the number of packages each build depends on (proc macros included) on each release target to a checked-in
+count (`scripts/dependency-ceilings`), changed only in the pull request that changes the dependencies, with its reason. Licences
 checked on crates.io on 2026-11-25.
 
 | Crate (core) | Licence | What it saves |
@@ -833,6 +833,13 @@ them), **thiserror** (hand-written `Display` for a few error enums), **sha2 / ge
 Rust 1.89.0). Cron parsing, the HTML form reader (DISC-OUT req. 60) and sd_notify (`std` Unix datagram) are
 in-house because the specs define them exactly. The core and voice crates share the strict padded base64 codec in
 [`src/sys/base64.rs`](src/sys/base64.rs).
+
+OMP extensions from other projects are dependencies of a second kind: Cataly may install one at run time on
+the owner's machine, so its files never enter this repository or a release. Each is fetched from its own
+repository at a pinned commit and verified against it, runs on stock OMP (it carries no OMP patch,
+principle 1), has a licence that lets every owner use it (none missing, none non-commercial), and has a row in
+[`docs/third-party.md`](docs/third-party.md). Its licence need not be on the crate allow list above: nothing
+of it links into the binary.
 
 ### 10.3 Lints and style
 
@@ -923,7 +930,7 @@ is not a target: there is no service manager or OMP build path for it in this de
 | Program folder | `$XDG_DATA_HOME/cataly` or `~/.local/share/cataly`: `versions/<v>/{cataly, cataly.ts}` (read-only), `current` link, version records, lock, staging |
 | Command | `~/.local/bin/cataly` → `current/cataly` |
 | Managed hub executable | `<program folder>/bin/cataly`, a verified copy at a stable path |
-| Extension link | `<OMP agent dir>/extensions/cataly.ts` → `current/cataly.ts` (agent dir from `PI_CODING_AGENT_DIR` when set, else `~/.omp/agent`) |
+| Extension link | `<OMP agent dir>/extensions/cataly.ts` → `current/cataly.ts` (agent dir as OMP resolves it: `PI_CODING_AGENT_DIR` when set, else `agent` in `~/<PI_CONFIG_DIR>` when that is set, else `~/.omp/agent`) |
 | Config and secrets | `$XDG_CONFIG_HOME/cataly` or `~/.config/cataly` |
 | State | `$XDG_STATE_HOME/cataly` or `~/.local/state/cataly` |
 | Service (optional, explicit command) | systemd user unit / `~/Library/LaunchAgents/` agent |

@@ -143,7 +143,7 @@ impl Gate {
     }
 }
 
-/// Where voice stands, for `cataly voice status`.
+/// Where voice stands, for `cataly status voice`.
 #[derive(Debug, Clone)]
 struct State {
     state: &'static str,

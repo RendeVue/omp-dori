@@ -198,7 +198,14 @@ Totals: KEEP 12, SIMPLIFY 8, MERGE 4, DROP 4.
     confirmed first part counts as the confirmed linked reply (rules 16, 33). A lane-owned thread
     keeps its kickoff first and the lead's one-line pointer in the channel. The owner's later
     messages in that thread still go to the lane (intake spec req. 41).
-    The daemon reads the source message just before the first part, within 5 s, and keeps what a
+    A thread started from a message takes the message's ID, and the Gateway shows each thread as
+    it is made. A request therefore has no thread, and nothing is read for it, when all of this
+    holds: it arrived live as its own `MESSAGE_CREATE`; no thread event, and no message update
+    with a `thread` or the `HAS_THREAD` flag, has named its ID; the Gateway session has lost no
+    event since (a resume replays what it missed; a new session, a `THREAD_LIST_SYNC` and a
+    `GUILD_CREATE` end this for every request); the connection is up and no heartbeat is
+    unanswered. For every other request
+    the daemon reads the source message just before the first part, within 5 s, and keeps what a
     read found for the request. A failed or late read is logged and kept for nothing: the first
     part waits and a later round reads again, up to three reads per request in all; after the
     third failure the answer is the reply in the channel. If the thread

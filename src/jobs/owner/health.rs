@@ -173,7 +173,7 @@ pub(crate) fn lead_check(view: &crate::host::lead::View) -> Check {
         Phase::Starting => check("lead", "ok", "starting", None),
         Phase::NotStarted => check("lead", "info", said("not started"), None),
         Phase::Stopped => check("lead", "info", said("stopped"), None),
-        // The owner's hold text only: the raw reason and startup evidence are in `lead status --json`.
+        // The owner's hold text only: the raw reason and startup evidence are in `chat status --json`.
         Phase::Held => check(
             "lead",
             "info",

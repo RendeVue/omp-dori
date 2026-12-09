@@ -175,7 +175,7 @@ fn nth_block(hub: &TestHub, n: usize) -> Value {
         assert!(
             started.elapsed() < Duration::from_secs(20),
             "no block {n}: {}",
-            hub.json(&["lead", "status", "--json"])
+            hub.json(&["chat", "status", "--json"])
         );
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -184,7 +184,7 @@ fn nth_block(hub: &TestHub, n: usize) -> Value {
 /// Check 3: a delivery found in another session's file is never resent; the owner is told once.
 fn misdelivery(hub: &TestHub, bridge: &mut Bridge, (file1, file2): (&Path, &Path), idle: &Value) {
     let mut sending = hub
-        .command(&["lead", "send", "hello three"])
+        .command(&["chat", "send", "hello three"])
         .spawn()
         .unwrap();
     let cmd = bridge.command(idle);
@@ -238,7 +238,7 @@ fn tern_lead_is_opened_in_a_block_and_controlled_through_the_bridge() {
     let refused = nested.request("bridge.hello", &hello(&token, "s9", &file1, pid + 1));
     assert_eq!(refused["role"], "none", "{refused}");
     let live = hub.until(Duration::from_secs(20), || {
-        let v = hub.json(&["lead", "status", "--json"]);
+        let v = hub.json(&["chat", "status", "--json"]);
         (v["phase"] == "live").then_some(v)
     });
     assert_eq!(live["session"]["session_id"], "s1", "{live}");
@@ -246,7 +246,7 @@ fn tern_lead_is_opened_in_a_block_and_controlled_through_the_bridge() {
     // Check 2: a wake goes through the bridge and is confirmed from the session file.
     let idle = json!({ "idle": true, "session": "s1", "file": file1 });
     let asked = Instant::now();
-    let send = |text: &str| hub.command(&["lead", "send", text]).spawn().unwrap();
+    let send = |text: &str| hub.command(&["chat", "send", text]).spawn().unwrap();
     let mut sending = send("hello one");
     let cmd = bridge.command(&idle);
     let at_bridge = asked.elapsed();
@@ -261,7 +261,7 @@ fn tern_lead_is_opened_in_a_block_and_controlled_through_the_bridge() {
     let wake = asked.elapsed();
     bridge.event("s1", "agent_end", &json!({ "will_continue": false }));
     hub.until(Duration::from_secs(20), || {
-        let v = hub.json(&["lead", "status", "--json"]);
+        let v = hub.json(&["chat", "status", "--json"]);
         (v["sent"] == 0 && v["waiting"] == 0).then_some(())
     });
     eprintln!(
@@ -276,7 +276,7 @@ fn tern_lead_is_opened_in_a_block_and_controlled_through_the_bridge() {
     let cmd = bridge.command(&idle);
     bridge.reply(&cmd, json!({ "refused": "not current" }));
     hub.until(Duration::from_secs(20), || {
-        let inbox = hub.json(&["lead", "inbox", "--json"]).to_string();
+        let inbox = hub.json(&["chat", "inbox", "--json"]).to_string();
         inbox.contains("hello two").then_some(())
     });
     bridge.event("s1", "agent_end", &json!({ "will_continue": false }));
@@ -293,7 +293,7 @@ fn tern_lead_is_opened_in_a_block_and_controlled_through_the_bridge() {
     bridge.reply(&again, json!({ "sent": true }));
     bridge.event("s1", "agent_end", &json!({ "will_continue": false }));
     hub.until(Duration::from_secs(20), || {
-        let v = hub.json(&["lead", "status", "--json"]);
+        let v = hub.json(&["chat", "status", "--json"]);
         (v["sent"] == 0 && v["waiting"] == 0).then_some(())
     });
 
@@ -333,7 +333,7 @@ fn a_return_to_the_tern_lead_reattaches_its_port() {
     let mut bridge = Bridge::connect(&hub.socket());
     assert_eq!(bridge.accept(&hello(token, "s1", &file, pid))["tern"], true);
     hub.until(Duration::from_secs(20), || {
-        let status = hub.json(&["lead", "status", "--json"]);
+        let status = hub.json(&["chat", "status", "--json"]);
         (status["phase"] == "live" && status["sent"] == 0 && status["waiting"] == 0).then_some(())
     });
 
@@ -357,7 +357,7 @@ fn a_return_to_the_tern_lead_reattaches_its_port() {
     )
     .unwrap();
     let lane = hub.until(Duration::from_secs(20), || {
-        let lanes = hub.json(&["status", "lanes", "--json"]);
+        let lanes = hub.json(&["status", "work", "--json"]);
         lanes
             .as_array()
             .unwrap()
@@ -384,7 +384,7 @@ fn a_return_to_the_tern_lead_reattaches_its_port() {
 
     let idle = json!({"idle":true,"session":"s1","file":file});
     let mut sending = hub
-        .command(&["lead", "send", "after return"])
+        .command(&["chat", "send", "after return"])
         .spawn()
         .unwrap();
     // Lane notifications may arrive before the owner's message; confirm every delivery.
@@ -409,7 +409,7 @@ fn a_return_to_the_tern_lead_reattaches_its_port() {
     }
     assert!(sending.wait().unwrap().success());
     hub.until(Duration::from_secs(20), || {
-        let status = hub.json(&["lead", "status", "--json"]);
+        let status = hub.json(&["chat", "status", "--json"]);
         (status["sent"] == 0 && status["waiting"] == 0).then_some(())
     });
     let _ = std::process::Command::new("kill")
@@ -429,7 +429,7 @@ fn a_pending_continuation_reconnects_before_replaying_its_switch() {
     let mut bridge = Bridge::connect(&hub.socket());
     let mut key = bridge.accept(&hello(token, "s1", &file, pid))["key"].clone();
     hub.until(Duration::from_secs(20), || {
-        (hub.json(&["lead", "status", "--json"])["phase"] == "live").then_some(())
+        (hub.json(&["chat", "status", "--json"])["phase"] == "live").then_some(())
     });
     for (reason, reached_hub) in [("new", false), ("fork", true), ("session_branch", false)] {
         let file = work.join(format!("{reason}.jsonl"));
@@ -488,11 +488,11 @@ fn a_recap_never_holds_the_bridge_from_reading_replies() {
     let welcome = bridge.accept(&hello(token, "s1", &file, pid));
     assert_eq!(welcome["role"], "lead", "{welcome}");
     hub.until(Duration::from_secs(20), || {
-        let v = hub.json(&["lead", "status", "--json"]);
+        let v = hub.json(&["chat", "status", "--json"]);
         (v["phase"] == "live" && v["sent"] == 0 && v["waiting"] == 0).then_some(())
     });
     let idle = json!({ "idle": true, "session": "s1", "file": file });
-    let mut sending = hub.command(&["lead", "send", "hello"]).spawn().unwrap();
+    let mut sending = hub.command(&["chat", "send", "hello"]).spawn().unwrap();
     let cmd = bridge.command(&idle);
     assert_eq!(cmd["op"], "deliver", "{cmd}");
     bridge.event("s1", "session_compact", &json!({ "seq": 1 }));
@@ -504,7 +504,7 @@ fn a_recap_never_holds_the_bridge_from_reading_replies() {
     bridge.event("s1", "agent_end", &json!({ "will_continue": false }));
     assert!(sending.wait().unwrap().success());
     hub.until(Duration::from_secs(30), || {
-        let v = hub.json(&["lead", "status", "--json"]);
+        let v = hub.json(&["chat", "status", "--json"]);
         (v["sent"] == 0).then_some(())
     });
     let log = std::fs::read_to_string(hub.state().join("logs/hub.log")).unwrap();
@@ -519,7 +519,7 @@ fn a_recap_never_holds_the_bridge_from_reading_replies() {
 fn a_missing_tern_executable_refuses_starts_with_an_install_hint() {
     let (hub, _work) = tern_hub(Some(Path::new("/nonexistent/tern")));
     let text = hub.until(Duration::from_secs(20), || {
-        let out = hub.cli(&["lead", "start"]);
+        let out = hub.cli(&["chat", "start"]);
         assert!(!out.status.success());
         let text = format!(
             "{}{}",
@@ -576,7 +576,7 @@ fn a_tern_lane_is_refused_while_its_provider_reports_extra_usage() {
     );
     let refused = open();
     assert!(refused.contains("paid extra usage"), "{refused}");
-    let lanes = hub.json(&["status", "lanes", "--all", "--json"]);
+    let lanes = hub.json(&["status", "work", "--all", "--json"]);
     assert_eq!(lanes, json!([]), "no lane recorded");
     assert!(
         !hub.state().join("sessions/lanes/t-1").exists(),
@@ -612,7 +612,7 @@ fn a_tern_lead_resumes_in_tern_whatever_the_config_says() {
     let welcome = bridge.accept(&hello(token, id, &file, pid));
     assert_eq!(welcome["role"], "lead", "{welcome}");
     hub.until(Duration::from_secs(20), || {
-        let v = hub.json(&["lead", "status", "--json"]);
+        let v = hub.json(&["chat", "status", "--json"]);
         (v["phase"] == "live").then_some(())
     });
     // A clean stop through the bridge.
@@ -622,7 +622,7 @@ fn a_tern_lead_resumes_in_tern_whatever_the_config_says() {
             .spawn()
             .unwrap()
     };
-    let mut stopping = quiet(&["lead", "stop", "--json"]);
+    let mut stopping = quiet(&["chat", "stop", "--json"]);
     let state = json!({ "idle": true, "session": id, "file": file });
     let cmd = bridge.command(&state);
     assert_eq!(cmd["op"], "shutdown", "{cmd}");
@@ -635,7 +635,7 @@ fn a_tern_lead_resumes_in_tern_whatever_the_config_says() {
 
     configure(&hub, "headless", &hub.root.join("bin/tern"));
     assert!(hub.cli(&["config", "reload"]).status.success());
-    let mut starting = quiet(&["lead", "start", "--json"]);
+    let mut starting = quiet(&["chat", "start", "--json"]);
     let again = nth_block(&hub, 1);
     let args = again["args"].as_str().unwrap();
     assert!(
@@ -648,7 +648,7 @@ fn a_tern_lead_resumes_in_tern_whatever_the_config_says() {
     let welcome = bridge.accept(&hello(token, id, &file, pid));
     assert_eq!(welcome["role"], "lead", "{welcome}");
     assert!(starting.wait().unwrap().success());
-    let live = hub.json(&["lead", "status", "--json"]);
+    let live = hub.json(&["chat", "status", "--json"]);
     assert_eq!(
         (
             live["phase"].as_str(),
@@ -674,16 +674,16 @@ fn a_tern_lead_resumes_in_tern_whatever_the_config_says() {
 fn a_headless_lead_resumes_headless_whatever_the_config_says() {
     let (hub, work) = hub_on("headless", None);
     let first = hub.until(Duration::from_secs(20), || {
-        let v = hub.json(&["lead", "status", "--json"]);
+        let v = hub.json(&["chat", "status", "--json"]);
         (v["phase"] == "live").then_some(v)
     });
     assert_eq!(first["session"]["runtime"], "headless", "{first}");
-    let stopped = hub.json(&["lead", "stop", "--json"]);
+    let stopped = hub.json(&["chat", "stop", "--json"]);
     assert_eq!(stopped["phase"], "stopped", "{stopped}");
 
     configure(&hub, "tern", &hub.root.join("bin/tern"));
     assert!(hub.cli(&["config", "reload"]).status.success());
-    let again = hub.json(&["lead", "start", "--json"]);
+    let again = hub.json(&["chat", "start", "--json"]);
     assert_eq!(
         (
             again["session"]["runtime"].as_str(),
@@ -699,10 +699,10 @@ fn a_headless_lead_resumes_headless_whatever_the_config_says() {
     );
     assert!(!hub.root.join("bin/tern-data/calls.log").exists());
     // A fresh lead takes the configured runtime.
-    let stopped = hub.json(&["lead", "stop", "--json"]);
+    let stopped = hub.json(&["chat", "stop", "--json"]);
     assert_eq!(stopped["phase"], "stopped", "{stopped}");
     let mut fresh = hub
-        .command(&["lead", "start", "--fresh"])
+        .command(&["chat", "start", "--fresh"])
         .stdout(std::process::Stdio::null())
         .spawn()
         .unwrap();
@@ -718,7 +718,7 @@ fn a_headless_lead_resumes_headless_whatever_the_config_says() {
     let welcome = bridge.accept(&hello(token, "s3", &file, pid));
     assert_eq!(welcome["role"], "lead", "{welcome}");
     assert!(fresh.wait().unwrap().success());
-    let live = hub.json(&["lead", "status", "--json"]);
+    let live = hub.json(&["chat", "status", "--json"]);
     assert_eq!(live["session"]["runtime"], "tern", "{live}");
     let _ = std::process::Command::new("kill")
         .arg(pid.to_string())

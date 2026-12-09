@@ -59,7 +59,7 @@ fn status(hub: &TestHub) -> Value {
 fn ready(hub: &TestHub) {
     hub.until(WAIT, || {
         let s = status(hub);
-        let lead = hub.json(&["lead", "status", "--json"]);
+        let lead = hub.json(&["chat", "status", "--json"]);
         (s["healthy"] == true && lead["phase"] == "live").then_some(())
     });
 }
@@ -67,7 +67,7 @@ fn ready(hub: &TestHub) {
 /// Wait for the quiet startup event to reach the lead's inbox.
 fn startup_note(hub: &TestHub) -> Value {
     hub.until(WAIT, || {
-        let inbox = hub.json(&["lead", "inbox", "--json"]);
+        let inbox = hub.json(&["chat", "inbox", "--json"]);
         inbox
             .as_array()?
             .iter()
@@ -92,7 +92,7 @@ fn startup_notes_delivered(hub: &TestHub, resumed: bool, text: &str) {
     startup_note(hub);
     if resumed {
         hub.until(WAIT, || {
-            let inbox = hub.json(&["lead", "inbox", "--json"]);
+            let inbox = hub.json(&["chat", "inbox", "--json"]);
             inbox
                 .as_array()?
                 .iter()
@@ -104,14 +104,14 @@ fn startup_notes_delivered(hub: &TestHub, resumed: bool, text: &str) {
                 .then_some(())
         });
     }
-    assert!(hub.cli(&["lead", "send", text]).status.success());
+    assert!(hub.cli(&["chat", "send", text]).status.success());
     let file = session_file(hub);
     hub.until(WAIT, || {
         let transcript = std::fs::read_to_string(&file).unwrap_or_default();
         (transcript.contains(text) && transcript.contains("[event] 재시작:")).then_some(())
     });
     hub.until(WAIT, || {
-        let v = hub.json(&["lead", "status", "--json"]);
+        let v = hub.json(&["chat", "status", "--json"]);
         (v["notes"] == 0
             && v["sent"] == 0
             && v["in_doubt"] == 0
@@ -121,7 +121,7 @@ fn startup_notes_delivered(hub: &TestHub, resumed: bool, text: &str) {
 }
 
 fn session_file(hub: &TestHub) -> PathBuf {
-    let lead = hub.json(&["lead", "status", "--json"]);
+    let lead = hub.json(&["chat", "status", "--json"]);
     PathBuf::from(lead["session"]["session_file"].as_str().unwrap())
 }
 
@@ -531,7 +531,7 @@ fn intake_restart_recovers_only_recent_lead_work() {
         // file's last write, which the restarted intake reads too.
         hub.fixture("omp", "hold-idle", Some(""));
         hub.until(WAIT, || {
-            (hub.json(&["lead", "status", "--json"])["session"]["status"] == "idle").then_some(())
+            (hub.json(&["chat", "status", "--json"])["session"]["status"] == "idle").then_some(())
         });
         let file = session_file(&hub);
         let age = Duration::from_secs(if recent { 60 } else { 31 * 60 });
@@ -581,7 +581,7 @@ fn intake_restart_recovers_only_recent_lead_work() {
             (std::fs::read_to_string(&file)
                 .unwrap()
                 .contains("the late answer")
-                && hub.json(&["lead", "status", "--json"])["session"]["status"] == "idle")
+                && hub.json(&["chat", "status", "--json"])["session"]["status"] == "idle")
                 .then_some(())
         });
         assert!(hub.stop().success());
@@ -656,6 +656,102 @@ fn an_answer_goes_into_the_thread_started_from_the_request() {
             .filter(|s| s.path.contains("/reactions/"))
             .all(|s| s.path.starts_with(&on)),
         "on the request"
+    );
+    assert!(hub.stop().success());
+}
+
+/// How often the catch-up read after READY or RESUMED has finished.
+fn caught_up(hub: &TestHub) -> u64 {
+    hub.json(&["status", "stats", "--json"])["discord_catch_up_latency"]["count"]
+        .as_u64()
+        .unwrap_or(0)
+}
+
+/// A request that arrived live has no thread while the Gateway showed none with its ID and lost
+/// nothing since: its answer is the linked reply in the channel and the source message is not
+/// read for it (DISC-OUT req. 25). A resume loses nothing, so it changes nothing.
+#[test]
+fn a_live_request_the_gateway_shows_no_thread_for_is_answered_without_a_read() {
+    let fake = FakeDiscord::start();
+    let mut hub = relay_hub(&fake, &[], "");
+    hub.start();
+    ready(&hub);
+    let read = |source: &str| fake.calls("GET", &format!("/channels/{CH}/messages/{source}"));
+    let plain = "800000000000000121";
+    fake.say(FakeDiscord::message(
+        CH,
+        800_000_000_000_000_121,
+        OWNER,
+        "no thread here",
+    ));
+    let creates = fake.wait_creates(1, WAIT);
+    assert_eq!(creates[0].path, format!("/channels/{CH}/messages"));
+    assert_eq!(reference(&creates[0]).as_deref(), Some(plain));
+    settled(&hub);
+    assert!(read(plain).is_empty(), "{:?}", read(plain));
+    // The second request waits for its turn while the connection is replaced and resumed.
+    hub.fixture("omp", "hold", Some("over a resume"));
+    let resumed = "800000000000000122";
+    fake.say(FakeDiscord::message(
+        CH,
+        800_000_000_000_000_122,
+        OWNER,
+        "over a resume",
+    ));
+    hub.until(WAIT, || (requests(&hub).len() == 2).then_some(()));
+    let before = caught_up(&hub);
+    fake.gw(Gw::Op7);
+    assert_eq!(fake.wait_connections(2, WAIT)[1], "resume");
+    hub.until(WAIT, || (caught_up(&hub) > before).then_some(()));
+    hub.fixture("omp", "release", Some(""));
+    let creates = fake.wait_creates(2, WAIT);
+    assert_eq!(creates[1].path, format!("/channels/{CH}/messages"));
+    assert_eq!(reference(&creates[1]).as_deref(), Some(resumed));
+    hub.until(WAIT, || {
+        (status(&hub)["counts"]["owed_settled"] == 2).then_some(())
+    });
+    assert!(read(resumed).is_empty(), "{:?}", read(resumed));
+    assert!(hub.stop().success());
+}
+
+/// A new Gateway session was not there for what happened before it: a thread the owner started
+/// from a request meanwhile is found by reading the source message, as for every request before
+/// 0.2.13, and takes the answer.
+#[test]
+fn a_thread_started_while_the_session_was_lost_takes_the_answer() {
+    let fake = FakeDiscord::start();
+    let mut hub = relay_hub(&fake, &[], "");
+    hub.fixture("omp", "hold", Some("thread while away"));
+    hub.start();
+    ready(&hub);
+    let source = "800000000000000123";
+    fake.say(FakeDiscord::message(
+        CH,
+        800_000_000_000_000_123,
+        OWNER,
+        "thread while away",
+    ));
+    hub.until(WAIT, || (requests(&hub).len() == 1).then_some(()));
+    let before = caught_up(&hub);
+    // The session ends and the next one identifies anew; the thread is made in between, so no
+    // session ever shows its THREAD_CREATE.
+    fake.gw(Gw::Op9(false));
+    fake.start_thread_unseen(CH, source, OWNER);
+    assert_eq!(fake.wait_connections(2, WAIT)[1], "identify");
+    hub.until(WAIT, || (caught_up(&hub) > before).then_some(()));
+    hub.fixture("omp", "release", Some(""));
+    let creates = fake.wait_creates(1, WAIT);
+    assert_eq!(
+        creates[0].path,
+        format!("/channels/{source}/messages"),
+        "{creates:?}"
+    );
+    assert!(creates[0].body.get("message_reference").is_none());
+    settled(&hub);
+    assert!(
+        fake.calls("POST", &format!("/channels/{CH}/messages"))
+            .is_empty(),
+        "nothing in the channel"
     );
     assert!(hub.stop().success());
 }
@@ -1250,7 +1346,7 @@ fn a_lane_thread_keeps_the_leads_answer_in_the_channel() {
         OWNER,
         "follow-up for the lane",
     ));
-    let lanes = hub.json(&["status", "lanes", "--all", "--json"]);
+    let lanes = hub.json(&["status", "work", "--all", "--json"]);
     let file = lanes[0]["session_file"].as_str().unwrap().to_string();
     hub.until(WAIT, || {
         std::fs::read_to_string(&file)
@@ -1307,7 +1403,7 @@ fn a_lane_hand_off_is_left_to_the_lane_while_the_lead_works() {
     });
     hub.call("lane", params).unwrap();
     // The lane's kickoff turn ends before the lead's long turn holds the fake.
-    let lanes = hub.json(&["status", "lanes", "--all", "--json"]);
+    let lanes = hub.json(&["status", "work", "--all", "--json"]);
     let file = lanes[0]["session_file"].as_str().unwrap().to_string();
     hub.until(WAIT, || {
         std::fs::read_to_string(&file)
@@ -1387,7 +1483,7 @@ fn a_lane_thread_goes_on_after_a_hand_off_in_doubt() {
     hub.call("lane", params).unwrap();
     fake.gw(Gw::Dispatch("MESSAGE_CREATE", msg));
     settled(&hub);
-    let lanes = hub.json(&["status", "lanes", "--all", "--json"]);
+    let lanes = hub.json(&["status", "work", "--all", "--json"]);
     let file = lanes[0]["session_file"].as_str().unwrap().to_string();
     let in_lane = |text: &str| {
         std::fs::read_to_string(&file)
@@ -1562,7 +1658,7 @@ fn lane_thread_to_lead(fake: &FakeDiscord, source: &str) -> (TestHub, String, u6
         "cwd": work,
     });
     hub.call("lane", params).unwrap();
-    let lanes = hub.json(&["status", "lanes", "--all", "--json"]);
+    let lanes = hub.json(&["status", "work", "--all", "--json"]);
     let file = lanes[0]["session_file"].as_str().unwrap().to_string();
     hub.until(WAIT, || {
         std::fs::read_to_string(&file)
@@ -1813,7 +1909,7 @@ fn typing_stops_when_the_lead_session_stops() {
         (f.calls("POST", &typing).len() >= 2).then_some(())
     });
     // `lead stop` refuses a working lead; `--force` interrupts the turn, then stops the session.
-    let stopped = hub.json(&["lead", "stop", "--force", "--json"]);
+    let stopped = hub.json(&["chat", "stop", "--force", "--json"]);
     assert_eq!(stopped["phase"], "stopped", "{stopped}");
     // A renewal already on its way when the session stopped may still land.
     std::thread::sleep(Duration::from_secs(1));
@@ -1861,48 +1957,6 @@ fn typing_ends_with_the_turn() {
     assert!(hub.stop().success());
 }
 
-/// A request 0.2.10 marked with 👀 (its seen mark recorded before this version first started)
-/// loses the 👀 with the ⏳ once it is answered; a request marked now gets no such call.
-#[test]
-fn an_answer_takes_off_the_eyes_mark_of_0_2_10() {
-    let fake = FakeDiscord::start();
-    let mut hub = relay_hub(&fake, &[], "");
-    hub.start();
-    ready(&hub);
-    assert!(hub.stop().success());
-    let old = "800000000000000353";
-    rusqlite::Connection::open(hub.state().join("cataly.db"))
-        .unwrap()
-        .execute(
-            "INSERT INTO read_marks (relay, room, message, at_ms) VALUES ('discord', ?1, ?2, 1)",
-            [CH, old],
-        )
-        .unwrap();
-    hub.start();
-    ready(&hub);
-    fake.say(FakeDiscord::message(
-        CH,
-        800_000_000_000_000_353,
-        OWNER,
-        "an old request",
-    ));
-    let eyes = format!("/channels/{CH}/messages/{old}/reactions/%F0%9F%91%80/@me");
-    fake.wait(WAIT, |f| {
-        (f.calls("DELETE", &eyes).len() == 1).then_some(())
-    });
-    assert_eq!(reactions(&fake, old), ["PUT ✅", "DELETE ⏳", "DELETE ?"]);
-    let new = "800000000000000354";
-    fake.say(FakeDiscord::message(
-        CH,
-        800_000_000_000_000_354,
-        OWNER,
-        "a new request",
-    ));
-    fake.wait(WAIT, |f| (reactions(f, new) == REPLACED).then_some(()));
-    assert!(hub.stop().success());
-    assert_eq!(reactions(&fake, new), REPLACED);
-}
-
 /// Waits until the process `pid` has ended (a zombie counts as ended).
 fn gone(hub: &TestHub, pid: &str) {
     hub.until(WAIT, || {
@@ -1938,7 +1992,7 @@ fn crash_at_each_wake_point_delivers_once() {
         hub.start();
         ready(&hub);
         startup_notice_delivered(&hub, "warm up");
-        let lead = hub.json(&["lead", "status", "--json"]);
+        let lead = hub.json(&["chat", "status", "--json"]);
         let file = PathBuf::from(lead["session"]["session_file"].as_str().unwrap());
         let id = 800_000_000_000_000_051 + n as u64;
         fake.say(FakeDiscord::message(CH, id, OWNER, "exactly once"));
@@ -1999,7 +2053,7 @@ fn unconfirmed_hand_offs_resend_once_or_go_on_in_doubt() {
         "first try",
     ));
     hub.until(WAIT, || {
-        (hub.json(&["lead", "status", "--json"])["sent"] == 1).then_some(())
+        (hub.json(&["chat", "status", "--json"])["sent"] == 1).then_some(())
     });
     hub.crash();
     hub.fixture("omp", "noentry", None);
@@ -2987,7 +3041,7 @@ fn questions_are_answered_by_the_owner_once() {
         })
     });
     let second_id = second["id"].as_str().unwrap().to_string();
-    let local = hub.cli(&["lead", "answer", "d1", r#"{"data":{"color":"Blue"}}"#]);
+    let local = hub.cli(&["chat", "answer", "d1", r#"{"data":{"color":"Blue"}}"#]);
     assert!(local.status.success(), "{local:?}");
     fake.wait(WAIT, |f| {
         f.bot_messages(CH)
@@ -3026,7 +3080,7 @@ fn plain_non_answers_to_choice_questions_reach_the_lead() {
         hub.fixture("omp", "ask.json", Some(&dialog.to_string()));
         hub.start();
         ready(&hub);
-        assert!(hub.cli(&["lead", "send", "ASK"]).status.success());
+        assert!(hub.cli(&["chat", "send", "ASK"]).status.success());
         let q = question(&fake);
         let qid = q["id"].as_str().unwrap();
         let plain = qid.parse::<u64>().unwrap() + 1;
@@ -3036,7 +3090,7 @@ fn plain_non_answers_to_choice_questions_reach_the_lead() {
         // The lead's inbox accepts the request while its open dialog delays delivery to OMP.
         // The old path posts a correction instead, so wait for either observable outcome.
         let inbox = hub.until(WAIT, || {
-            let inbox = hub.json(&["lead", "inbox", "--json"]).to_string();
+            let inbox = hub.json(&["chat", "inbox", "--json"]).to_string();
             (inbox.contains(&plain_id)
                 || fake
                     .creates()
@@ -3056,7 +3110,7 @@ fn plain_non_answers_to_choice_questions_reach_the_lead() {
             "a plain non-answer is not corrected: {dialog}"
         );
         assert_eq!(
-            hub.json(&["lead", "status", "--json"])["session"]["dialogs"][0]["id"],
+            hub.json(&["chat", "status", "--json"])["session"]["dialogs"][0]["id"],
             "d1",
             "the plain message leaves the question open"
         );
@@ -3066,7 +3120,7 @@ fn plain_non_answers_to_choice_questions_reach_the_lead() {
         let forwarded = hub.until(WAIT, || {
             let forwarded = requests(&hub);
             (forwarded.iter().any(|r| r.contains(&plain_id))
-                && hub.json(&["lead", "status", "--json"])["session"]["dialogs"] == json!([])
+                && hub.json(&["chat", "status", "--json"])["session"]["dialogs"] == json!([])
                 && queued(&hub, reply) == 0)
                 .then_some(forwarded)
         });
@@ -3110,7 +3164,7 @@ fn plain_owner_messages_still_answer_questions() {
         hub.fixture("omp", "ask.json", Some(&dialog.to_string()));
         hub.start();
         ready(&hub);
-        assert!(hub.cli(&["lead", "send", "ASK"]).status.success());
+        assert!(hub.cli(&["chat", "send", "ASK"]).status.success());
         // `[hub] language` defaults to Korean: the card heads are Cataly's own words.
         let q = fake.wait(WAIT, |f| {
             f.bot_messages(CH).into_iter().find(|m| {
@@ -3122,7 +3176,7 @@ fn plain_owner_messages_still_answer_questions() {
         let plain = q["id"].as_str().unwrap().parse::<u64>().unwrap() + 1;
         fake.say(FakeDiscord::message(CH, plain, OWNER, answer));
         hub.until(WAIT, || {
-            (hub.json(&["lead", "status", "--json"])["session"]["dialogs"] == json!([])
+            (hub.json(&["chat", "status", "--json"])["session"]["dialogs"] == json!([])
                 && queued(&hub, plain) == 0)
                 .then_some(())
         });
@@ -3162,7 +3216,7 @@ fn a_local_approval_is_announced_once_in_the_request_room() {
         "{content}"
     );
     assert_eq!(reference(&notice).as_deref(), Some("800000000000000081"));
-    let local = hub.cli(&["lead", "answer", "approval-1", r#"{"value":"Deny"}"#]);
+    let local = hub.cli(&["chat", "answer", "approval-1", r#"{"value":"Deny"}"#]);
     assert!(local.status.success(), "{local:?}");
     fake.wait(WAIT, |f| {
         f.creates().into_iter().find(|c| {
@@ -3228,7 +3282,7 @@ fn an_approval_replies_to_the_leads_request_not_a_lane_message() {
         OWNER,
         "follow-up for the lane",
     ));
-    let lanes = hub.json(&["status", "lanes", "--all", "--json"]);
+    let lanes = hub.json(&["status", "work", "--all", "--json"]);
     let file = lanes[0]["session_file"].as_str().unwrap().to_string();
     hub.until(WAIT, || {
         std::fs::read_to_string(&file)
@@ -3457,10 +3511,10 @@ fn unrepresentable_form_controls_stay_local() {
         assert_eq!(reference(&notice), Some(source.to_string()));
         assert!(notice.body["components"].is_null(), "{notice:?}");
         assert_eq!(
-            hub.json(&["lead", "status", "--json"])["session"]["dialogs"][0]["id"],
+            hub.json(&["chat", "status", "--json"])["session"]["dialogs"][0]["id"],
             id
         );
-        let local = hub.cli(&["lead", "answer", &id, answer]);
+        let local = hub.cli(&["chat", "answer", &id, answer]);
         assert!(local.status.success(), "{local:?}");
         fake.wait(WAIT, |f| {
             f.creates().into_iter().find(|c| {
@@ -3646,7 +3700,7 @@ impl ToolBridge {
     /// hello used the launch token).
     fn connect(hub: &TestHub) -> Self {
         let session = hub.until(WAIT, || {
-            let v = hub.json(&["lead", "status", "--json"]);
+            let v = hub.json(&["chat", "status", "--json"]);
             (v["phase"] == "live").then(|| v["session"]["session_id"].clone())
         });
         let file = hub
@@ -4415,7 +4469,7 @@ fn a_background_result_after_a_restart_follows_the_answer() {
     assert!(hub.stop().success());
     hub.start();
     ready(&hub);
-    let id = hub.json(&["lead", "status", "--json"])["session"]["session_id"]
+    let id = hub.json(&["chat", "status", "--json"])["session"]["session_id"]
         .as_str()
         .unwrap()
         .to_string();
@@ -5199,7 +5253,7 @@ fn a_follow_up_is_kept_for_the_earlier_conversation_lookup() {
 /// Waits until the lead's turn is over, so an orderly stop is taken.
 fn lead_idle(hub: &TestHub) {
     hub.until(WAIT, || {
-        (hub.json(&["lead", "status", "--json"])["session"]["status"] == "idle").then_some(())
+        (hub.json(&["chat", "status", "--json"])["session"]["status"] == "idle").then_some(())
     });
 }
 
@@ -5288,7 +5342,7 @@ fn turn_text_of_tool_requests_stays_unposted_after_a_reload_to_final() {
     hub.write_config(&config.replace("answers = \"tool\"\n", ""));
     assert!(hub.cli(&["config", "reload"]).status.success());
     lead_idle(&hub);
-    assert!(hub.cli(&["lead", "stop"]).status.success());
+    assert!(hub.cli(&["chat", "stop"]).status.success());
     let unposted = |hub: &TestHub| {
         // Several handling rounds go by: only the tool answer is posted.
         std::thread::sleep(Duration::from_secs(5));
@@ -5298,7 +5352,7 @@ fn turn_text_of_tool_requests_stays_unposted_after_a_reload_to_final() {
         assert_eq!(posted[0]["content"], "the tool answer");
     };
     unposted(&hub);
-    assert!(hub.cli(&["lead", "start"]).status.success());
+    assert!(hub.cli(&["chat", "start"]).status.success());
     ready(&hub);
     unposted(&hub);
     assert!(hub.stop().success());
@@ -5757,7 +5811,7 @@ fn a_stop_word_stops_the_running_turn_instead_of_reaching_cataly() {
     ready(&hub);
     let lead_is = |status: &'static str| {
         hub.until(WAIT, || {
-            (hub.json(&["lead", "status", "--json"])["session"]["status"] == status).then_some(())
+            (hub.json(&["chat", "status", "--json"])["session"]["status"] == status).then_some(())
         });
     };
     fake.say(FakeDiscord::message(CH, id_now(1), OWNER, "long work"));

@@ -1675,7 +1675,7 @@ mod tests {
                 crate::store::relay::RelayDone::Arrived(Arrived::Queued)
             );
         }
-        let pipeline = Arc::clone(&socket.round.pipeline);
+        let pipeline = Arc::clone(&socket.round.pipeline.core);
         let handed = Mutex::new(Vec::new());
         pipeline
             .drain(|row| {

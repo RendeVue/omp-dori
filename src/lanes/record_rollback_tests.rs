@@ -154,3 +154,46 @@ fn a_record_0_2_12_stored_reads_as_the_same_record() {
     same.watch.round_ms = 1_796_741_601_604;
     assert_eq!(read, same);
 }
+
+/// The fields written only for the 0.2.11 and 0.2.12 readers, by their path in the stored record.
+const WRITTEN_FOR_ROLLBACK: [&[&str]; 15] = [
+    &["ceilings"],
+    &["deny"],
+    &["allow"],
+    &["grants"],
+    &["last_block"],
+    &["priority"],
+    &["intent", "lesson"],
+    &["watch", "round_ms"],
+    &["watch", "reminders"],
+    &["watch", "alerted"],
+    &["watch", "stuck"],
+    &["watch", "active_ms"],
+    &["watch", "ceiling"],
+    &["watch", "ceiling_warned"],
+    &["watch", "thread_post_ms"],
+];
+
+#[test]
+fn a_record_without_its_rollback_fields_reads_as_the_same_record() {
+    let mut rec = closing();
+    // The value a watch reset writes; the record as built holds the opening time instead.
+    rec.watch.round_ms = 0;
+    let stored = serde_json::to_value(&rec).unwrap();
+    assert_eq!(
+        serde_json::from_value::<Record>(stored.clone()).unwrap(),
+        rec
+    );
+    for path in WRITTEN_FOR_ROLLBACK {
+        let mut without = stored.clone();
+        let (field, parents) = path.split_last().unwrap();
+        let parent = parents.iter().fold(&mut without, |v, p| &mut v[*p]);
+        assert!(
+            parent.as_object_mut().unwrap().remove(*field).is_some(),
+            "{path:?}"
+        );
+        let read: Record =
+            serde_json::from_value(without).unwrap_or_else(|e| panic!("{path:?} absent: {e}"));
+        assert_eq!(read, rec, "{path:?}");
+    }
+}

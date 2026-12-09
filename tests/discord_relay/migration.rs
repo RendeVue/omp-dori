@@ -22,7 +22,7 @@ fn restart_hands_open_requests_over_once_and_omp_ask_still_answers() {
     hub.start();
     ready(&hub);
     let thread = lane_in_thread(&hub, &fake, 800_000_000_000_000_501, &work);
-    let lanes = hub.json(&["status", "lanes", "--json"]);
+    let lanes = hub.json(&["status", "work", "--json"]);
     let lane_file = lanes[0]["session_file"].as_str().unwrap();
     let answered = ask_tool_lead(&hub, &fake, 800_000_000_000_000_530, "please finish this");
     let (mut lead, _) = LeadBridge::connect(&hub);

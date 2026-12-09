@@ -1,11 +1,10 @@
-//! Validate the installed rollback candidate's config, then publish a compatible file if needed.
+//! Validate the config with the installed rollback candidate's own parser.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use super::Say;
 use crate::cli::{exit, out};
-use crate::config::{Language, file};
+use crate::config::file;
 use crate::sys::command::{self, Exit, KILL_GRACE, Output, Spec};
 use crate::sys::fs;
 use crate::sys::install::{self, Layout};
@@ -107,13 +106,6 @@ struct CheckError {
 
 pub(super) struct RollbackConfig {
     original: file::Snapshot,
-    compatible: Option<String>,
-}
-
-pub(super) struct PublishedConfig {
-    original: Vec<u8>,
-    published: file::Snapshot,
-    backup: PathBuf,
 }
 
 impl RollbackConfig {
@@ -121,94 +113,24 @@ impl RollbackConfig {
         let original = file::snapshot(path)?;
         fs::ensure_private_dir(&l.staging()).map_err(|e| e.to_string())?;
         let probe = ConfigCheck(install::fresh_staging(l, "config-check")?);
-        let Some(rejected) = probe.refusal(binary, original.bytes.as_deref()).await? else {
-            return Ok(Self {
-                original,
-                compatible: None,
-            });
-        };
-        let refuses = |names: &str| {
-            let names = if names.is_empty() { "(file)" } else { names };
-            format!(
-                "the candidate cannot read {} (rejected: {names})",
-                path.display()
-            )
-        };
-        let Some(bytes) = original.bytes.as_deref() else {
-            return Err(refuses(&rejected));
-        };
-        let text = std::str::from_utf8(bytes).map_err(|_| refuses(&rejected))?;
-        let Some(compatible) =
-            file::legacy_rollback_text(text).map_err(|e| format!("{}; {e}", refuses(&rejected)))?
-        else {
-            return Err(refuses(&rejected));
-        };
-        if let Some(rewritten_rejected) = probe.refusal(binary, Some(compatible.as_bytes())).await?
-        {
-            let names = if rewritten_rejected.is_empty() {
-                "(file)"
-            } else {
-                &rewritten_rejected
-            };
-            return Err(format!(
-                "{}; the candidate also rejected the rewritten copy: {names}",
-                refuses(&rejected)
-            ));
+        match probe.refusal(binary, original.bytes.as_deref()).await? {
+            None => Ok(Self { original }),
+            Some(rejected) => {
+                let names = if rejected.is_empty() {
+                    "(file)"
+                } else {
+                    &rejected
+                };
+                Err(format!(
+                    "the candidate cannot read {} (rejected: {names})",
+                    path.display()
+                ))
+            }
         }
-        Ok(Self {
-            original,
-            compatible: Some(compatible),
-        })
     }
 
+    /// The file is still the one the candidate accepted.
     pub(super) fn verify(&self, path: &Path) -> Result<(), String> {
         file::check_unchanged(path, &self.original)
     }
-
-    pub(super) fn publish(self, path: &Path, say: Say) -> Result<Option<PublishedConfig>, String> {
-        self.verify(path)?;
-        let Some(compatible) = self.compatible else {
-            return Ok(None);
-        };
-        let original = self
-            .original
-            .bytes
-            .as_deref()
-            .ok_or("missing original config")?;
-        let backup = path.with_file_name(format!(
-            "config.toml.before-rollback-{}",
-            crate::host::random_hex(8)
-        ));
-        fs::create_atomic(&backup, original).map_err(|e| e.to_string())?;
-        let saved = match say.0 {
-            Language::Korean => format!("원래 설정의 백업: {}", backup.display()),
-            Language::English => format!("original config backed up to {}", backup.display()),
-        };
-        out::line(&saved);
-        file::publish_in_place(path, &self.original, compatible.as_bytes())?;
-        let published = file::snapshot(path)?;
-        if published.bytes.as_deref() != Some(compatible.as_bytes()) {
-            return Err(format!(
-                "{} changed meanwhile; your edit is kept, try again",
-                path.display()
-            ));
-        }
-        Ok(self.original.bytes.map(|original| PublishedConfig {
-            original,
-            published,
-            backup,
-        }))
-    }
-}
-
-pub(super) fn restore(config: Option<PublishedConfig>, path: &Path) -> Result<(), String> {
-    if let Some(config) = config {
-        file::publish_in_place(path, &config.published, &config.original).map_err(|e| {
-            format!(
-                "original config not restored ({e}); backup: {}",
-                config.backup.display()
-            )
-        })?;
-    }
-    Ok(())
 }

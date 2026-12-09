@@ -33,13 +33,14 @@ const REPLY_WAIT: Duration = Duration::from_mins(10);
 const REPLY_POLL: Duration = Duration::from_millis(500);
 /// Besides `sys::command`'s pass-through list, what a Cataly or OMP child needs to find this
 /// user's files, service manager and OMP.
-pub(super) const CHILD_ENV: [&str; 6] = [
+pub(super) const CHILD_ENV: [&str; 7] = [
     "XDG_CONFIG_HOME",
     "XDG_STATE_HOME",
     "XDG_DATA_HOME",
     "XDG_RUNTIME_DIR",
     "DBUS_SESSION_BUS_ADDRESS",
     "PI_CODING_AGENT_DIR",
+    "PI_CONFIG_DIR",
 ];
 /// `worker add` connects and checks over SSH; `omp usage reset` asks the provider.
 const CHILD_WAIT: Duration = Duration::from_mins(3);

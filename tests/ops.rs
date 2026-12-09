@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use support::TestHub;
-use support::discord::{APP, BOT, FakeDiscord, GUILD, Gw, Seen, dm_channel};
+use support::discord::{APP, FakeDiscord, GUILD, Gw, Seen, dm_channel};
 use support::panel_models::{
     ModelPanel, apply_manual, assert_private, callback, choice_result, component, original_path,
     submission_result, target_binding, target_selection, working_reply,
@@ -464,7 +464,7 @@ fn model_hub(fake: &FakeDiscord) -> TestHub {
     .unwrap();
     hub.start();
     hub.until(WAIT, || {
-        (hub.json(&["lead", "status", "--json"])["phase"] == "live").then_some(())
+        (hub.json(&["chat", "status", "--json"])["phase"] == "live").then_some(())
     });
     let params = json!({
         "op": "open",
@@ -477,8 +477,8 @@ fn model_hub(fake: &FakeDiscord) -> TestHub {
 
 fn live_model_panel(hub: &TestHub, fake: &FakeDiscord) -> String {
     hub.until(WAIT, || {
-        let lead = hub.json(&["lead", "status", "--json"]);
-        let lanes = hub.json(&["status", "lanes", "--json"]);
+        let lead = hub.json(&["chat", "status", "--json"]);
+        let lanes = hub.json(&["status", "work", "--json"]);
         let discord = hub.json(&["status", "discord", "--json"]);
         (lead["phase"] == "live"
             && discord["healthy"] == true
@@ -525,7 +525,7 @@ fn assert_applied(result: &Value, model: &str) {
 }
 
 fn lead_session(hub: &TestHub) -> Value {
-    hub.json(&["lead", "status", "--json"])["session"].clone()
+    hub.json(&["chat", "status", "--json"])["session"].clone()
 }
 
 fn assert_same_session(before: &Value, after: &Value) {
@@ -993,54 +993,6 @@ fn a_reload_that_moves_the_room_posts_the_panel_at_once() {
     assert!(hub.stop().success());
 }
 
-/// The embed panel of a Cataly before 0.2.9 is deleted, with its record, once the Components V2
-/// panel is up: a rolled-back hub then posts its own panel instead of editing the V2 one.
-#[test]
-fn the_embed_panel_of_an_older_hub_is_deleted() {
-    const OLD: &str = "700000000000000077";
-    let fake = FakeDiscord::start();
-    let mut hub = hub(&fake, "ko");
-    hub.start();
-    panel(&fake);
-    // A hub stopped before it recorded the panel would leave the create uncertain, never posted
-    // again: the next hub then keeps no panel and so deletes no embed.
-    pinned(&fake);
-    assert!(hub.stop().success());
-    fake.put(FakeDiscord::message(OPS, 700_000_000_000_000_077, BOT, ""));
-    let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
-    let old = format!("ops:{OPS}");
-    let doc = json!({
-        "message": OLD, "state": null, "body": "{\"embeds\":[]}", "at_ms": 1, "attempts": 1
-    });
-    db.execute(
-        "INSERT INTO coord (kind,id,version,at_ms,doc) VALUES ('board',?1,1,1,?2)",
-        [&old, &doc.to_string()],
-    )
-    .unwrap();
-    hub.start();
-    fake.wait(WAIT, |f| {
-        f.calls("DELETE", &format!("/messages/{OLD}")).pop()
-    });
-    assert!(fake.bot_messages(OPS).iter().all(|m| m["id"] != OLD));
-    // The old record goes with it.
-    let left = || -> i64 {
-        db.query_row(
-            "SELECT count(*) FROM coord WHERE kind = 'board' AND id = ?1",
-            [&old],
-            |row| row.get(0),
-        )
-        .unwrap()
-    };
-    fake.wait(WAIT, |_| (left() == 0).then_some(()));
-    assert!(hub.stop().success());
-    let panels = fake
-        .creates()
-        .into_iter()
-        .filter(|c| c.body["flags"] == COMPONENTS_V2)
-        .count();
-    assert_eq!(panels, 1, "the V2 panel is kept, not posted again");
-}
-
 #[test]
 fn a_panel_created_before_a_crash_is_found_and_edited_without_a_duplicate() {
     let fake = FakeDiscord::start();
@@ -1315,11 +1267,11 @@ fn the_panel_names_the_lead_fallback_and_why() {
     ));
     hub.start();
     hub.until(WAIT, || {
-        let v = hub.json(&["lead", "status", "--json"]);
+        let v = hub.json(&["chat", "status", "--json"]);
         (v["phase"] == "live" && v["session"]["status"] == "idle").then_some(())
     });
     assert!(
-        hub.cli(&["lead", "send", "FALLBACK please"])
+        hub.cli(&["chat", "send", "FALLBACK please"])
             .status
             .success()
     );

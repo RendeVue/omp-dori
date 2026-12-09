@@ -28,11 +28,12 @@ mod policy;
 mod support;
 
 use hosted_controls::Control;
-use hosted_harness::{Hosted, WAIT, enabled};
+use hosted_harness::{Hosted, WAIT};
 use hosted_surface::{Purpose, Surface, Violation};
 use optional::{browser_fixture, main_surface, print_profile};
 use policy::Role;
 use serde_json::json;
+use support::contract::enabled;
 
 #[test]
 fn optional_stock_features_are_classified_and_owner_disables_survive() {
@@ -127,7 +128,7 @@ fn browser_replacement_and_delayed_mcp_inventory_reach_real_status() {
     );
     let session = &before.agent.as_ref().unwrap().session;
     let initial = hosted.hub.until(WAIT, || {
-        let status = hosted.hub.json(&["lead", "status", "--json"]);
+        let status = hosted.hub.json(&["chat", "status", "--json"]);
         status["tools"]
             .as_array()?
             .iter()
@@ -149,7 +150,7 @@ fn browser_replacement_and_delayed_mcp_inventory_reach_real_status() {
     });
     std::fs::write(gate, "release tools/list").unwrap();
     let name = hosted.hub.until(WAIT, || {
-        let status = hosted.hub.json(&["lead", "status", "--json"]);
+        let status = hosted.hub.json(&["chat", "status", "--json"]);
         let report = status["tools"]
             .as_array()?
             .iter()

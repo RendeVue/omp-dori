@@ -708,7 +708,7 @@ fn telegram_and_slack_only_setup_rejects_discord_flags() {
 }
 
 #[test]
-fn legacy_setup_flags_update_the_existing_chat_section() {
+fn setup_flags_update_an_existing_lead_section() {
     let hub = TestHub::new(
         "# keep this\n[lead] # existing chat settings\nmodel = \"fake/old\"\ncwd = \"/srv/old\"\n\
          [telegram]\nowner = 7\n",
@@ -717,9 +717,9 @@ fn legacy_setup_flags_update_the_existing_chat_section() {
         &hub,
         &[
             "--yes",
-            "--lead-model",
+            "--model",
             "fake/new",
-            "--lead-cwd",
+            "--cwd",
             "/srv/new",
             "--service",
             "off",
@@ -729,14 +729,6 @@ fn legacy_setup_flags_update_the_existing_chat_section() {
     );
     assert!(ok, "{stderr}\n{report}");
     assert_eq!(report["applied"], true);
-    for (legacy, canonical) in [("--lead-model", "--model"), ("--lead-cwd", "--cwd")] {
-        assert!(
-            stderr.lines().any(|line| {
-                line.contains(legacy) && line.contains(canonical) && line.contains("deprecated")
-            }),
-            "{stderr}"
-        );
-    }
     let sources = report["sources"].as_array().unwrap();
     for (setting, value) in [("cataly.model", "fake/new"), ("cataly.cwd", "/srv/new")] {
         assert!(

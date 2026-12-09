@@ -911,9 +911,8 @@ Not measured here: wake latency, CPU during a voice call, macOS, arm64 and the m
 
 ## What following pull requests costs in `gh` calls
 
-`an_unchanged_tick_spends_a_fixed_number_of_gh_calls_per_open_pr` (`tests/owner.rs`, fake `gh`):
-an unchanged tick with two open pull requests starts `gh` 13 times, one for the list and six for
-each pull request.
+On 0.2.12 (`tests/owner.rs`, fake `gh`) an unchanged tick with two open pull requests starts `gh`
+13 times, one for the list and six for each pull request.
 
 # Smaller release binary: SQLite's unused parts and `opt-level = "z"` (2026-12-09)
 
@@ -958,3 +957,306 @@ At the owner's config (a tick every 3 minutes) an unchanged hour is 20 probe cal
 reads of each open pull request (the 30-minute backstop, 12 calls each), in place of 120 calls for
 each open pull request. The probe's query ran against GitHub's API for two real pull requests
 (one open with two check runs, one merged with twenty) and answered every field its digest uses.
+
+# The answer path on the owner's hub, by stage (2026-12-09)
+
+`main` after the three sections above (`c67df3eb`), built here as `0.2.13-dev.1` and installed on
+the owner's hub from a locally signed folder. `discord_answer` in `cataly status stats --json`
+after seven answers to owner messages in a text channel:
+
+| Stage | p50 | Max | Samples |
+| --- | ---: | ---: | ---: |
+| `first_part`: an answer stored to its first part's post stored | 889 ms | 1,429 ms | 7 |
+| `room`: the read of the source message, for a thread started from it | 362 ms | 857 ms | 7 |
+| `post`: one part's post | 480 ms | 681 ms | 7 |
+| `read`: one read of the waiting answers from the session file (8.6 MB) | 0.25 ms (p90 60.5 ms) | 66.8 ms | 56 |
+
+`room`, `post` and three commits (17.4 ms each, baseline above) are the whole of `first_part`:
+362 + 480 + 52 = 894 ms. `read` is outside `first_part` (the clock starts once the answer is
+stored), and what it costs depends on the turn. The first read for a request parses the newest
+8 MiB; every later one starts at the request and parses from there to the end of the file, so it
+is cheap only while little follows the request. `replies` on the same session file an hour later
+(14.6 MB, one tool result of 3.7 MB written during a turn; test build at `opt-level = "s"`): 111 ms
+and then 0.0 ms for the last request in the file; 108 ms and then 105 ms on every read for the
+request whose turn holds the 3.7 MB entry; 117 ms and then 108-116 ms for a request 6 MB from the
+end. One such read grows the process by 11-15 MB (each line becomes a JSON value). The hub's
+resident memory went from 30 MB to 69 MB in the minute that entry was written and a work session
+opened (glibc build, `MALLOC_ARENA_MAX=1`), and its `read` over that hour was p50 2.1 ms, p90
+48.7 ms, p99 128.6 ms (287 reads). Not done here: reading only what was appended since the last
+read, and only the fields used.
+
+One answer of Discord's API that Cloudflare does not answer itself (`GET /api/v10/users/@me`
+without a token: a 401 with `cf-cache-status: BYPASS`; `curl`, five runs): 250-278 ms on a new
+connection, of which connecting and TLS are 24-34 ms, and 226-241 ms for a second and third request
+on the same connection. The baseline's 9.9 ms on a kept connection was `GET /gateway`, which the
+edge in Seoul answers. So a REST call from this machine costs about 230 ms of round trip to
+Discord whatever the hub does, and keeping a connection open would take about 30 ms off each
+call (6 % of `post`), not the 45 ms the baseline assumed.
+
+# No read of the source message when the Gateway shows no thread (2026-12-09)
+
+The same hub with that change, built as `0.2.13-dev.2` (`f3f67871`), after twelve answers:
+
+| Stage | Before, 7 answers | After, 12 answers |
+| --- | ---: | ---: |
+| `first_part`, p50 | 889 ms | 463 ms (-48 %) |
+| `first_part`, max | 1,429 ms | 813 ms |
+| `room`, p50 | 362 ms | 0.004 ms |
+| `room`, max | 857 ms | 411 ms |
+| `post`, p50 | 480 ms | 428 ms |
+
+Eleven of the twelve lookups read nothing. The twelfth (411 ms) was the request a work session's
+thread was made from 17 s before the answer: the Gateway showed that thread, so the source message
+was read as before, the thread was found to be the work session's, and the pointer went to the
+channel as it does on 0.2.12. No answer went to another room than 0.2.12 would have chosen. The
+Gateway session was not replaced in that hour (one resume, after the last answer).
+
+`gh` starts in that same hour (not an idle one: the owner wrote fifteen messages and a work
+session ran): 64 in 57 minutes, where the idle baseline was 192 an
+hour. An idle hour was not measured.
+
+Not measured: the same on a release build (both were glibc builds made here, not the musl release
+build), Telegram and Slack (the stages are recorded for them, the owner uses neither), and an
+answer to a request from which the owner started a thread by hand (the fake Discord's tests cover
+it; the owner's messages did not include one).
+
+# One hour of real use, by stage (2026-12-09)
+
+The owner's hub on the `f3f67871` build, 02:48 to 03:49: fifteen messages from the owner on
+Discord, one of which became a work session that ended with a pull request. Times come from the
+store's own timestamps (read-only), the hub's log, the timestamps of the two session files, and a
+per-minute read of the hub process (`/proc`).
+
+One message, from the moment it was sent (the time in its Discord ID):
+
+| Point | Time | Whose time |
+| --- | --- | --- |
+| Handed to Cataly | p50 152 ms (130-281) | Discord's dispatch; the hub's part is about 5 ms |
+| The ⏳ mark recorded | p50 759 ms (498-1,410) | Discord's REST API |
+| Seen in the session file, Cataly awake | 232-307 ms | OMP |
+| Seen in the session file, Cataly asleep | 2,008-2,453 ms | below |
+| Answer stored | 3.3 s to 214 s | the model |
+| Answer stored to its first part posted | p50 463 ms (392-813) | the post (428 ms) and two commits |
+
+Of the 608 s Cataly's nineteen turns took, 575 s (94 %) were waits for the model and 39 s tool
+runs. A model step averaged 7.6 s for Cataly and 4.6 s for the work session.
+
+Waking Cataly from sleep (three wakes; the owner's `idle_sleep` was `"5m"`):
+
+| Step | Time | Whose time |
+| --- | --- | --- |
+| Message to the hub | 0.15 s | Discord |
+| Hub has the message to OMP's process started | 0.17-0.22 s | the hub: mostly the read of the session file below |
+| Process started to its bridge connected | 0.89-1.00 s | OMP |
+| Bridge connected to the prompt written | 0.09-0.10 s | the hub |
+| Prompt written to seen in the session file | 0.71-0.98 s | OMP (0.12 s when awake) |
+
+The work session (request at 03:05:13, Cataly's report at 03:22:51, 17 min 38 s):
+
+| Stretch | Time | What |
+| --- | --- | --- |
+| Cataly until it hands the work on | 213.8 s | model 196.9 s in 26 steps, tools 16.9 s |
+| Opening the session (`work.open`) | 8.3 s | thread and worktree 2.1 s, OMP start about 1 s, OMP until it takes the kickoff about 3.7 s, status and kickoff post |
+| The session working | 826 s | model 488 s in 107 steps, `bash` 203 s |
+| Proof, Cataly's check, close, report | about 41 s | the model, but for 1.2 s |
+
+Two calls of `work.open` were refused before the third opened it, one for a note of two lines and
+one for no model, each costing a model step (6.2 s and 7.5 s): the refusal named one fault at a
+time.
+
+The hub process used 9.6 s of CPU in the hour (0.28 % of a core; 0.03-0.05 s in an idle minute)
+and its resident memory went from 20 MB to 30 MB, then to 69 MB in the minute a tool result of
+3.7 MB was written to Cataly's session file and the work session opened (glibc build,
+`MALLOC_ARENA_MAX=1`).
+
+## The session-file reads, before and after
+
+`replies` and `read_branch` on that session file an hour later (14.6 MB, 2,985 entries; a test
+build at `opt-level = "s"`, one thread, `MALLOC_ARENA_MAX=1`; the resident memory is the test
+process's):
+
+| Read | Before | After |
+| --- | --- | --- |
+| A reply read for a request whose turn runs on, first | 108 ms, +11 MB | 30 ms, +3 MB |
+| The same request read again | 105 ms each time | 11-12 ms each time |
+| A reply read for the newest request, first, then again | 111 ms, then 0.0 ms | 26 ms, then 0.04 ms |
+| `read_branch` (a session resumed or checked) | 239-247 ms, +9 MB | 25-28 ms, +3 MB |
+
+Before, each line read was built as a JSON value, a 3.7 MB tool result included, and a request
+waiting for its answer was read from its position to the end of the file every time. Now a line is
+built only when its `type`, `customType` and `message.role` say it can matter; `read_branch` takes
+the fields it uses from the line; and a reply read keeps the place of the lines that spoke (437
+here), reads those and then only what the file gained. Every one of the 2,985 entries was read by
+its fields; none needed the whole-entry fallback.
+
+Not measured: the hub itself with these reads (the figures are the functions on the owner's file,
+not a hub run), the musl release build, and a wake of Cataly end to end after the change.
+
+## The generic paths built once (2026-12-09, Linux x64, `--features voice`, stripped)
+
+Three pieces of code were compiled once for every type they were used with. Each now has one body
+behind a thin generic front; what they do is unchanged. Same machine, same source otherwise, the
+release profile as shipped:
+
+| Build | Bytes | Change |
+| --- | --- | --- |
+| `main` (`9c6e4393`) | 21,878,424 | |
+| + `Store::read` and `Supervisor::spawn` with their types erased | 21,230,616 | -647,808 |
+| + the relay pipeline's relay-independent part (`pipeline::Core`) | 20,960,920 | -269,696 |
+
+From their symbols the first two had been estimated at 0.3 to 0.4 MB together; the fall is
+larger. A read now boxes its closure and its result (two small allocations). The pipeline calls a relay through a vtable in the places that run
+once per request or answer (the answer room's lookup, the seen and done marks, the stop reply, the
+room's facts); posting an answer's parts is still compiled for each relay.
+
+Not done: the two embedded panel images (194,580 bytes together). They are already progressive
+JPEGs at quality 85 with 4:2:0 colour. A second lossy pass at quality 80 would save 70 KB (0.3 % of
+the binary) at a PSNR of 35 dB against the present files, on the owner's artwork.
+
+### `opt-level = "s"` for the voice crates off the audio path: not taken
+
+The setting tried on 0.2.12 (20 crates: `openmls` and its parts, `davey`, `str0m` and its parts,
+`dimpl`, `sctp-proto`, `rcgen` and four more) saved 1,159,680 bytes and showed 1.5 MB more idle
+resident memory in its one run. Measured again:
+
+| | As released | With the setting |
+| --- | --- | --- |
+| Idle, empty config, 10 s after `status` answers (8 runs each; mean, range) | 14.3 MB (13.7-14.9) | 14.8 MB (14.3-15.2) |
+| of that, anonymous | 3.2 MB (2.8-3.6) | 3.4 MB (3.0-3.7) |
+| of that, pages of the program file | 11.1 MB (10.8-11.4) | 11.5 MB (11.3-11.6) |
+| Idle with voice configured, before a call (`voice_hub measure`, 4 samples each) | 16.0-16.5 MB | 17.2-17.9 MB |
+| CPU during a call, Discord WebSocket and GPT-Live WebRTC (2 runs each) | 3.6-3.8 % and 5.6-6.9 % | 3.5-4.1 % and 5.7-6.5 % |
+| Speech end to first audio out | 341-399 ms | 338-378 ms |
+
+The first three rows are the 0.2.12 binaries of that experiment; the last three are this branch
+built both ways, while other builds ran on the machine. A call costs the same either way. The
+memory is real: with an empty config 0.4 MB more of the program file stays resident and the
+anonymous part differs by less than its spread; with voice configured the idle hub holds about
+1.2 MB more (not split into its parts). A hub runs for weeks, so 1.2 MB of memory for 1.2 MB of
+disk is not taken.
+
+### AWS-LC in the voice build
+
+`aws-lc-rs` and `aws-lc-sys` (a C library built with cmake and NASM) come in through one edge:
+`str0m-rust-crypto 0.7.0` enables `dimpl`'s `rcgen` feature without condition, and `dimpl 0.9.0`
+makes its self-signed DTLS certificate with `rcgen` on `aws-lc-rs`. No feature of Cataly's can cut
+that edge, and supplying our own certificate does not remove the dependency (tried: 256 bytes
+larger). Everything else in the tree already runs on `ring` (HTTPS and WebSockets) or RustCrypto
+(SRTP, DAVE).
+
+The fix is merged upstream and not released: dimpl pull request 225 (merged 2026-12-07) makes the
+certificate through the selected crypto provider; str0m pull request 1222 waits for that release.
+A throwaway copy built with `dimpl` at that commit was 19,748,248 bytes, 2,130,176 fewer (-9.7 %),
+with no AWS-LC string left, and passed `transports` (23, real str0m-to-str0m DTLS handshakes) and
+`voice_hub` (23). Nineteen crates leave the lock file and seven come in (ML-KEM and SHA-3, all
+MIT or Apache-2.0). With that release the DTLS handshake of the GPT-Live WebRTC link moves from
+AWS-LC to RustCrypto; a live call has to be tried then. Cataly's side is a version bump.
+
+The doubled RustCrypto generations (40 crate pairs) wait on `davey` and `openmls`: only the
+`openmls 0.10` release candidates are wholly on the new generation, and `davey 0.2.0` is the
+newest `davey`.
+
+## The owner's hub while idle, after the changes up to the session-file reads (2026-12-09)
+
+`main` at `9c6e4393` built as `0.2.13-dev.3` and installed on the owner's hub: the first hour after
+its start, Cataly asleep throughout, no work session, the same config as the 0.2.12 idle measure
+above. Read from `/proc/<pid>/stat` once a minute and from the hub's children every 20 ms. Release
+builds ran on the same machine at low priority during the hour, so the CPU seconds are upper
+figures; the counts are not affected.
+
+| Measure | 0.2.12 | This build |
+| --- | --- | --- |
+| Programs started for pull requests and notifications (`gh`) | 224 an hour | 69 an hour |
+| `omp` runs | 12 an hour (`usage`) | 21 an hour (start-up probes included) |
+| CPU of the children the hub reaped | 35.8 s an hour over its uptime | 47.8 s in the hour |
+| The hub's own CPU | 2.8 s an hour | 6.7 s in the hour, 4.8 s of it in two ticks of the backup job |
+| Resident memory | 17.9-18.2 MB | 19.8 MB at start, 22.3 MB after the first backup tick, 32.8 MB after the second |
+| of that, anonymous | 4.5-4.8 MB | 4.6 MB at start, 18.9 MB after the second backup tick |
+
+The `gh` starts fell as intended. No message came in that hour. Eight hours later the owner wrote
+six requests on Discord in ten minutes (Cataly woke from sleep for the first; the session file was
+14.7 MB), and two more messages were given from the command line. `cataly status stats` on that
+hub, beside the hour measured on the build before the session-file reads changed (`f3f67871`, same
+hub, same session):
+
+| Stage | Before the reads changed | This build |
+| --- | --- | --- |
+| One read of the waiting answers (`read`) | p50 2.1 ms, p90 48.7, p99 128.6, max 149.5 (287) | p50 0.4 ms, p90 24.1, p99 41.9, max 45.9 (75) |
+| Answer stored to first part posted (`first_part`) | p50 463 ms (12) | p50 490 ms (6) |
+| One part's post (`post`) | p50 428 ms (15) | p50 454 ms (6) |
+| Prompt written to its entry found in the session file (`confirm`) | p50 141 ms (19) | p50 128 ms (9) |
+| The hub's part of a wake (`wake`) | p50 5.9 ms, max 16.3 (14) | p50 9.5 ms, max 18.1 (8) |
+| Store commit | p50 16.9 ms (427) | p50 17.6 ms (1,000) |
+
+The read of the waiting answers is the stage the change was for: its slow end fell to a third. The
+posts are Discord's time and did not move. The hub's part of a wake holds one store commit, and
+eight samples do not tell 9.5 ms from 5.9 ms. Not measured: the whole of the wake from sleep (the
+log has when Cataly woke, not when the message arrived), and a work session opened on this build.
+
+What stands out is the backup job. Its tick every 30 minutes is where the hub's own CPU now goes
+(2.8 s, 2.0 s and 0.9 s in three ticks, against 1.9 s for everything else in an hour), and each of
+the first two left the hub holding more memory (3.8 MB, then 10.5 MB, all anonymous). This is a
+backup that is being refused, not one that runs: the job reads every file changed since its last
+commit to look for secrets, one session file here holds a key, so the tick is refused, nothing is
+committed, and the next tick stages and reads the same files again, two of 14.6 MB among them. A
+backup that goes through reads a file once. The idle hour of 0.2.12 above was measured while the
+backup still went through.
+
+The owner had the key taken out of the file that afternoon; the next tick committed.
+
+## Soak and idle wakes after the changes (2026-12-09, Linux x64, release build)
+
+`hub_soak`, 2000 iterations (400 owner messages on Discord, 1600 from the command line, 20 restarts
+of Cataly, 40 work-session cycles, 900 job ticks), run the same afternoon on the same machine:
+
+| Measure | 0.2.12 (`a4900cc1`) | `main` with every change above (`6d3f7f62`'s tree) |
+| --- | --- | --- |
+| Anonymous memory at 1000 / 1400 / 2000 iterations | 12.1 / 14.2 / 16.5 MiB | 12.2 / 15.0 / 16.7 MiB |
+| Its slope after the warm-up, per 1000 iterations | 5,259 KiB | 5,368 KiB |
+| Pages of the program file resident | 13.2 MiB, flat | 11.2 MiB, flat |
+| Resident at 2000 iterations | 29.8 MiB | 27.9 MiB |
+| Descriptors, threads, live tasks | 30-31, 13, 43 | 30-31, 13, 43-44 |
+| Time | 163 s | 164 s |
+
+No change kept more memory with use: the two runs rise alike, and nothing else moves. The rise
+itself is older than both (it is the allocator keeping freed memory, "Heap slope" above) and is
+larger than the 2026-11-26 run recorded there (13.2 MiB at 2000 iterations).
+
+The idle hub's wakes, counted per thread over two minutes on the owner's hub (Cataly awake and
+idle, no work session): 6.6 a second in all, 1.0 from the stall detector's thread, 5.4 from the
+two runtime threads, 0.2 from the store's writer; 0.08 s of CPU in those two minutes, 2.4 s an
+hour. Of the timers once listed to trim, the two that tick every second are the stall detector and
+the heartbeat it watches, which have to stay apart to detect anything, and the others (every 30 or
+60 s) are under 0.2 wakes a second together. They are left as they are.
+
+## Memory by allocator (2026-12-09, Linux x64)
+
+The released binaries are linked against musl; a build from source and CI's release job are linked
+against glibc. The two keep freed memory very differently, so the hub's memory was measured on
+both: 0.2.12 as released (musl), and `main` built here (glibc) under the settings of the systemd
+unit. Anonymous memory is the hub's own data; the rest of the resident figure is pages of the
+program file.
+
+| Measure | 0.2.12 released (musl) | glibc, default | glibc, one arena (the unit until now) | glibc, one arena, thresholds pinned (the unit now) |
+| --- | --- | --- | --- | --- |
+| Idle on an empty config: resident, anonymous | 12.8 MB, 2.4 MB | 15.9 MB, 3.2 MB | | |
+| Anonymous before and after a backup tick that reads one 15 MB file | 2.4 MB, 2.5 MB | 3.4 MB, 18.9 MB (34.2 MB after the second tick) | 2.9 MB, 18.3 MB | 3.1 MB, 3.2 MB |
+| Anonymous after the soak's 2000 iterations | 6.2 MB | 17.1 MB | 8.8 MB | 7.9 MB |
+
+glibc raises its mmap and trim thresholds each time a large block is freed, so after the first
+15 MB buffer every later one is taken from the heap and stays there. That is how the owner's hub,
+on a build from source, went from 4.6 MB of anonymous memory to 18.9 MB in two backup ticks and to
+28.5 MB in a day. Setting `MALLOC_MMAP_THRESHOLD_` and `MALLOC_TRIM_THRESHOLD_` to their starting
+values (131,072 bytes) stops the raising: a large buffer is mapped, and unmapped when freed. Either
+one alone has the same effect on the backup case. The unit sets both beside `MALLOC_ARENA_MAX=1`.
+musl reads none of them and needs none: it gave the buffer back by itself.
+
+The store's page caches were 2 MiB for the writer and 512 KiB for each of two readers. Halved (1 MiB
+and 256 KiB), the soak under the unit's settings ends at 6.6-6.7 MB of anonymous memory where it
+ended at 8.1 MB (two runs each, side by side), in the same time (215-218 s for all four): the store
+read through a smaller cache is a read of pages the kernel already holds.
+
+What the released hub holds of its own is therefore about 2.5 MB on an empty config, 4.5 to 4.8 MB
+on the owner's idle hub with its store (0.2.12, measured above) and about 6 MB after the soak; the
+10 to 13 MB beside it in its resident figure are pages of its own program file, which the kernel
+keeps only while nothing else wants the memory.

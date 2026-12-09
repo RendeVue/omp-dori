@@ -806,7 +806,7 @@ impl<T: Runtime> Intake<T> {
 
     /// Posts a lane's eval approval as an owner-only card in the lane's thread (else the home
     /// channel); the lead never answers it (`lane.answer` refuses its approval). Without remote
-    /// approvals, buttons or a room it stays for `cataly lane answer` at the machine, which the
+    /// approvals, buttons or a room it stays for `cataly work answer` at the machine, which the
     /// lane's dialog alert names; nothing here denies it.
     async fn post_lane_card(&self, key: &str, thread: Option<&str>, dialog: &Dialog, card: String) {
         let skip = |me: &Self| {
@@ -896,7 +896,7 @@ impl<T: Runtime> Intake<T> {
         if let Some(h) = open.into_iter().rev().find(|h| h.answer == "waiting") {
             if !approval {
                 // The room the answer goes to: the thread started from the request, if any.
-                let room = match self.pipeline.answer_room(&h.room, &h.message).await {
+                let room = match self.pipeline.core.answer_room(&h.room, &h.message).await {
                     Ok(Some(thread)) => thread,
                     Ok(None) | Err(_) => h.room.clone(),
                 };

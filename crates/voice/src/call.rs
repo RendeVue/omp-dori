@@ -57,7 +57,7 @@ pub enum Control {
     Status(oneshot::Sender<VoiceStatus>),
 }
 
-/// What `cataly voice status` shows.
+/// What `cataly status voice` shows.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VoiceStatus {
     /// `waiting`, `idle` in Discord, or the session state.

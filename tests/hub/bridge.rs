@@ -84,7 +84,7 @@ fn lead_hub() -> (TestHub, Value) {
     ));
     hub.start();
     let session = hub.until(Duration::from_secs(20), || {
-        let status = hub.json(&["lead", "status", "--json"]);
+        let status = hub.json(&["chat", "status", "--json"]);
         (status["phase"] == "live").then(|| status["session"].clone())
     });
     (hub, session)
@@ -98,7 +98,7 @@ fn open_lane(hub: &TestHub) -> Value {
     )
     .unwrap();
     hub.until(Duration::from_secs(20), || {
-        let lanes = hub.json(&["status", "lanes", "--json"]);
+        let lanes = hub.json(&["status", "work", "--json"]);
         lanes
             .as_array()
             .unwrap()
@@ -250,9 +250,9 @@ fn bridge_transcript_moves_keep_roles_and_persist_the_new_path() {
             }
         );
         let recorded = if role == "lead" {
-            hub.json(&["lead", "status", "--json"])["anchor"].clone()
+            hub.json(&["chat", "status", "--json"])["anchor"].clone()
         } else {
-            hub.json(&["status", "lanes", "--json"])[0].clone()
+            hub.json(&["status", "work", "--json"])[0].clone()
         };
         assert_eq!(recorded["session_id"], original["session_id"]);
         assert_eq!(
@@ -288,9 +288,9 @@ fn bridge_continuations_store_canonical_transcript_paths() {
         assert!(!alias.join(&name).exists());
         assert_eq!(bridge.switch(&continued, "fork")["role"], role);
         let recorded = if role == "lead" {
-            hub.json(&["lead", "status", "--json"])["anchor"].clone()
+            hub.json(&["chat", "status", "--json"])["anchor"].clone()
         } else {
-            hub.json(&["status", "lanes", "--json"])[0].clone()
+            hub.json(&["status", "work", "--json"])[0].clone()
         };
         assert_eq!(recorded["session_id"], name);
         assert_eq!(

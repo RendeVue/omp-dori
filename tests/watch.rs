@@ -57,7 +57,7 @@ fn hub(fake: &FakeDiscord, channels: &[&str], discord_extra: &str) -> TestHub {
 fn ready(hub: &TestHub, fake: &FakeDiscord) -> String {
     hub.until(WAIT, || {
         let s = hub.json(&["status", "discord", "--json"]);
-        let lead = hub.json(&["lead", "status", "--json"]);
+        let lead = hub.json(&["chat", "status", "--json"]);
         (s["healthy"] == true && lead["phase"] == "live").then_some(())
     });
     fake.wait(WAIT, |f| {
@@ -447,7 +447,7 @@ fn a_pick_while_the_lead_sleeps_leaves_it_asleep_until_a_message_in_the_new_chan
         .push(("CATALY_IDLE_SLEEP".into(), std::path::PathBuf::from("5s")));
     hub.start();
     let panel = ready(&hub, &fake);
-    let lead = |hub: &TestHub| hub.json(&["lead", "status", "--json"]);
+    let lead = |hub: &TestHub| hub.json(&["chat", "status", "--json"]);
     let slept = hub.until(WAIT, || {
         let v = lead(&hub);
         (v["phase"] == "asleep").then_some(v)

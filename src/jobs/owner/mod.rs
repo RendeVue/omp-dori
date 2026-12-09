@@ -37,6 +37,8 @@ pub(crate) struct Tick<'a> {
     pub(crate) ctx: &'a Ctx,
     pub(crate) job: &'a Job,
     pub(crate) dry: bool,
+    /// The scheduler ran this tick; `false` for one asked for by hand.
+    pub(crate) scheduled: bool,
     /// No baseline yet: report nothing that already existed.
     pub(crate) first: bool,
     pub(crate) memory: Memory,
@@ -246,6 +248,7 @@ pub(crate) async fn tick(
         ctx,
         job,
         dry,
+        scheduled: scheduled_ms.is_some(),
         first: base.get(TICK, "baseline").is_none(),
         memory: base.clone(),
         emits: Vec::new(),

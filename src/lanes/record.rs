@@ -47,7 +47,8 @@ impl State {
     }
 }
 
-/// No longer used; written for one version so 0.2.10 still reads the record after a rollback.
+/// No longer used; written because the 0.2.11 and 0.2.12 readers fail without it. This reader
+/// does not need it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Ceilings {
     pub(crate) minutes: Option<f64>,
@@ -91,24 +92,31 @@ pub(crate) struct Grant {
 /// The lane pass's memory of one run (WS req. 18, 24-27, LANE req. 47).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Watch {
-    /// No longer used; written for one version so 0.2.10 still reads the record after a rollback.
+    /// No longer used; written because the 0.2.11 and 0.2.12 readers fail without it. This reader
+    /// does not need it.
+    #[serde(default)]
     pub(crate) round_ms: i64,
     /// As `round_ms`.
+    #[serde(default)]
     pub(crate) reminders: u8,
     /// As `round_ms`.
+    #[serde(default)]
     pub(crate) alerted: bool,
     /// As `round_ms`.
+    #[serde(default)]
     pub(crate) stuck: bool,
     /// As `round_ms`.
+    #[serde(default)]
     pub(crate) active_ms: i64,
-    /// As `round_ms`.
+    /// No longer used; written for one version so 0.2.10 still reads the record after a rollback.
     pub(crate) ceiling: Option<String>,
     /// As `round_ms`.
+    #[serde(default)]
     pub(crate) ceiling_warned: Vec<String>,
     pub(crate) dialogs: Vec<String>,
     /// A held lane started a turn and the lead heard it for this active stretch (LANE req. 47).
     pub(crate) active_noticed: bool,
-    /// As `round_ms`.
+    /// As `ceiling`.
     pub(crate) thread_post_ms: Option<i64>,
     /// Why the owner's or the lead's messages wait undelivered, once the lead heard it.
     #[serde(default)]
@@ -130,7 +138,9 @@ pub(crate) struct Record {
     pub(crate) thinking: Option<String>,
     pub(crate) origin: Option<String>,
     pub(crate) look_only: bool,
-    /// No longer used; written for one version so 0.2.10 still reads the record after a rollback.
+    /// No longer used; written because the 0.2.11 and 0.2.12 readers fail without it. This reader
+    /// does not need it.
+    #[serde(default)]
     pub(crate) ceilings: Ceilings,
     pub(crate) worktrees: Vec<String>,
     pub(crate) state: State,
@@ -161,9 +171,13 @@ pub(crate) struct Record {
     pub(crate) intent: Option<Intent>,
     pub(crate) receipt: Vec<String>,
     pub(crate) lost: Option<String>,
-    /// Retired shell fields, still written for one version so 0.2.8 rollback can read the record.
+    /// Retired shell fields. `deny`, `allow` and `grants` are written because the 0.2.11 and 0.2.12
+    /// readers fail without them; this reader does not need them.
+    #[serde(default)]
     pub(crate) deny: Vec<String>,
+    #[serde(default)]
     pub(crate) allow: Vec<String>,
+    #[serde(default)]
     pub(crate) grants: Vec<Grant>,
     pub(crate) last_block: Option<(String, Vec<usize>)>,
     /// An uncertain delivery, retained for status and worktree preservation.
@@ -422,14 +436,59 @@ fn thread(given: Option<&str>) -> Result<Option<String>, String> {
 }
 
 /// Runs every open check without side effects (LANE req. 1-14). The request file is read here.
+/// Every independent check runs; all failures are joined with "; and " in check order.
 pub(crate) fn validate(input: &OpenInput, settings: &LaneSettings) -> Result<Validated, String> {
-    if let Some(e) = key_error(&input.key) {
-        return Err(e);
+    let mut errors = Vec::new();
+    let key = keep(&mut errors, key_error(&input.key).map_or(Ok(()), Err));
+    let title = keep(&mut errors, title(&input.title));
+    let brief = keep(&mut errors, brief(input));
+    let checks = keep(&mut errors, checks::parse(&input.checks));
+    let origin = keep(&mut errors, origin(input.origin.as_deref()));
+    let model = keep(&mut errors, model(input, settings));
+    let placement = keep(&mut errors, placement(input, settings));
+    let thread = keep(&mut errors, thread(input.thread.as_deref()));
+    match (key, title, brief, checks, origin, model, placement, thread) {
+        (
+            Some(()),
+            Some(title),
+            Some(brief),
+            Some(checks),
+            Some(()),
+            Some((model, thinking)),
+            Some((worker, checkout)),
+            Some(thread),
+        ) if errors.is_empty() => Ok(Validated {
+            key: input.key.clone(),
+            title,
+            brief,
+            checks,
+            thread,
+            checkout,
+            model,
+            thinking,
+            origin: input.origin.clone(),
+            look_only: input.look_only,
+            worker,
+            owner_word: None,
+        }),
+        _ => Err(errors.join("; and ")),
     }
-    let title = input.title.trim();
+}
+
+/// The value of one check, or its error added to `errors`.
+fn keep<T>(errors: &mut Vec<String>, result: Result<T, String>) -> Option<T> {
+    result.map_err(|e| errors.push(e)).ok()
+}
+
+fn title(given: &str) -> Result<String, String> {
+    let title = given.trim();
     if title.is_empty() || title.chars().count() > TITLE_MAX || title.contains('\n') {
         return Err("the title must be one line of 1 to 200 characters".into());
     }
+    Ok(title.to_string())
+}
+
+fn brief(input: &OpenInput) -> Result<String, String> {
     let brief = match (&input.brief, &input.brief_file) {
         (Some(text), None) => text.clone(),
         (None, Some(file)) => {
@@ -446,14 +505,19 @@ pub(crate) fn validate(input: &OpenInput, settings: &LaneSettings) -> Result<Val
     if brief.trim().is_empty() || brief.len() > BRIEF_MAX {
         return Err("the request must hold 1 byte to 64 KiB of text".into());
     }
-    let checks = checks::parse(&input.checks)?;
-    if let Some(o) = &input.origin
-        && !origin_ok(o)
-    {
-        return Err(format!(
+    Ok(brief)
+}
+
+fn origin(given: Option<&str>) -> Result<(), String> {
+    match given {
+        Some(o) if !origin_ok(o) => Err(format!(
             "origin '{o}' is not a Discord, Telegram or Slack message reference"
-        ));
+        )),
+        _ => Ok(()),
     }
+}
+
+fn model(input: &OpenInput, settings: &LaneSettings) -> Result<(String, Option<String>), String> {
     let model = input
         .model
         .clone()
@@ -462,10 +526,16 @@ pub(crate) fn validate(input: &OpenInput, settings: &LaneSettings) -> Result<Val
     if let Some(e) = model_error(&model) {
         return Err(e);
     }
-    let (model, thinking) = match model.rsplit_once(':') {
+    Ok(match model.rsplit_once(':') {
         Some((b, t)) if THINKING.contains(&t) => (b.to_string(), Some(t.to_string())),
         _ => (model, None),
-    };
+    })
+}
+
+fn placement(
+    input: &OpenInput,
+    settings: &LaneSettings,
+) -> Result<(Option<String>, Option<Checkout>), String> {
     let worker = named(input.worker.as_deref());
     let checkout = match input.workspace {
         Some(WorkspaceMode::Empty) => {
@@ -479,21 +549,7 @@ pub(crate) fn validate(input: &OpenInput, settings: &LaneSettings) -> Result<Val
         }
         None => Some(checkout(input, settings)?),
     };
-    let thread = thread(input.thread.as_deref())?;
-    Ok(Validated {
-        key: input.key.clone(),
-        title: title.to_string(),
-        brief,
-        checks,
-        thread,
-        checkout,
-        model,
-        thinking,
-        origin: input.origin.clone(),
-        look_only: input.look_only,
-        worker,
-        owner_word: None,
-    })
+    Ok((worker, checkout))
 }
 
 fn checkout(input: &OpenInput, settings: &LaneSettings) -> Result<Checkout, String> {
@@ -686,5 +742,45 @@ mod tests {
             open_digest(&input(), &v, None, None, None),
             open_digest(&i, &v, None, None, None)
         );
+    }
+
+    #[test]
+    fn one_fault_keeps_its_own_refusal() {
+        let settings = LaneSettings::default();
+        let mut i = input();
+        i.title = "two\nlines".into();
+        assert_eq!(
+            validate(&i, &settings).err().as_deref(),
+            Some("the title must be one line of 1 to 200 characters")
+        );
+        let mut i = input();
+        i.model = None;
+        assert_eq!(
+            validate(&i, &settings).err().as_deref(),
+            Some("no model: give one or set [work] model")
+        );
+        let mut i = input();
+        i.thread = Some("slack:1".into());
+        assert_eq!(
+            validate(&i, &settings).err().as_deref(),
+            Some("thread must be discord:<thread id>")
+        );
+    }
+
+    #[test]
+    fn every_fault_is_reported_in_check_order() {
+        let mut i = input();
+        i.title = String::new();
+        i.model = None;
+        i.thread = Some("slack:1".into());
+        assert_eq!(
+            validate(&i, &LaneSettings::default()).err().as_deref(),
+            Some(
+                "the title must be one line of 1 to 200 characters; and \
+                 no model: give one or set [work] model; and \
+                 thread must be discord:<thread id>"
+            )
+        );
+        assert!(validate(&input(), &LaneSettings::default()).is_ok());
     }
 }

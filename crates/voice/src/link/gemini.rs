@@ -32,6 +32,7 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use super::{Endpoint, Link, LinkEvent, Out, RealtimeLink};
 use crate::audio::samples;
 use crate::host::{Io, VoiceHost};
+use crate::text::short;
 
 /// Path of the Gemini Live endpoint (API version `v1beta`).
 pub const GEMINI_PATH: &str =
@@ -457,10 +458,6 @@ fn closed(frame: Option<&tokio_tungstenite::tungstenite::protocol::CloseFrame>) 
             short(&c.reason)
         ),
     }
-}
-
-fn short(s: &str) -> String {
-    s.chars().take(160).collect()
 }
 
 #[cfg(test)]

@@ -135,10 +135,218 @@ pub(crate) fn session_file_id(name: &str) -> Option<&str> {
     iso.parse::<jiff::Timestamp>().ok().map(|_| id)
 }
 
+#[derive(Debug, PartialEq)]
 struct BranchEntry {
     parent: Option<String>,
     model: Option<(String, String)>,
     assistant_model: Option<String>,
+}
+
+/// What one line of a session file is to [`read_branch`].
+#[derive(Debug, PartialEq)]
+enum BranchStep {
+    /// The session left this file for another.
+    Departed,
+    /// Nothing of the branch: no ID, the header, or no usable parent.
+    Skip,
+    Entry {
+        id: String,
+        entry: BranchEntry,
+        leaf: Leaf,
+    },
+}
+
+/// The active leaf after an entry.
+#[derive(Debug, PartialEq)]
+enum Leaf {
+    /// `activeLeafId` is null.
+    None,
+    /// `activeLeafId` names an entry.
+    Named(String),
+    /// No usable `activeLeafId`: the entry itself.
+    Own,
+}
+
+/// [`BranchStep`] of an entry parsed whole: the reading every other one must agree with.
+fn branch_step(entry: &Value) -> BranchStep {
+    if entry.get("type").and_then(Value::as_str) == Some("custom_message")
+        && entry.get("customType").and_then(Value::as_str) == Some("session-transfer")
+        && entry
+            .get("details")
+            .is_some_and(|d| d.get("kind").and_then(Value::as_str) == Some("departed"))
+    {
+        return BranchStep::Departed;
+    }
+    let Some(id) = entry.get("id").and_then(Value::as_str).map(str::to_owned) else {
+        return BranchStep::Skip;
+    };
+    if entry.get("type").and_then(Value::as_str) == Some("session") {
+        return BranchStep::Skip;
+    }
+    let Some(parsed) = branch_entry(entry) else {
+        return BranchStep::Skip;
+    };
+    let leaf = match entry.get("activeLeafId") {
+        Some(Value::Null) => Leaf::None,
+        Some(Value::String(active)) => Leaf::Named(active.clone()),
+        _ => Leaf::Own,
+    };
+    BranchStep::Entry {
+        id,
+        entry: parsed,
+        leaf,
+    }
+}
+
+/// The fields [`branch_step`] reads, taken from a line without building the entry: every message
+/// and tool result of a session passes here each time it is resumed, and none of their text is
+/// used. A field absent and a field null differ only where [`Given`] keeps the difference.
+#[derive(serde::Deserialize)]
+struct BranchLine {
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
+    #[serde(rename = "customType", default)]
+    custom: Option<String>,
+    #[serde(default, deserialize_with = "object")]
+    details: Option<BranchDetails>,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(rename = "parentId", default)]
+    parent: Given,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default, deserialize_with = "object")]
+    message: Option<BranchMessage>,
+    #[serde(rename = "activeLeafId", default)]
+    leaf: Given,
+}
+
+#[derive(serde::Deserialize)]
+struct BranchDetails {
+    #[serde(default)]
+    kind: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct BranchMessage {
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+}
+
+/// A field that may be a string: absent, null or there.
+#[derive(Default)]
+enum Given {
+    #[default]
+    Absent,
+    Null,
+    Text(String),
+}
+
+impl<'de> serde::Deserialize<'de> for Given {
+    fn deserialize<D>(from: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        <Option<String> as serde::Deserialize>::deserialize(from)
+            .map(|text| text.map_or(Self::Null, Self::Text))
+    }
+}
+
+/// A JSON object as `T`, or null as `None`; anything else is an error. A derived struct would also
+/// take an array, field by field, which no reader of a whole entry does.
+fn object<'de, D, T>(from: D) -> std::result::Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    struct Object<T>(std::marker::PhantomData<T>);
+    impl<'de, T: serde::Deserialize<'de>> serde::de::Visitor<'de> for Object<T> {
+        type Value = Option<T>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("an object or null")
+        }
+
+        fn visit_unit<E>(self) -> std::result::Result<Option<T>, E> {
+            Ok(None)
+        }
+
+        fn visit_map<A>(self, map: A) -> std::result::Result<Option<T>, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            T::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(Some)
+        }
+    }
+    from.deserialize_any(Object(std::marker::PhantomData))
+}
+
+impl BranchLine {
+    /// The fields of the entry on `line`. `None` whenever the line is not plainly an object with
+    /// those fields in the shapes OMP writes (not JSON, a field twice, a field of another type):
+    /// the caller then reads the entry whole.
+    fn of(line: &[u8]) -> Option<Self> {
+        let mut from = serde_json::Deserializer::from_slice(line);
+        let fields = object(&mut from).ok()??;
+        from.end().ok()?;
+        Some(fields)
+    }
+
+    /// [`branch_step`] of an entry with these fields.
+    fn step(self) -> BranchStep {
+        let kind = self.kind.as_deref();
+        if kind == Some("custom_message")
+            && self.custom.as_deref() == Some("session-transfer")
+            && self.details.and_then(|d| d.kind).as_deref() == Some("departed")
+        {
+            return BranchStep::Departed;
+        }
+        let parent = match self.parent {
+            Given::Absent => return BranchStep::Skip,
+            Given::Null => None,
+            Given::Text(parent) => Some(parent),
+        };
+        let Some(id) = self.id else {
+            return BranchStep::Skip;
+        };
+        if kind == Some("session") {
+            return BranchStep::Skip;
+        }
+        let said_by = self
+            .message
+            .filter(|m| kind == Some("message") && m.role.as_deref() == Some("assistant"))
+            .and_then(|m| m.provider.zip(m.model))
+            .filter(|(_, model)| model != "<synthetic>");
+        let entry = match (kind, self.model.filter(|m| !m.is_empty()), said_by) {
+            (Some("model_change"), Some(model), _) => BranchEntry {
+                parent,
+                model: Some((self.role.unwrap_or_else(|| "default".to_owned()), model)),
+                assistant_model: None,
+            },
+            (_, _, Some((provider, model))) => BranchEntry {
+                parent,
+                model: None,
+                assistant_model: Some(format!("{provider}/{model}")),
+            },
+            _ => BranchEntry {
+                parent,
+                model: None,
+                assistant_model: None,
+            },
+        };
+        let leaf = match self.leaf {
+            Given::Null => Leaf::None,
+            Given::Text(active) => Leaf::Named(active),
+            Given::Absent => Leaf::Own,
+        };
+        BranchStep::Entry { id, entry, leaf }
+    }
 }
 
 fn branch_entry(entry: &Value) -> Option<BranchEntry> {
@@ -506,32 +714,28 @@ fn read_branch(handle: File, cwd: PathBuf) -> Result<Transcript> {
             return Err(TranscriptError::TooLarge);
         }
         trim_newline(&mut line);
-        let entry: Value = serde_json::from_slice(&line).map_err(|_| TranscriptError::Malformed)?;
-        if !entry.is_object() {
-            return Err(TranscriptError::Malformed);
-        }
-        if entry.get("type").and_then(Value::as_str) == Some("custom_message")
-            && entry.get("customType").and_then(Value::as_str) == Some("session-transfer")
-            && entry
-                .get("details")
-                .is_some_and(|d| d.get("kind").and_then(Value::as_str) == Some("departed"))
-        {
-            return Err(TranscriptError::Verification(VerificationCheck::Departed));
-        }
-        let Some(id) = entry.get("id").and_then(Value::as_str).map(str::to_owned) else {
-            continue;
+        let step = if let Some(fields) = BranchLine::of(&line) {
+            fields.step()
+        } else {
+            let entry: Value =
+                serde_json::from_slice(&line).map_err(|_| TranscriptError::Malformed)?;
+            if !entry.is_object() {
+                return Err(TranscriptError::Malformed);
+            }
+            branch_step(&entry)
         };
-        if entry.get("type").and_then(Value::as_str) == Some("session") {
-            continue;
-        }
-        let Some(parsed) = branch_entry(&entry) else {
-            continue;
+        let (id, parsed, active) = match step {
+            BranchStep::Departed => {
+                return Err(TranscriptError::Verification(VerificationCheck::Departed));
+            }
+            BranchStep::Skip => continue,
+            BranchStep::Entry { id, entry, leaf } => (id, entry, leaf),
         };
         entries.insert(id.clone(), parsed);
-        leaf = match entry.get("activeLeafId") {
-            Some(Value::Null) => None,
-            Some(Value::String(active)) => Some(active.clone()),
-            _ => Some(id.clone()),
+        leaf = match active {
+            Leaf::None => None,
+            Leaf::Named(active) => Some(active),
+            Leaf::Own => Some(id.clone()),
         };
         if leaf.as_deref() == Some(id.as_str()) {
             last_self_selected = Some(id);
@@ -846,13 +1050,94 @@ fn said(entry: &Value, offset: u64) -> Option<Said> {
     })
 }
 
-/// Request positions and searched prefixes for one relay's current session file. Only tags still
-/// being read are kept; a replaced or shortened file discards all positions. No text is cached.
+/// The three fields that decide whether an entry is read at all, taken from its line without
+/// building the entry: a tool result or a compaction can be megabytes that no reader here uses.
+#[derive(serde::Deserialize)]
+struct Outline {
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
+    #[serde(rename = "customType", default)]
+    custom: Option<String>,
+    #[serde(default)]
+    message: Option<OutlineMessage>,
+}
+
+#[derive(serde::Deserialize)]
+struct OutlineMessage {
+    #[serde(default)]
+    role: Option<String>,
+}
+
+impl Outline {
+    /// The fields of the entry on `line`. `None` whenever the line is not plainly an object with
+    /// those fields as strings (not JSON, a field twice, a field of another type): the caller then
+    /// reads the entry whole, as if this look had not happened.
+    fn of(line: &[u8]) -> Option<Self> {
+        serde_json::from_slice(line).ok()
+    }
+
+    fn role(&self) -> Option<&str> {
+        self.message.as_ref().and_then(|m| m.role.as_deref())
+    }
+
+    /// Whether [`said`] returns nothing for an entry with these fields, whatever else it holds.
+    fn says_nothing(&self) -> bool {
+        match self.kind.as_deref() {
+            Some("custom_message") => self.custom.as_deref() != Some(DELIVERY_TYPE),
+            Some("message") => !matches!(self.role(), Some("user" | "assistant")),
+            _ => true,
+        }
+    }
+
+    /// Whether [`Spend::entry`] counts nothing for an entry with these fields.
+    fn spends_nothing(&self) -> bool {
+        match self.kind.as_deref() {
+            Some("message") => self.role() != Some("assistant"),
+            Some("model_usage") => false,
+            _ => true,
+        }
+    }
+}
+
+/// [`said`] of the entry on `line`, which is parsed whole only when it may say something.
+fn said_line(line: &[u8], offset: u64) -> Option<Said> {
+    if Outline::of(line).is_some_and(|kind| kind.says_nothing()) {
+        return None;
+    }
+    said(&serde_json::from_slice::<Value>(line).ok()?, offset)
+}
+
+/// Request positions and searched prefixes for one relay's current session file, and where the
+/// entries that say something lie in the stretch read last. Only tags still being read are kept; a
+/// replaced or shortened file discards all of it. No text is cached.
 #[derive(Debug, Default)]
 pub(crate) struct ReplyOffsets {
     identity: Option<(u64, u64)>,
     length: u64,
     tags: HashMap<String, ReplyPosition>,
+    spoken: Option<Spoken>,
+}
+
+/// Most entries a [`Spoken`] keeps the place of; a stretch with more is read whole each time.
+const SPOKEN_MAX: usize = 1 << 16;
+
+/// Where lines lie in the file: offset and length (newline included) of each, in file order.
+type Places = Vec<(u64, u64)>;
+
+/// A stretch of the file a reply read went through, and the lines in it that [`said_line`] made an
+/// entry of. A request waiting for its answer is read again from its own position each time, and
+/// what follows it is mostly tool results that say nothing: with the places kept, the next read
+/// takes those lines alone and then only what the file gained. Session files are appended to, never
+/// rewritten, which the kept request positions rely on already; a line that is no longer where it
+/// was drops the stretch, and the file is read as if nothing had been kept.
+#[derive(Debug, Default)]
+struct Spoken {
+    /// The first byte read, a line's first.
+    from: u64,
+    /// The end of the last complete line read.
+    through: u64,
+    /// The lines that said something.
+    lines: Places,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -900,6 +1185,8 @@ impl ReplyOffsets {
 
 struct MessageScan {
     entries: Vec<Said>,
+    /// The line of each entry, in the same order.
+    lines: Places,
     /// The first byte of an unfinished last entry, or the end of the scanned range.
     through: u64,
     complete: bool,
@@ -932,6 +1219,7 @@ fn message_entries(
     let identity = (info.dev(), info.ino());
     if offsets.identity != Some(identity) || info.len() < offsets.length {
         offsets.tags.clear();
+        offsets.spoken = None;
         offsets.identity = Some(identity);
     }
     offsets.length = info.len();
@@ -953,16 +1241,105 @@ fn message_entries(
                 .take(info.len() - start + 1)
                 .skip_until(b'\n')? as u64;
     }
-    let tail = message_lines(
-        &mut reader.by_ref().take(info.len() - start),
-        start,
+    let tail = spoken_lines(
+        &mut reader,
+        (start, info.len()),
         started,
-        None,
+        &mut offsets.spoken,
     )?;
     if !tail.complete {
         return Ok(None);
     }
     finish_messages(&mut reader, start, tail, tags, offsets, started).map(Some)
+}
+
+/// The entries from `start` to `end`, the file's length. With a kept stretch that reaches `start`,
+/// its lines are taken from their places and only what follows the stretch is gone through;
+/// otherwise everything from `start` is. A complete read keeps its stretch for the next one.
+fn spoken_lines(
+    reader: &mut BufReader<File>,
+    (start, end): (u64, u64),
+    started: Instant,
+    spoken: &mut Option<Spoken>,
+) -> Result<MessageScan> {
+    let kept = spoken
+        .take()
+        .filter(|s| s.from <= start && start <= s.through && s.through <= end);
+    let mut out = MessageScan {
+        entries: Vec::new(),
+        lines: Vec::new(),
+        through: start,
+        complete: false,
+    };
+    let mut from = start;
+    if let Some(kept) = kept
+        && let Some((entries, lines)) = kept_entries(reader, &kept, start, started)?
+    {
+        out.entries = entries;
+        out.lines = lines;
+        from = kept.through;
+    }
+    reader.seek(SeekFrom::Start(from))?;
+    let rest = message_lines(&mut reader.by_ref().take(end - from), from, started, None)?;
+    out.entries.extend(rest.entries);
+    out.lines.extend(rest.lines);
+    out.through = rest.through;
+    out.complete = rest.complete;
+    let lines = std::mem::take(&mut out.lines);
+    if out.complete && lines.len() <= SPOKEN_MAX {
+        *spoken = Some(Spoken {
+            from: start,
+            through: out.through,
+            lines,
+        });
+    }
+    Ok(out)
+}
+
+/// The entries of the lines `kept` names from `start` on, each read at its place. `None` when one
+/// of them is no longer a whole line that says something there, or the time is spent: the caller
+/// then goes through the file as if nothing had been kept.
+fn kept_entries(
+    reader: &mut BufReader<File>,
+    kept: &Spoken,
+    start: u64,
+    started: Instant,
+) -> Result<Option<(Vec<Said>, Places)>> {
+    let mut entries = Vec::new();
+    let mut lines = Vec::new();
+    let mut bytes = Vec::new();
+    for &(at, len) in kept.lines.iter().filter(|(at, _)| *at >= start) {
+        if started.elapsed() > SEARCH_BUDGET {
+            return Ok(None);
+        }
+        // With the byte before it, which ends the line before.
+        let lead = u64::from(at > 0);
+        let Ok(want) = usize::try_from(len + lead) else {
+            return Ok(None);
+        };
+        bytes.clear();
+        reader.seek(SeekFrom::Start(at - lead))?;
+        reader.by_ref().take(len + lead).read_to_end(&mut bytes)?;
+        let line = match bytes.split_first() {
+            _ if bytes.len() != want => return Ok(None),
+            Some((b'\n', line)) if lead == 1 => line,
+            Some(_) if lead == 0 => bytes.as_slice(),
+            _ => return Ok(None),
+        };
+        let Some((b'\n', body)) = line.split_last() else {
+            return Ok(None);
+        };
+        if body.contains(&b'\n') {
+            return Ok(None);
+        }
+        let body = body.strip_suffix(b"\r").unwrap_or(body);
+        let Some(said) = said_line(body, at) else {
+            return Ok(None);
+        };
+        entries.push(said);
+        lines.push((at, len));
+    }
+    Ok(Some((entries, lines)))
 }
 
 /// A head search may be incomplete without invalidating any complete tail results. Keep only a
@@ -1005,6 +1382,7 @@ fn finish_messages(
     } else {
         MessageScan {
             entries: Vec::new(),
+            lines: Vec::new(),
             through: start,
             complete: true,
         }
@@ -1047,6 +1425,7 @@ fn message_lines(
     let mut line = Vec::new();
     let mut out = MessageScan {
         entries: Vec::new(),
+        lines: Vec::new(),
         through: offset,
         complete: false,
     };
@@ -1073,15 +1452,14 @@ fn message_lines(
         }
         out.through = offset;
         trim_newline(&mut line);
-        if let Ok(entry) = serde_json::from_slice::<Value>(&line)
-            && let Some(s) = said(&entry, at)
-        {
+        if let Some(s) = said_line(&line, at) {
             if !keeping {
                 keeping = s.user
                     && after.is_some_and(|tags| tags.iter().any(|tag| s.text.contains(*tag)));
             }
             if keeping {
                 out.entries.push(s);
+                out.lines.push((at, n));
             }
         }
     }
@@ -1470,7 +1848,9 @@ impl Spend {
                 break;
             }
             self.offset += n as u64;
-            if let Ok(entry) = serde_json::from_slice::<Value>(&line) {
+            if !Outline::of(&line).is_some_and(|kind| kind.spends_nothing())
+                && let Ok(entry) = serde_json::from_slice::<Value>(&line)
+            {
                 self.entry(&entry, since_ms)?;
             }
         }
@@ -1602,6 +1982,10 @@ fn children(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) -> std::result::Re
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "transcript_read_tests.rs"]
+mod read_tests;
 
 #[cfg(test)]
 mod tests {

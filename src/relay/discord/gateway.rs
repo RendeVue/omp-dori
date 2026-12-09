@@ -180,6 +180,9 @@ pub(crate) trait Handler: Send + Sync + 'static {
     ) -> impl Future<Output = ()> + Send;
     /// The connection went down (`Some` reason) or came up (`None`).
     fn link(&self, down: Option<&str>);
+    /// A heartbeat went out (`answered` false) or its ACK came in: between the two the connection
+    /// may be dead without the socket showing it.
+    fn pulse(&self, _answered: bool) {}
 }
 
 /// The known session for a resume.
@@ -433,6 +436,7 @@ impl Gateway {
                         return End::Resume(e);
                     }
                     awaiting_ack = true;
+                    handler.pulse(false);
                     next_beat = Instant::now() + interval;
                 }
                 incoming = ws.next() => {
@@ -491,10 +495,14 @@ impl Gateway {
                                 return End::Resume(e);
                             }
                             awaiting_ack = true;
+                            handler.pulse(false);
                         }
                         7 => return End::Resume("reconnect requested (op 7)".into()),
                         9 => return End::Invalid(frame.d == Value::Bool(true)),
-                        11 => awaiting_ack = false,
+                        11 => {
+                            awaiting_ack = false;
+                            handler.pulse(true);
+                        }
                         _ => {}
                     }
                 }

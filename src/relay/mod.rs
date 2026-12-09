@@ -16,6 +16,8 @@ pub(crate) mod stop;
 pub(crate) mod telegram;
 pub(crate) mod text;
 
+use crate::lanes::BoxFut;
+
 /// One admitted owner message, normalised (MSG-01; DISC-IN req. 35-39).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Inbound {
@@ -154,4 +156,85 @@ pub(crate) trait Relay: Send + Sync + 'static {
 
     /// The room's name, topic and kind, one bounded lookup (DISC-IN req. 53).
     fn facts(&self, room: &str) -> impl Future<Output = Result<Facts, String>> + Send;
+}
+
+/// The calls a relay's pipeline makes of it away from posting an answer's parts, behind one vtable,
+/// so the code that makes them is built once for every relay ([`pipeline::Core`]). Each call is
+/// the [`Relay`] method of the same name.
+pub(crate) trait AnyRelay: Send + Sync {
+    fn parts(&self, text: &str) -> Result<Vec<String>, String>;
+
+    fn nonce(&self, room: &str, source: &str, index: usize) -> String;
+
+    fn sent_ms(&self, row: &crate::store::relay::QueueRow) -> Option<i64>;
+
+    fn answer_room<'a>(
+        &'a self,
+        room: &'a str,
+        source: &'a str,
+    ) -> BoxFut<'a, Result<Option<String>, String>>;
+
+    fn moved_note(&self, from: &str) -> Option<String>;
+
+    fn post<'a>(
+        &'a self,
+        room: &'a str,
+        reply_to: Option<&'a str>,
+        text: &'a str,
+        nonce: &'a str,
+    ) -> BoxFut<'a, PartOutcome>;
+
+    fn seen<'a>(&'a self, room: &'a str, message: &'a str) -> BoxFut<'a, Result<(), String>>;
+
+    fn done<'a>(&'a self, room: &'a str, message: &'a str) -> BoxFut<'a, Result<(), String>>;
+
+    fn facts<'a>(&'a self, room: &'a str) -> BoxFut<'a, Result<Facts, String>>;
+}
+
+impl<R: Relay> AnyRelay for R {
+    fn parts(&self, text: &str) -> Result<Vec<String>, String> {
+        Relay::parts(self, text)
+    }
+
+    fn nonce(&self, room: &str, source: &str, index: usize) -> String {
+        Relay::nonce(self, room, source, index)
+    }
+
+    fn sent_ms(&self, row: &crate::store::relay::QueueRow) -> Option<i64> {
+        Relay::sent_ms(self, row)
+    }
+
+    fn answer_room<'a>(
+        &'a self,
+        room: &'a str,
+        source: &'a str,
+    ) -> BoxFut<'a, Result<Option<String>, String>> {
+        Box::pin(Relay::answer_room(self, room, source))
+    }
+
+    fn moved_note(&self, from: &str) -> Option<String> {
+        Relay::moved_note(self, from)
+    }
+
+    fn post<'a>(
+        &'a self,
+        room: &'a str,
+        reply_to: Option<&'a str>,
+        text: &'a str,
+        nonce: &'a str,
+    ) -> BoxFut<'a, PartOutcome> {
+        Box::pin(Relay::post(self, room, reply_to, text, nonce))
+    }
+
+    fn seen<'a>(&'a self, room: &'a str, message: &'a str) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(Relay::seen(self, room, message))
+    }
+
+    fn done<'a>(&'a self, room: &'a str, message: &'a str) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(Relay::done(self, room, message))
+    }
+
+    fn facts<'a>(&'a self, room: &'a str) -> BoxFut<'a, Result<Facts, String>> {
+        Box::pin(Relay::facts(self, room))
+    }
 }

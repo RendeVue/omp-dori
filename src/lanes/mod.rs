@@ -729,6 +729,13 @@ impl<R: Runtime> Lanes<R> {
                 self.reopen(key()?, p::NOTE.text(input), self.owner_word(input).await?)
                     .await?,
             ),
+            "clean" => {
+                let word = self
+                    .owner_word(input)
+                    .await?
+                    .ok_or("cleaning a kept worktree requires the owner's message")?;
+                text(self.clean(key()?, &word).await?)
+            }
             "send" => text(
                 self.send(
                     key()?,
@@ -1139,12 +1146,9 @@ impl<R: Runtime> Lanes<R> {
         caller: &Caller,
         input: &Value,
         thread_from: Option<&str>,
+        note: Option<&str>,
         stored: &mut Value,
     ) -> Result<(), String> {
-        let note = match p::NOTE.text(input) {
-            None => None,
-            Some(text) => Some(Self::note_line(text)?),
-        };
         let written = [p::REQUEST, p::REQUEST_FILE]
             .iter()
             .any(|param| param.raw(stored).is_some());
@@ -1161,7 +1165,7 @@ impl<R: Runtime> Lanes<R> {
             "give origin: the owner's message the work comes from; his words start the work session",
         )?;
         let (tag, mut text) = crate::hub::owner::request(&self.env.store, source).await?;
-        if let Some(note) = &note {
+        if let Some(note) = note {
             let _ = write!(text, "\n\nCataly's note: {note}");
         }
         if let Some(m) = stored.as_object_mut() {
@@ -1173,13 +1177,39 @@ impl<R: Runtime> Lanes<R> {
         Ok(())
     }
 
-    /// Validation, dedupe, then the start (LANE req. 1-16).
-    async fn open(self: &Arc<Self>, caller: &Caller, input: &Value) -> Result<Value, String> {
-        let thread_from = p::THREAD_FROM.text(input).map(str::to_string);
-        let kickoff = match p::KICKOFF.text(input) {
-            None => None,
-            Some(text) => Some(Self::kickoff_line(text, thread_from.is_some())?),
+    /// Every argument check of an open against `config`, without side effects. Independent faults
+    /// are reported together, joined with "; and " in the order found; a fault the remaining
+    /// checks depend on stops there.
+    async fn open_checks(
+        &self,
+        caller: &Caller,
+        input: &Value,
+        thread_from: Option<&str>,
+        config: &Config,
+    ) -> Result<OpenChecked, String> {
+        let mut errors = Vec::new();
+        let stop = |mut errors: Vec<String>, e: String| {
+            errors.push(e);
+            errors.join("; and ")
         };
+        let kickoff = p::KICKOFF.text(input).and_then(|text| {
+            match Self::kickoff_line(text, thread_from.is_some()) {
+                Ok(line) => Some(line),
+                Err(e) => {
+                    errors.push(e);
+                    None
+                }
+            }
+        });
+        let note = p::NOTE
+            .text(input)
+            .and_then(|text| match Self::note_line(text) {
+                Ok(line) => Some(line),
+                Err(e) => {
+                    errors.push(e);
+                    None
+                }
+            });
         // Keep the open inputs separate from routing and authorization fields.
         let mut stored = input.clone();
         p::THREAD_FROM.clear(&mut stored);
@@ -1190,23 +1220,60 @@ impl<R: Runtime> Lanes<R> {
             (p::REQUEST, record::LEGACY_REQUEST),
             (p::REQUEST_FILE, record::LEGACY_REQUEST_FILE),
         ] {
-            if param.rename_alias(&mut stored, old)? {
-                p::deprecated(old, param.name());
+            match param.rename_alias(&mut stored, old) {
+                Ok(true) => p::deprecated(old, param.name()),
+                Ok(false) => {}
+                Err(e) => return Err(stop(errors, e)),
             }
         }
-        self.owner_words(caller, input, thread_from.as_deref(), &mut stored)
-            .await?;
-        let open: OpenInput =
-            p::parse::<OpenInput>(&stored).map_err(|e| format!("work.open: {e}"))?;
-        record::check_workspace_fields(&open, &stored)?;
-        let empty = open.workspace.is_some();
-        let owner_tag = if empty {
-            Self::empty_open_routing(input)?
+        if let Err(e) = self
+            .owner_words(caller, input, thread_from, note.as_deref(), &mut stored)
+            .await
+        {
+            return Err(stop(errors, e));
+        }
+        let open = match p::parse::<OpenInput>(&stored) {
+            Ok(open) => open,
+            Err(e) => return Err(stop(errors, format!("work.open: {e}"))),
+        };
+        if let Err(e) = record::check_workspace_fields(&open, &stored) {
+            errors.push(e);
+        }
+        let owner_tag = if open.workspace.is_some() {
+            Self::empty_open_routing(input).unwrap_or_else(|e| {
+                errors.push(e);
+                None
+            })
         } else {
             None
         };
+        let valid = record::validate(&open, &config.lanes).map_err(|e| errors.push(e));
+        match valid {
+            Ok(valid) if errors.is_empty() => Ok(OpenChecked {
+                stored,
+                open,
+                valid,
+                kickoff,
+                owner_tag,
+            }),
+            _ => Err(errors.join("; and ")),
+        }
+    }
+
+    /// Validation, dedupe, then the start (LANE req. 1-16).
+    async fn open(self: &Arc<Self>, caller: &Caller, input: &Value) -> Result<Value, String> {
+        let thread_from = p::THREAD_FROM.text(input).map(str::to_string);
         let config = self.cfg();
-        let mut valid = record::validate(&open, &config.lanes)?;
+        // On one line: the schema test follows `self.<function>(.., input, ..)` by its text.
+        let checked = self.open_checks(caller, input, thread_from.as_deref(), &config);
+        let OpenChecked {
+            stored,
+            open,
+            mut valid,
+            kickoff,
+            owner_tag,
+        } = checked.await?;
+        let empty = open.workspace.is_some();
         if !empty {
             valid.owner_word = self.owner_word(input).await?;
         }
@@ -2350,6 +2417,15 @@ impl Inboxes {
     }
 }
 
+/// The checked parts of a work.open call, ready for dedupe and the start.
+struct OpenChecked {
+    stored: Value,
+    open: OpenInput,
+    valid: record::Validated,
+    kickoff: Option<String>,
+    owner_tag: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2394,6 +2470,45 @@ mod tests {
         });
         lanes.save(&rec, None, Some("opened".into())).await.unwrap();
         (lanes, rec)
+    }
+
+    #[tokio::test]
+    async fn open_reports_a_bad_note_and_a_missing_model_together_and_opens_nothing() {
+        let (store, _writer, dir) = crate::store::tests::open_temp("open-faults");
+        let (_, config) = watch::channel(Arc::new(Config::default()));
+        let threads = Arc::new(crate::relay::discord::threads::DiscordThreads::new(
+            config.clone(),
+            Arc::new(|_| panic!("a refused open does not contact Discord")),
+        ));
+        let lanes = Lanes::<crate::host::headless::Headless>::new(Env {
+            config,
+            omp: Omp::new(),
+            event_stream: crate::jobs::Stream::new(store.clone(), Arc::new(Notify::new())),
+            store,
+            state_dir: dir.to_path_buf(),
+            events: Arc::new(|_| panic!("a refused open emits no events")),
+            make: Box::new(|_, _, _| panic!("a refused open starts no session")),
+            bridge_link: Arc::new(|| panic!("a refused open starts no bridge")),
+            lead_live: Arc::new(|| false),
+            lead_nudge: Arc::new(|| panic!("a refused open does not nudge the lead")),
+            threads,
+        });
+        let input = json!({
+            "key": "two-faults",
+            "title": "Two faults",
+            "request": "Do the thing",
+            "note": "one\ntwo",
+            "cwd": dir.display().to_string(),
+            "checks": [{ "kind": "command", "argv": ["true"] }],
+        });
+        assert_eq!(
+            lanes.open(&Caller::Lead, &input).await.err(),
+            Some(format!(
+                "note must be one line of 1 to {NOTE_MAX} characters; and \
+                 no model: give one or set [work] model"
+            ))
+        );
+        assert!(lanes.row("two-faults").await.unwrap().is_none());
     }
 
     #[tokio::test]

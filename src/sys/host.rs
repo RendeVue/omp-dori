@@ -298,14 +298,25 @@ mod platform {
         })
     }
 
-    pub(crate) async fn self_rss() -> Result<u64, HostError> {
+    /// One `kB` figure of `/proc/self/status`, in bytes.
+    fn own(field: &'static str) -> Result<u64, HostError> {
         read("/proc/self/status")?
             .lines()
-            .find_map(|l| l.strip_prefix("VmRSS:"))
+            .find_map(|l| l.strip_prefix(field)?.strip_prefix(':'))
             .and_then(|rest| rest.split_whitespace().next())
             .and_then(|kib| kib.parse::<u64>().ok())
             .map(|kib| kib.saturating_mul(1024))
-            .ok_or(HostError::Parse("VmRSS"))
+            .ok_or(HostError::Parse(field))
+    }
+
+    pub(crate) async fn self_rss() -> Result<u64, HostError> {
+        own("VmRSS")
+    }
+
+    /// The part of the resident memory that is the hub's own data (heap and stacks), not pages of
+    /// the program file: the part that what the hub keeps can change.
+    pub(crate) fn self_anon() -> Option<u64> {
+        own("RssAnon").ok()
     }
 }
 
@@ -409,9 +420,14 @@ mod platform {
         let pid = std::process::id().to_string();
         parse_ps_rss(&helper(&["/bin/ps", "-o", "rss=", "-p", &pid]).await?)
     }
+
+    /// macOS does not tell the two parts of the resident memory apart through `ps`.
+    pub(crate) fn self_anon() -> Option<u64> {
+        None
+    }
 }
 
-pub(crate) use platform::{load, memory, self_rss};
+pub(crate) use platform::{load, memory, self_anon, self_rss};
 
 #[cfg(test)]
 mod tests {
@@ -552,7 +568,13 @@ mod tests {
         let m = memory().await.unwrap();
         assert!(m.total > 0 && m.available <= m.total);
         assert!(load().await.unwrap().cores >= 1);
-        assert!(self_rss().await.unwrap() > 0);
+        let resident = self_rss().await.unwrap();
+        assert!(resident > 0);
+        if cfg!(target_os = "linux") {
+            // A running program always has pages of its own file resident beside its data.
+            let anon = self_anon().unwrap();
+            assert!(anon > 0 && anon < resident, "{anon} of {resident}");
+        }
         assert!(disk(Path::new("/")).unwrap().total > 0);
     }
 }

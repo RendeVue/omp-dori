@@ -3,7 +3,7 @@
 //! which is the session that is not available. The words are in his language and say that the
 //! conversation and work are kept and how to go on after fixing the cause; a fresh lead is never
 //! the suggested repair. What was said survives a hub restart, so a hold that a restart or an
-//! update finds again is not told again. `cataly lead status` and `cataly health` show the same
+//! update finds again is not told again. `cataly chat status` and `cataly health` show the same
 //! hold text.
 
 use tokio::sync::{mpsc, watch};
@@ -86,7 +86,7 @@ pub(crate) fn hold(episode: Option<&Episode>, reason: &str) -> (String, String) 
 
 /// What a hold is about, as the owner hears it: every hold reason the hub gives is one of these,
 /// told as a plain sentence in his language. The raw reason stays in the log, the hold event's
-/// `reason` and `cataly lead status --json`.
+/// `reason` and `cataly chat status --json`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Cause {
     /// The 300 s recovery or its five retries were spent.
@@ -243,7 +243,7 @@ impl Cause {
             ),
             Self::TranscriptSize => (
                 "lead 대화 파일이 64 MiB를 넘어 이 대화로 재개할 수 없어요.",
-                "설정에 `[lead] session_id`가 있으면 지운 뒤 `cataly lead start`를 실행하세요. 원본을 보존하고 인계 메모와 함께 새 대화를 열어요.",
+                "설정에 `[lead] session_id`가 있으면 지운 뒤 `cataly chat start`를 실행하세요. 원본을 보존하고 인계 메모와 함께 새 대화를 열어요.",
             ),
             Self::Fresh => (
                 "요청한 새 Cataly 대화가 시작되지 않았어요.",
@@ -312,7 +312,7 @@ impl Cause {
             ),
             Self::TranscriptSize => (
                 "The lead's conversation file exceeds the 64 MiB resume limit.",
-                "Remove `[lead] session_id` if set, then run `cataly lead start` to retain the original file and hand off to a new conversation.",
+                "Remove `[lead] session_id` if set, then run `cataly chat start` to retain the original file and hand off to a new conversation.",
             ),
             Self::Fresh => (
                 "The new Cataly conversation you asked for did not start.",
@@ -649,7 +649,7 @@ Ownership|lead exit ownership is unknown; conversation retained, automatic recov
 Ownership|an earlier unbound lead attempt has unknown process ownership; held until its exit is reconciled
 Ownership|lead process ownership is not proven terminated: {evidence:?}; conversation retained
 Ownership|lead rollover: previous process ownership is unknown; conversation retained
-Restarts|more than {RESTART_LIMIT} restarts within 10 minutes, held until `cataly lead start`
+Restarts|more than {RESTART_LIMIT} restarts within 10 minutes, held until `cataly chat start`
 Ambiguous|ambiguous lead binding history
 Ambiguous|'ambiguous lead binding history: lead session '
 Ambiguous|required lead session {id} has {files} proven transcripts; held, never substituted
@@ -658,8 +658,8 @@ Binding|lead binding conflicts with previously proven identity
 Transcript|the transcript of lead session {id} did not verify for an exact resume: {detail}; conversation retained
 Transcript|the transcript for lead {id} is missing or is not a regular file: {file}; retained, never replaced
 TranscriptSize|session file exceeds 64 MiB
-Fresh|a fresh lead attempt did not bind; the old conversation is retained and held. Choose `cataly lead start --fresh` to retry fresh or `cataly lead start` to resume old
-Fresh|fresh start did not bind; choose `lead start --fresh` or `lead start` to resume old
+Fresh|a fresh lead attempt did not bind; the old conversation is retained and held. Choose `cataly chat start --fresh` to retry fresh or `cataly chat start` to resume old
+Fresh|fresh start did not bind; choose `chat start --fresh` or `chat start` to resume old
 InUse|lead session {id} is held by a running OMP; conversation retained
 InUse|lead session {id} has an unknown lease; conversation retained
 InUse|is held by another OMP
