@@ -11,6 +11,7 @@ pub(crate) mod dispatch;
 mod maintenance_tests;
 pub(crate) mod owner;
 mod persona;
+mod phone;
 pub(crate) mod setup_completion;
 pub(crate) mod shell_rule;
 pub(crate) mod socket;
@@ -83,6 +84,7 @@ pub(crate) struct Hub {
     workers: Arc<crate::worker::link::Workers>,
     streams: Arc<streams::Streams>,
     timers: Arc<timers::Timers>,
+    phone: Arc<phone::Phone>,
     #[cfg(feature = "voice")]
     pub(crate) voice: Arc<voice::Voice<Hosted>>,
     /// The one owner-bound op waiting to end the hub (an update, a hub restart).
@@ -606,6 +608,7 @@ async fn serve(paths: &Paths, config: Config, store: Store) -> u8 {
         workers,
         streams: Arc::clone(&streams),
         timers,
+        phone: phone::Phone::new(&paths.state_dir),
         #[cfg(feature = "voice")]
         voice: relays.voice,
         ending: owner::Ending::default(),
@@ -625,6 +628,12 @@ async fn serve(paths: &Paths, config: Config, store: Store) -> u8 {
         let (hub, listener) = (Arc::clone(&hub), Arc::clone(&listener));
         supervisor.spawn("control", move || {
             socket::serve(Arc::clone(&hub), Arc::clone(&listener))
+        });
+    }
+    {
+        let (hub, stop) = (Arc::clone(&hub), shutdown_rx.clone());
+        supervisor.spawn("phone", move || {
+            phone::Phone::run(Arc::clone(&hub), stop.clone())
         });
     }
     spawn_lead_tasks(&hub, &supervisor, &shutdown_rx);

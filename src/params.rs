@@ -310,7 +310,7 @@ params! {
     /// Include closed, retired and inactive ones.
     ALL: "all", Type::Flag, "include closed and inactive ones", [Lead], false;
     /// A message's idempotency key.
-    ID: "id", Type::Text, "work.send: a stable message ID; answer: only the occurrence ID a timer.fired event names for that message (each occurrence's follow-up posts once)", [Lead], false;
+    ID: "id", Type::Text, "work.send: a stable message ID; answer: only the occurrence ID a timer.fired event names for that message (each occurrence's follow-up posts once); phone.cancel: the escalation", [Lead], false;
     /// An inbox entry's number.
     INDEX: "index", Type::Int, "inbox.confirm: the entry's number as op inbox lists it", [Lead], false;
     /// A voice reply's subject.
@@ -320,14 +320,14 @@ params! {
     /// The text of the operation.
     TEXT: "text", Type::Text, "the report or answer text; timer.set: the note handed back when it fires", [Lead, Lane], false;
     /// Another room to answer in.
-    ROOM: "room", Type::Text, "answer: another room to post the answer in; relay.recover: the held room as <relay>:<id>", [Lead], false;
+    ROOM: "room", Type::Text, "answer: another room to post the answer in; relay.recover: the held room as <relay>:<id>; phone.call: where you asked the question", [Lead], false;
     /// Files posted as Discord attachments.
     ATTACH: "attach", Type::Texts, "files to show as Discord attachments (images inline): at most 10, 24 MiB together; relative to your working directory", [Lead, Lane], false;
     /// A message ID.
     MESSAGE: "message", Type::Text, "the owner's message as received (discord:<room>/<message>), or the announcing message ID", [Lead], false;
     FOLLOW_UP: "follow_up", Type::Text, "hub.restart: the one check or report the owner asked for after restart", [Lead], false;
     /// Why.
-    REASON: "reason", Type::Text, "why", [Lead], false;
+    REASON: "reason", Type::Text, "why; phone.call with urgent: what is lost by waiting", [Lead], false;
     /// A job, integration or worker name.
     NAME: "name", Type::Text, "a name: the job's, the timer's, the integration's, the worker's or (persona.set) Cataly's own", [Lead], false;
     /// When a one-shot timer fires.
@@ -335,7 +335,7 @@ params! {
     /// A repeating timer's schedule.
     CRON: "cron", Type::Text, "timer.set: five-field cron expression of a repeating timer; with zone", [Lead], false;
     /// The time zone of a cron timer.
-    ZONE: "zone", Type::Text, "timer.set: the IANA time zone of cron, such as Asia/Seoul", [Lead], false;
+    ZONE: "zone", Type::Text, "timer.set: the IANA time zone of cron, such as Asia/Seoul; phone.setup: the zone of the call hours; phone.call: the zone of the person called when abroad", [Lead], false;
     /// A job's command.
     ARGV: "argv", Type::Texts, "the command and its arguments, run without a shell", [Lead], false;
     /// A line filter.
@@ -414,6 +414,44 @@ params! {
     WORK: "work", Type::Int, "worker.add: work sessions it runs at once, 1 to 8", [Lead], false;
     /// Resolve the worker through Tailscale.
     TAILSCALE: "tailscale", Type::Flag, "worker.add: resolve the host with tailscale ip", [Lead], false;
+    /// A phone call's question.
+    QUESTION: "question", Type::Text, "phone.call: the question and the few facts Cataly needs on the phone", [Lead], false;
+    /// Someone else's number, for a call on the owner's request.
+    NUMBER: "number", Type::Text, "phone.call: someone else's number to call on the owner's own request (with message and question as his instructions)", [Lead], false;
+    /// A phone call's options.
+    OPTIONS: "options", Type::Texts, "phone.call: numbered options such as \"1 ship now\", at most 9", [Lead], false;
+    /// An urgent call in avoid hours.
+    URGENT: "urgent", Type::Flag, "phone.call: truly urgent; needs reason (what is lost by waiting)", [Lead], false;
+    /// The phone carrier.
+    PROVIDER: "provider", Type::Text, "phone.setup: the carrier, twilio or koreaaitel (한국AI통신, Korean 070 numbers)", [Lead], false;
+    /// 한국AI통신's account ID.
+    ACCOUNT_ID: "account_id", Type::Text, "phone.setup: the 한국AI통신 Account ID (console, Developer, API keys)", [Lead], false;
+    /// 한국AI통신's API key.
+    API_KEY: "api_key", Type::Text, "phone.setup: the 한국AI통신 API key", [Lead], false;
+    /// Twilio's account SID.
+    ACCOUNT_SID: "account_sid", Type::Text, "phone.setup: the Twilio Account SID (AC…)", [Lead], false;
+    /// Twilio's auth token.
+    AUTH_TOKEN: "auth_token", Type::Text, "phone.setup: the Twilio Auth Token", [Lead], false;
+    /// The `OpenAI` key of phone calls.
+    OPENAI_KEY: "openai_key", Type::Text, "phone.setup: the OpenAI API key (sk-…)", [Lead], false;
+    /// The owner's phone.
+    TO: "to", Type::Text, "phone.setup: the owner's phone number with its country code", [Lead], false;
+    /// The Twilio number.
+    FROM: "from", Type::Text, "phone.setup: the carrier number Cataly calls from (Twilio number or 한국AI통신 070)", [Lead], false;
+    /// Hours Cataly may call.
+    CALL_HOURS: "call_hours", Type::Texts, "phone.setup: windows Cataly may call, such as \"mon-fri 09:00-21:00\"", [Lead], false;
+    /// Hours to avoid.
+    AVOID_HOURS: "avoid_hours", Type::Texts, "phone.setup: windows only for truly urgent calls", [Lead], false;
+    /// Hours never to call.
+    NEVER_HOURS: "never_hours", Type::Texts, "phone.setup: windows Cataly never calls", [Lead], false;
+    /// How long a question waits before the call.
+    ESCALATE_AFTER: "escalate_after", Type::Text, "phone.setup: how long a channel question waits before the call (30m, 1h, 0s)", [Lead], false;
+    /// When to call.
+    CALL_FOR: "call_for", Type::Texts, "phone.setup: the owner's own lines for when to call", [Lead], false;
+    /// When never to call.
+    SKIP_FOR: "skip_for", Type::Texts, "phone.setup: the owner's own lines for what never makes a call", [Lead], false;
+    /// Phone on or off.
+    ENABLED: "enabled", Type::Flag, "phone.setup: turn phone calls on or off", [Lead], false;
     /// A saved reset.
     RESET: "reset", Type::Text, "omp.reset: the saved reset to spend, <provider>/<credential id> as listed", [Lead], false;
 }
@@ -474,6 +512,7 @@ mod tests {
         "src/hub/tool.rs",
         "src/hub/owner.rs",
         "src/hub/persona.rs",
+        "src/hub/phone.rs",
         "src/hub/streams.rs",
         "src/hub/timers.rs",
         "src/hub/updater.rs",

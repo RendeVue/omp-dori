@@ -13,6 +13,7 @@ mod lanes;
 mod log;
 mod omp;
 mod params;
+mod phone;
 mod proto;
 mod relay;
 mod store;

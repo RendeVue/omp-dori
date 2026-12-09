@@ -8,6 +8,7 @@ pub(crate) mod file;
 pub(crate) mod lanes;
 pub(crate) mod ops;
 pub(crate) mod owner;
+pub(crate) mod phone;
 pub(crate) mod relays;
 pub(crate) mod release;
 pub(crate) mod session;
@@ -100,6 +101,8 @@ pub(crate) struct Config {
     pub(crate) destinations: BTreeMap<String, Destination>,
     pub(crate) jobs: BTreeMap<String, Arc<Job>>,
     pub(crate) voice: voice::VoiceConfig,
+    /// `[phone]`: calls to the owner's phone.
+    pub(crate) phone: phone::PhoneConfig,
     /// `[workers.<name>]`: machines that run lanes for this hub.
     pub(crate) workers: BTreeMap<String, workers::WorkerSettings>,
     /// Settings of removed features still in the file, by path: accepted and ignored.
@@ -133,6 +136,7 @@ impl Default for Config {
             destinations: BTreeMap::new(),
             jobs: BTreeMap::new(),
             voice: voice::VoiceConfig::default(),
+            phone: phone::PhoneConfig::default(),
             retired: Vec::new(),
             alias_warnings: Vec::new(),
             workers: BTreeMap::new(),
@@ -773,6 +777,7 @@ fn sections(errors: &mut Vec<ConfigError>, root: &mut Section<'_>, config: &mut 
     );
     release::parse(errors, root, &mut config.update);
     config.voice = voice::parse(errors, root, &config.discord);
+    config.phone = phone::parse(errors, root);
     root.retired("transcribe", &mut config.retired);
     workers::parse(
         errors,

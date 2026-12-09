@@ -256,6 +256,15 @@ impl Base {
         self.tls
     }
 
+    pub(crate) fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// The path the base URL carries, without a trailing `/`.
+    pub(crate) fn path(&self) -> &str {
+        &self.path
+    }
+
     /// Whether `other` has the same scheme, host and port.
     pub(crate) fn same_origin(&self, other: &Self) -> bool {
         self.tls == other.tls
@@ -391,6 +400,45 @@ pub(crate) async fn call(
             return after_doubt(maybe_sent, last);
         }
         sleep(wait).await;
+    }
+}
+
+/// `GET path` from `host` over TLS on port 443 at the address `ip`, past the system resolver (a
+/// name it has not learnt yet); the answer's status. Bounded by the connect and attempt deadlines.
+pub(crate) async fn status_at(ip: IpAddr, host: &str, path: &str) -> Result<u16, String> {
+    let tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect((ip, 443)))
+        .await
+        .map_err(|_| "connect timed out".to_string())?
+        .map_err(|e| format!("connect failed: {}", e.kind()))?;
+    let name =
+        ServerName::try_from(host.to_string()).map_err(|_| "invalid server name".to_string())?;
+    let config = TLS
+        .clone()
+        .ok_or_else(|| "TLS setup unavailable".to_string())?;
+    let tls = timeout(
+        CONNECT_TIMEOUT,
+        TlsConnector::from(config).connect(name, tcp),
+    )
+    .await
+    .map_err(|_| "TLS handshake timed out".to_string())?
+    .map_err(|e| format!("TLS handshake failed: {e}"))?;
+    let base = Base {
+        tls: true,
+        host: host.to_string(),
+        port: 443,
+        path: String::new(),
+    };
+    let req = Request {
+        method: Method::GET,
+        path,
+        headers: Vec::new(),
+        json: None,
+        kind: Kind::Read,
+    };
+    match timeout(CONNECT_TIMEOUT, exchange(tls, &base, &req, 4096)).await {
+        Ok(Ok(r)) => Ok(r.status),
+        Ok(Err(Attempt::NotSent(e) | Attempt::Unknown(e))) => Err(e),
+        Err(_) => Err("no answer in time".into()),
     }
 }
 

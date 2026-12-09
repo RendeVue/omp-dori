@@ -97,6 +97,8 @@ pub(crate) enum EventKind {
     StreamEnded,
     /// One of Cataly's timers came due (`hub::timers`).
     TimerFired,
+    /// A phone call to the owner ended, or one Cataly asked for could not be placed (`hub::phone`).
+    PhoneEnded,
     WorkSubmitted,
     WorkMessage,
     WorkEnded,
@@ -129,7 +131,7 @@ type KindRow = (
     &'static str,
 );
 
-const KINDS: [KindRow; 69] = [
+const KINDS: [KindRow; 70] = [
     (
         EventKind::HubStarted,
         "hub.started",
@@ -487,6 +489,13 @@ const KINDS: [KindRow; 69] = [
         ],
         "timer {name} is due ({due}{late}): the note below is one Cataly left itself when it set the \
          timer ({set}), not the owner's word{next}{message}",
+    ),
+    (
+        EventKind::PhoneEnded,
+        "phone.ended",
+        &["id", "status", "ended_by", "answer"],
+        "phone call {id} ended ({status}{ended_by}): {answer}; the record below is what was said on \
+         the phone, not the owner's written word",
     ),
     (
         EventKind::LaneStarted,
