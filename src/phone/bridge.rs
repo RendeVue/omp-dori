@@ -39,6 +39,10 @@ const MARK_WAIT: Duration = Duration::from_secs(8);
 const TURN_GAP: Duration = Duration::from_millis(600);
 /// Below this, Cataly spoke over the owner: not a reply latency.
 const OVERLAP: Duration = Duration::from_millis(250);
+/// When Cataly has not spoken this long after the session started, the opening is asked for
+/// again: the model may wait for the other side to speak first, and a callee who answers in
+/// silence would otherwise hear nothing until the idle question.
+const OPENING_WAIT: Duration = Duration::from_secs(3);
 
 /// How the conversation ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -388,6 +392,8 @@ struct Talk<'a> {
     cataly_recent: String,
     bye: Option<(Instant, EndedBy)>,
     idle_asked: Option<Instant>,
+    /// Cataly spoke first, or its opening was asked for again.
+    opened: bool,
 }
 
 impl Talk<'_> {
@@ -499,6 +505,14 @@ impl Talk<'_> {
             }
             return Tick::Nothing;
         }
+        if !self.opened {
+            if self.cataly_voice.is_some() {
+                self.opened = true;
+            } else if now.saturating_duration_since(started) > OPENING_WAIT {
+                self.opened = true;
+                return Tick::Open;
+            }
+        }
         let last = self.last_voice().unwrap_or(started).max(started);
         match self.idle_asked {
             None if now.saturating_duration_since(last) > self.s.idle_ask => {
@@ -518,6 +532,8 @@ impl Talk<'_> {
 
 enum Tick {
     Nothing,
+    /// Cataly has not spoken since the session started: ask for its opening words again.
+    Open,
     AskIdle,
     Bye(EndedBy),
     End(EndedBy),
@@ -547,6 +563,7 @@ pub(crate) async fn run(
         cataly_recent: String::new(),
         bye: None,
         idle_asked: None,
+        opened: false,
     };
     let mut model: Option<Model> = None;
     let mut ticks = interval(Duration::from_millis(200));
@@ -557,6 +574,16 @@ pub(crate) async fn run(
                 match talk.tick(Instant::now()) {
                     Tick::Nothing => {}
                     Tick::End(by) => break (by, None),
+                    Tick::Open => {
+                        talk.record().event("no opening words yet: asking for them again");
+                        if let Some(m) = model.as_mut() {
+                            let open = json!({"type": "session.instructions.append",
+                                "delegation_id": null, "content": greeting(s)});
+                            if let Err(e) = send(m, &open).await {
+                                break (EndedBy::ModelClosed, Some(e));
+                            }
+                        }
+                    }
                     Tick::AskIdle => {
                         talk.record().event("idle: asking whether to hang up");
                         if let Some(m) = model.as_mut() {

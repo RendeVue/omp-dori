@@ -142,6 +142,21 @@ fn wants_line(hub: &Hub) -> Option<PhoneSettings> {
         .cloned()
 }
 
+/// What the line depends on: a change to any of these takes a new connection.
+fn line_key(
+    s: &PhoneSettings,
+) -> (
+    Option<&str>,
+    Option<&std::path::Path>,
+    &crate::relay::http::Base,
+) {
+    (
+        s.from.as_deref(),
+        s.koreaaitel_file.as_deref(),
+        &s.koreaaitel_base,
+    )
+}
+
 /// Keeps the number's agent connection while incoming calls are on: answers the owner's calls,
 /// refuses the rest, and lends the connection to Cataly's own calls (so no other connection is
 /// needed). Reconnects with backoff; lets go when the setting turns off.
@@ -204,8 +219,10 @@ async fn hold(
         tokio::select! {
             _ = stop.changed() => return Ok(()),
             () = tokio::time::sleep(Duration::from_secs(30)) => {
-                if wants_line(hub).as_ref() != Some(settings) {
-                    return Err("the phone settings changed".into());
+                // Only a change to the line itself reconnects, and never under a running call.
+                let changed = wants_line(hub).is_none_or(|now| line_key(&now) != line_key(settings));
+                if changed && hub.phone.state().running.is_none() {
+                    return Err("the phone line settings changed".into());
                 }
             }
             event = events.recv() => {
@@ -218,7 +235,7 @@ async fn hold(
                 };
                 let field = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
                 match field("event").as_str() {
-                    "call.incoming" => incoming(hub, settings, &agent, &field("callId"), &field("from"), &field("mediaUrl")),
+                    "call.incoming" => incoming(hub, &agent, &field("callId"), &field("from"), &field("mediaUrl")),
                     "agent.closed" => return Err(field("reason")),
                     _ => {}
                 }
@@ -228,17 +245,15 @@ async fn hold(
 }
 
 /// One incoming call: the owner's is answered and runs as a call; any other is refused.
-fn incoming(
-    hub: &Arc<Hub>,
-    settings: &PhoneSettings,
-    agent: &koreaaitel::Agent,
-    call: &str,
-    from: &str,
-    media_url: &str,
-) {
+fn incoming(hub: &Arc<Hub>, agent: &koreaaitel::Agent, call: &str, from: &str, media_url: &str) {
     let busy = hub.phone.state().running.is_some();
-    if call.is_empty() || media_url.is_empty() || answer_for(settings, from, busy) == Answer::Refuse
-    {
+    // The settings of now, not those the line opened with.
+    let settings = wants_line(hub);
+    let take = settings
+        .as_ref()
+        .is_some_and(|s| answer_for(s, from, busy) == Answer::Take);
+    let Some(settings) = settings.filter(|_| take && !call.is_empty() && !media_url.is_empty())
+    else {
         agent.send(serde_json::json!({"event": "call.reject", "callId": call, "reason": "busy"}));
         crate::log::info(
             "phone call refused",
@@ -248,7 +263,7 @@ fn incoming(
             ],
         );
         return;
-    }
+    };
     agent.send(serde_json::json!({"event": "call.accept", "callId": call}));
     let config = hub.config();
     let ask = Ask {
@@ -260,11 +275,11 @@ fn incoming(
             media_url: media_url.to_string(),
         }),
     };
-    let today = jiff::Zoned::now().with_time_zone(zone(settings)).date();
+    let today = jiff::Zoned::now().with_time_zone(zone(&settings)).date();
     if let Err(e) = start(
         hub,
         &config,
-        settings,
+        &settings,
         &new_id(),
         &ask,
         "incoming call from the owner",

@@ -368,7 +368,9 @@ fn finish(
     let ended_by = ended_by.unwrap_or_default();
     let value = json!({
         "id": plan.id,
-        "ok": r.answer.text.is_some(),
+        // An incoming call asks nothing: it went well when it was answered without an error.
+        "ok": r.answer.text.is_some()
+            || (plan.talk.inbound && error.is_none() && r.call_sid.is_some()),
         "why": plan.why,
         "callee": plan.talk.other.is_some().then(|| super::mask(&plan.to)),
         "call_sid": r.call_sid,

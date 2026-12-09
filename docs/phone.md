@@ -57,8 +57,9 @@ it is an AI assistant, apologizes and ends the call. These rules come before you
 
 When the purpose is done, Cataly says "Thank you. Goodbye." ("감사합니다. 이만 끊겠습니다.") and hangs
 up (`ended_by` is `cataly-ended`). If the person says goodbye first, Cataly says its goodbye and hangs
-up (`callee-ended`). After silence it asks once "Hello, can you hear me?" ("여보세요, 제 말 들리세요?")
-and then ends. You get the usual `[event phone.ended]`: `answer` is what the person said in reply, and
+up (`callee-ended`). Cataly speaks first as soon as the person answers, even if they say nothing.
+After 15 seconds of silence it asks once "Hello, can you hear me?" ("여보세요, 제 말 들리세요?") and
+ends after 15 more (or sooner when `idle_ask`/`idle_end` are shorter). You get the usual `[event phone.ended]`: `answer` is what the person said in reply, and
 `summary` is how the call went, including whether they were upset. Status shows "a call to …0199 for
 the owner: <instructions>".
 

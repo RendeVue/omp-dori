@@ -48,6 +48,8 @@ enum Step {
     Drop,
     /// The fake phone hangs up.
     HangUp,
+    /// The model stays silent until Cataly sends an instruction (it waits for the other side).
+    AwaitInstruction,
 }
 
 #[derive(Default)]
@@ -552,6 +554,17 @@ async fn live(
             Step::HangUp => {
                 let _ = hang.send(true);
             }
+            Step::AwaitInstruction => {
+                while !seen
+                    .lock()
+                    .unwrap()
+                    .model_events
+                    .iter()
+                    .any(|e| e == "session.instructions.append")
+                {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
         }
         ms += 1000;
     }
@@ -999,4 +1012,48 @@ async fn a_call_to_someone_else_ends_when_they_say_goodbye() {
     let v = &run.outcome.value;
     assert_eq!(v["ended_by"], "callee-ended", "{v:#}");
     no_full_number(&run);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cataly_speaks_first_when_someone_else_answers_in_silence() {
+    let run = other_call(vec![
+        Step::AwaitInstruction,
+        Step::Say("안녕하세요, 주인님님의 AI 비서 Cataly입니다. 오늘 저녁 7시 두 명 예약 되나요?"),
+        Step::Wait(300),
+        Step::Hear("네 7시 가능해요"),
+        Step::Say("감사합니다. 이만 끊겠습니다."),
+    ])
+    .await;
+    let v = &run.outcome.value;
+    assert_eq!(v["ended_by"], "cataly-ended", "{v:#}");
+    let journal = file(&run, "journal");
+    assert!(
+        journal.contains("no opening words yet"),
+        "the opening is asked for again: {journal}"
+    );
+    assert!(
+        !journal.contains("idle"),
+        "the opening comes long before the idle question: {journal}"
+    );
+    let seen = run.seen.lock().unwrap();
+    assert_eq!(
+        seen.model_events
+            .iter()
+            .filter(|e| *e == "session.instructions.append")
+            .count(),
+        1,
+        "asked once"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_opening_that_comes_on_its_own_is_not_asked_for_again() {
+    let run = other_call(vec![
+        Step::Say("안녕하세요, 주인님님의 AI 비서 Cataly입니다. 예약 문의드려요."),
+        Step::Wait(3500),
+        Step::Hear("네 가능해요"),
+        Step::Say("감사합니다. 이만 끊겠습니다."),
+    ])
+    .await;
+    assert!(!file(&run, "journal").contains("no opening words yet"));
 }

@@ -122,6 +122,9 @@ pub(crate) fn owner_name(settings: &PhoneSettings, language: Language) -> String
     })
 }
 
+/// Silence on a call to someone else before Cataly asks "hello?", and again before it ends.
+const OTHER_IDLE: std::time::Duration = std::time::Duration::from_secs(15);
+
 /// The plan of one call from the settings, the keys and what to ask.
 pub(crate) fn plan(
     settings: &PhoneSettings,
@@ -164,8 +167,17 @@ pub(crate) fn plan(
             question: ask.question.clone(),
             options: ask.options.clone(),
             token: String::new(),
-            idle_ask: settings.idle_ask,
-            idle_end: settings.idle_end,
+            // Someone else who stays silent hears one "hello?" soon and the call ends soon after.
+            idle_ask: if other.is_some() {
+                settings.idle_ask.min(OTHER_IDLE)
+            } else {
+                settings.idle_ask
+            },
+            idle_end: if other.is_some() {
+                settings.idle_end.min(OTHER_IDLE)
+            } else {
+                settings.idle_end
+            },
             other: other.clone(),
             inbound,
         },
