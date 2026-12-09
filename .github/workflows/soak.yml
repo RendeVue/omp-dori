@@ -1,0 +1,54 @@
+name: soak
+
+# The hub soak (tests/soak.rs) on one linux-x64 runner once a week and on dispatch, never on a pull
+# request. Descriptors, threads and live tasks stay level (the test always checks that), and the
+# anonymous memory's slope after the warm-up stays at most CATALY_SOAK_ANON_KIB; a soak over it
+# fails the run. The figure the budget comes from is in docs/measurements.md.
+
+on:
+  schedule:
+    - cron: "41 4 * * 1"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: soak-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  soak:
+    name: hub soak (linux-x64)
+    # Not in a fork unless it sets FORK_CI to `on` (see ci.yml).
+    if: github.repository == 'vntrevx/Cataly' || vars.FORK_CI == 'on'
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    permissions:
+      contents: read
+    env:
+      CATALY_SOAK_ITER: "2000"
+      # The allocator settings the service unit gives the hub (src/sys/service.rs); the soak passes
+      # MALLOC_* on to it.
+      MALLOC_ARENA_MAX: "1"
+      MALLOC_MMAP_THRESHOLD_: "131072"
+      MALLOC_TRIM_THRESHOLD_: "131072"
+      # About three times the larger of two slopes measured on a developer machine with these
+      # settings (glibc, docs/measurements.md, 2026-12-10), for the noise of a shared runner.
+      CATALY_SOAK_ANON_KIB: "3000"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        timeout-minutes: 15
+        with:
+          target: linux-x64
+          bun: "false"
+      - name: Soak with the budget
+        timeout-minutes: 50
+        run: cargo test --locked --release --test soak -- --ignored --nocapture --test-threads=1 hub_soak

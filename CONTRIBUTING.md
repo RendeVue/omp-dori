@@ -152,6 +152,16 @@ one that writes the issue has `issues: write`. The logic is `scripts/omp-follow.
 `--dry-run` prints every change instead of making it, and `cargo test --test omp_follow` runs it
 against the fake `gh`.
 
+### Weekly soak
+
+`.github/workflows/soak.yml` runs `hub_soak` (`tests/soak.rs`, release build) on one linux-x64
+runner every Monday and on a manual dispatch, never on a pull request, with the allocator settings
+the service unit gives the hub. Besides the descriptors, threads and live tasks the test always
+holds level, the workflow sets `CATALY_SOAK_ANON_KIB`, a budget for the anonymous memory's slope
+after the warm-up; a soak over it fails the run. The figure the budget comes from is in
+`docs/measurements.md`. To run the same check by hand, set the variables of the workflow's `env`
+and run `cargo test --release --test soak -- --ignored --nocapture --test-threads=1 hub_soak`.
+
 ## Releasing
 
 1. Merge the release pull request (version in `Cargo.toml`, `CHANGELOG.md`, and the GitHub
