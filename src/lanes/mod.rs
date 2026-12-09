@@ -151,6 +151,18 @@ pub(crate) trait Threads: Send + Sync {
     ) -> BoxFut<'a, Result<String, (bool, String)>>;
 }
 
+/// The thread a work session made from a message ([`Lanes::made_thread`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MadeThread {
+    /// None made, or its creation is not confirmed (left pending in doubt).
+    None,
+    /// An open still makes it, or has a kickoff still to post in it: the confirmed thread, if
+    /// it is made yet.
+    Opening(Option<String>),
+    /// The confirmed thread's ID, with nothing of its open still to come.
+    Made(String),
+}
+
 /// What lanes need from the hub.
 pub(crate) struct Env<R: Runtime> {
     pub(crate) config: watch::Receiver<Arc<Config>>,
@@ -196,6 +208,9 @@ pub(crate) struct Lanes<R: Runtime> {
     inboxes: Inboxes,
     opening: Mutex<Vec<String>>,
     open_requests: Mutex<Vec<String>>,
+    /// The messages running opens make threads from (`thread_from`), each with whether a kickoff
+    /// comes: marked for the whole open, before anything is journaled ([`Self::made_thread`]).
+    threading: Mutex<Vec<(String, bool)>>,
     /// At most one proof task per lane; slow commands must not delay another lane's supervision.
     proving: Mutex<std::collections::HashSet<String>>,
     /// What the model barrier last found for a headless lane that keeps working (O11), by key.
@@ -246,6 +261,7 @@ impl<R: Runtime> Lanes<R> {
             inboxes: Inboxes::default(),
             opening: Mutex::new(Vec::new()),
             open_requests: Mutex::new(Vec::new()),
+            threading: Mutex::default(),
             proving: Mutex::default(),
             model_found: Mutex::default(),
             proof_queue: AsyncMutex::default(),
@@ -1256,6 +1272,9 @@ impl<R: Runtime> Lanes<R> {
     /// Validation, dedupe, then the start (LANE req. 1-16).
     async fn open(self: &Arc<Self>, caller: &Caller, input: &Value) -> Result<Value, String> {
         let thread_from = p::THREAD_FROM.text(input).map(str::to_string);
+        let _threading = thread_from.as_deref().map(|source| {
+            Threading::enter(&self.threading, source, p::KICKOFF.text(input).is_some())
+        });
         let config = self.cfg();
         // On one line: the schema test follows `self.<function>(.., input, ..)` by its text.
         let checked = self.open_checks(caller, input, thread_from.as_deref(), &config);
@@ -2187,6 +2206,53 @@ impl<R: Runtime> Lanes<R> {
         self.route(relay, room).await.is_some()
     }
 
+    /// The thread a work session made from the message `source` in `parent` of `relay`, from its
+    /// journal (DISC-OUT req. 54), for the lead's answer to that message when Cataly takes work
+    /// threads. The journal is read first and the running opens after it: an open marks its
+    /// message, then its key, before it journals, and leaves both after its record, start and
+    /// kickoff, so a confirmed entry whose open no longer runs has its kickoff out. An open with no
+    /// kickoff has nothing to wait for once its thread is confirmed. A launch queued for its worker
+    /// posts its kickoff only when it starts; the answer does not wait for that. An unreadable
+    /// journal claims nothing, as in [`Self::claims_thread`].
+    pub(crate) async fn made_thread(&self, relay: &str, parent: &str, source: &str) -> MadeThread {
+        let origin = format!("{relay}:{parent}/{source}");
+        let read = origin.clone();
+        let journal = self
+            .env
+            .store
+            .read(move |r| r.journal(&read))
+            .await
+            .ok()
+            .flatten();
+        let kickoff = self
+            .threading
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .find(|(marked, _)| *marked == origin)
+            .map(|(_, kickoff)| *kickoff);
+        let Some(journal) = journal else {
+            return match kickoff {
+                Some(_) => MadeThread::Opening(None),
+                None => MadeThread::None,
+            };
+        };
+        let thread = (journal.state == "confirmed")
+            .then_some(journal.thread)
+            .flatten();
+        let waits = kickoff.unwrap_or_else(|| {
+            self.opening
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains(&journal.lane)
+        });
+        match thread {
+            Some(thread) if !waits => MadeThread::Made(thread),
+            thread if waits || kickoff.is_some() => MadeThread::Opening(thread),
+            _ => MadeThread::None,
+        }
+    }
+
     /// Hands an owner message from a lane's thread to that lane (DISC-IN req. 42).
     pub(crate) async fn hand_off(
         &self,
@@ -2376,6 +2442,33 @@ impl Drop for Opening<'_> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .retain(|key| key != &self.key);
+    }
+}
+
+/// Marks the message an open makes a thread from for the whole open ([`Lanes::made_thread`]).
+/// Two opens from one message mark it twice; each leaves its own mark.
+struct Threading<'a> {
+    marks: &'a Mutex<Vec<(String, bool)>>,
+    mark: (String, bool),
+}
+
+impl<'a> Threading<'a> {
+    fn enter(marks: &'a Mutex<Vec<(String, bool)>>, source: &str, kickoff: bool) -> Self {
+        let mark = (source.to_string(), kickoff);
+        marks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(mark.clone());
+        Self { marks, mark }
+    }
+}
+
+impl Drop for Threading<'_> {
+    fn drop(&mut self) {
+        let mut marks = self.marks.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(at) = marks.iter().position(|m| *m == self.mark) {
+            marks.swap_remove(at);
+        }
     }
 }
 

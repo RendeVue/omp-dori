@@ -79,6 +79,21 @@
   that does not depend on the relay are each built once, where every caller, task and relay had
   its own copy. Nothing they do changes.
 
+### Fixes
+
+- With `[cataly] work_threads = "cataly"`, Cataly's answer to the message a work session's thread
+  was started from (`work.open` with `thread_from`) goes into that thread, after the kickoff,
+  instead of into the channel as the reply. The thread is Cataly's in that mode, so its answer
+  there is no longer split from the rest of the conversation (an answer naming no room went to
+  the channel while everything after it went to the thread). The thread is known from the
+  creation journal, with no read of the message. An answer ready while `work.open` still runs,
+  also one Cataly gives in the same step as the open, waits until the thread is made and, with
+  a kickoff, until the open is done, so the kickoff stays first; Cataly's tool says it waits.
+  A launch queued for its worker posts its kickoff only when it starts, so there the answer
+  comes first. A thread made beside a message in another thread, or as a work-session forum
+  post, is not started from the message: the answer stays the reply where the owner wrote. With
+  the default `work_threads = "work"` nothing changes.
+
 ### Internal
 
 - `docs/measurements.md` records the 0.2.12 baseline: the idle hub's own CPU and that of the

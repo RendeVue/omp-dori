@@ -27,6 +27,7 @@ use crate::host::inbox::{self, Message, Receipt, ReceiptState};
 use crate::host::lead::{Events, Lead};
 use crate::host::{Runtime, SessionEvent, Snapshot, Status};
 use crate::jobs::event::{Emit, EventKind, Severity};
+use crate::lanes::MadeThread;
 use crate::log;
 use crate::omp::transcript::{self, Reply};
 use crate::store::Store;
@@ -252,6 +253,9 @@ struct LookupState {
     room: Option<String>,
     /// Lookups that failed so far.
     failed: usize,
+    /// The last call found the work session that makes the answer's thread still being opened
+    /// ([`Core::made_room`]).
+    waiting: bool,
 }
 
 /// Following the later turns of the newest answered request (DISC-OUT req. 21): the transcript is
@@ -2188,6 +2192,9 @@ impl<T: Runtime> Core<T> {
             Some("abandoned") => Err(format!(
                 "answer to {tag} may not have been posted (uncertain): check before repeating it"
             )),
+            _ if self.lookup(&posting.message).lock().await.waiting => Ok(format!(
+                "answer to {tag} stored ({count} part(s)); it goes into the thread the work session being opened makes from it, after its kickoff, once that open is done: do not repeat it"
+            )),
             _ => Ok(format!(
                 "answer to {tag} stored ({count} part(s)); posting failed for now and is retried by itself: do not repeat it"
             )),
@@ -2577,6 +2584,10 @@ impl<T: Runtime> Core<T> {
     /// agree. A found room (or none) is kept for the request. A failed lookup is `Err` and is
     /// tried again on a later call, until [`LOOKUP_TRIES`] lookups failed: then the answer stays
     /// in `room`.
+    ///
+    /// When Cataly takes work threads (`[cataly] work_threads = "cataly"`) it speaks for the work
+    /// there, so the thread a work session made from the request takes the answer like any thread
+    /// started from it ([`Self::made_room`]), also over a lookup kept from before it was made.
     pub(crate) async fn answer_room(
         &self,
         room: &str,
@@ -2584,7 +2595,13 @@ impl<T: Runtime> Core<T> {
     ) -> Result<Option<String>, String> {
         let lookup = self.lookup(source);
         let mut state = lookup.lock().await;
-        if !state.settled {
+        state.waiting = false;
+        let cataly_threads = self.config.borrow().lead_takes_lane_threads();
+        if cataly_threads && let Some(thread) = self.made_room(&mut state, room, source).await? {
+            return Ok(Some(thread));
+        }
+        let looked = !state.settled;
+        if looked {
             let looking = Instant::now();
             let found = self.relay.answer_room(room, source).await;
             self.answer_latency.room.record(looking.elapsed());
@@ -2614,18 +2631,56 @@ impl<T: Runtime> Core<T> {
                 }
             }
         }
-        // Typing, or the answer while lane.open creates the thread, can find the thread before the
-        // lane's record claims it. The kickoff stays first there and the lead's pointer stays
-        // visible in the channel.
-        if let Some(thread) = &state.room
+        if cataly_threads {
+            // An open that began while the lookup ran: its thread, or the wait for its kickoff.
+            if looked && let Some(thread) = self.made_room(&mut state, room, source).await? {
+                return Ok(Some(thread));
+            }
+        } else if let Some(thread) = &state.room
             && self
                 .lanes
                 .claims_thread(self.name, thread, room, source)
                 .await
         {
+            // Typing, or the answer while lane.open creates the thread, can find the thread before
+            // the lane's record claims it. The kickoff stays first there and the lead's pointer
+            // stays visible in the channel.
             state.room = None;
         }
         Ok(state.room.clone())
+    }
+
+    /// With Cataly taking work threads: the thread a work session made from the request `source`
+    /// in `room` and started from it, kept for the request (`Some`). While the open making it
+    /// runs and has its kickoff still to post there (or the thread is not made yet), the answer
+    /// waits: `Err`, which counts as no failed lookup. Anything else is left to the lookup (`None`):
+    /// no such thread, or one made beside the request (a forum post, a thread beside a thread's
+    /// message), which never takes the answer.
+    async fn made_room(
+        &self,
+        state: &mut LookupState,
+        room: &str,
+        source: &str,
+    ) -> Result<Option<String>, String> {
+        match self.lanes.made_thread(self.name, room, source).await {
+            MadeThread::Opening(thread)
+                if thread
+                    .as_deref()
+                    .is_none_or(|t| self.relay.started_from(t, source)) =>
+            {
+                state.waiting = true;
+                Err(
+                    "the work session making its thread from the request is still being opened"
+                        .into(),
+                )
+            }
+            MadeThread::Made(thread) if self.relay.started_from(&thread, source) => {
+                state.settled = true;
+                state.room = Some(thread.clone());
+                Ok(Some(thread))
+            }
+            MadeThread::Opening(_) | MadeThread::Made(_) | MadeThread::None => Ok(None),
+        }
     }
 
     /// Where the answer to `source` in `room` goes when that was looked up already (the room bound
