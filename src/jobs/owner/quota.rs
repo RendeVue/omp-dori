@@ -11,7 +11,7 @@ use super::Tick;
 use crate::config::owner::Quota;
 use crate::jobs::duration_ms;
 use crate::jobs::event::{Emit, EventKind, Severity};
-use crate::omp::usage::{Limit, periodic_age_ms};
+use crate::omp::usage::{ExpiredLogin, Limit, periodic_age_ms};
 
 /// The band of a used share: the highest level reached, 0 below all.
 fn band(percent: f64, levels: &[u8]) -> u8 {
@@ -69,6 +69,7 @@ pub(super) async fn tick(t: &mut Tick<'_>, q: &Quota) -> Result<(), String> {
             {
                 bands(t, q, l);
             }
+            logins(t, q, &snapshot.usage.expired_logins);
         }
         // Unavailable data keeps the last bands.
         (error, _) => t.soft_failure = Some(error.unwrap_or_else(|| "no usage data".into())),
@@ -88,11 +89,32 @@ fn bands(t: &mut Tick<'_>, q: &Quota, l: &Limit) {
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
     t.memory.transition(&key, "band", &now_band.to_string());
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let shown = percent.round().clamp(0.0, 1000.0) as u32;
+    // The early warning, below every level (a level's own alert tells the rest): once in a
+    // window, and recorded without telling on the job's first tick.
+    if now_band == 0
+        && let (Some(reset), Some(window), false) = (l.reset_ms, l.window_ms, l.paid)
+        && let Some(left) = runs_out_in(percent, window, reset - t.now)
+        && new_window(t.memory.get(&key, "pace"), reset, window)
+    {
+        t.memory.transition(&key, "pace", &reset.to_string());
+        if !t.first {
+            t.emit(
+                Emit::new(EventKind::QuotaPace, Severity::Warning, true, &key)
+                    .with("limit", &l.id)
+                    .with("provider", &l.provider)
+                    .with("account", l.account)
+                    .with("percent", shown)
+                    .with("window", duration_text(window))
+                    .with("reset_in", duration_text(reset - t.now))
+                    .with("runs_out_in", duration_text(left)),
+            );
+        }
+    }
     if t.first {
         return;
     }
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let shown = percent.round().clamp(0.0, 1000.0) as u32;
     if now_band > before {
         let reset_in = l
             .reset_ms
@@ -118,9 +140,91 @@ fn bands(t: &mut Tick<'_>, q: &Quota, l: &Limit) {
     }
 }
 
+/// In how many milliseconds a limit is used up at the average rate of its window so far, when
+/// that is before the window resets `reset_in_ms` from now. A rate is read only once a quarter of
+/// the window has passed: the first minutes of a window say little about the rest.
+fn runs_out_in(percent: f64, window_ms: i64, reset_in_ms: i64) -> Option<i64> {
+    let elapsed = window_ms - reset_in_ms;
+    if !(percent > 0.0 && percent < 100.0) || reset_in_ms <= 0 || elapsed * 4 < window_ms {
+        return None;
+    }
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+    let left = ((100.0 - percent) / percent * elapsed as f64) as i64;
+    (left < reset_in_ms).then_some(left)
+}
+
+/// Whether the window resetting at `reset` is another than the one a warning was recorded for
+/// (`told`, its reset time): reset times of one window differ by less than half its length.
+fn new_window(told: Option<&str>, reset: i64, window_ms: i64) -> bool {
+    told.and_then(|at| at.parse::<i64>().ok())
+        .is_none_or(|at| (at - reset).abs().saturating_mul(2) >= window_ms)
+}
+
+/// One warning for each login OMP dropped: it is listed now and was not at the tick before. A login
+/// OMP no longer lists is working again or gone, so a later loss of it warns again.
+fn logins(t: &mut Tick<'_>, q: &Quota, expired: &[ExpiredLogin]) {
+    const LOGIN: &str = "login";
+    let now: Vec<(String, &ExpiredLogin)> = expired
+        .iter()
+        .filter(|l| q.providers.is_empty() || q.providers.contains(&l.provider))
+        .map(|l| (format!("login:{}:{}", l.provider, l.id), l))
+        .collect();
+    for (key, state) in t.memory.with_condition(LOGIN) {
+        if state == "expired" && !now.iter().any(|(k, _)| *k == key) {
+            t.memory.transition(&key, LOGIN, "back");
+        }
+    }
+    for (key, login) in now {
+        if !t.memory.transition(&key, LOGIN, "expired") || t.first {
+            continue;
+        }
+        let since = login.since_ms.map_or_else(
+            || "an unknown time".to_string(),
+            |since| duration_text(t.now - since),
+        );
+        t.emit(
+            Emit::new(EventKind::QuotaLoginExpired, Severity::Warning, true, &key)
+                .with("provider", &login.provider)
+                .with("since", since),
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_limit_runs_out_only_at_a_trusted_rate_and_before_its_reset() {
+        const H: i64 = 3_600_000;
+        // 70 % after 3 of 5 hours: the last 30 % take 3 h * 30 / 70, before the reset in 2 h.
+        assert_eq!(runs_out_in(70.0, 5 * H, 2 * H), Some(3 * H * 3 / 7));
+        // 50 % after 4 of 5 hours lasts another 4: the reset comes first.
+        assert_eq!(runs_out_in(50.0, 5 * H, H), None);
+        // A fifth of the window is too little to read a rate from; a quarter is enough.
+        assert_eq!(runs_out_in(90.0, 5 * H, 4 * H), None);
+        assert!(runs_out_in(90.0, 4 * H, 3 * H).is_some());
+        for (percent, reset_in) in [
+            (0.0, 2 * H),
+            (100.0, 2 * H),
+            (130.0, 2 * H),
+            (70.0, 0),
+            (70.0, 6 * H),
+        ] {
+            assert_eq!(
+                runs_out_in(percent, 5 * H, reset_in),
+                None,
+                "{percent} {reset_in}"
+            );
+        }
+        assert!(new_window(None, 9 * H, 5 * H) && new_window(Some("odd"), 9 * H, 5 * H));
+        let told = (9 * H).to_string();
+        assert!(
+            !new_window(Some(&told), 9 * H + 60_000, 5 * H),
+            "the same window, a minute off"
+        );
+        assert!(new_window(Some(&told), 14 * H, 5 * H), "the next window");
+    }
 
     #[test]
     fn bands_and_durations() {

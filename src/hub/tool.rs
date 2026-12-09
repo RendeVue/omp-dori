@@ -93,6 +93,8 @@ pub(crate) fn definition(name: &str) -> Value {
     work.stop (key, message: the owner's request, reason?), work.submit (key, evidence?), \
     work.close (key, note?, message?: close on owner's word despite unsent work or failing checks), \
     work.reopen (key, note?, message?: restart now even while live, keeping the session and work), \
+    work.clean (key, message: the owner's word; removes a closed session's kept worktree when only ignored files \
+    such as build caches remain, deleting them with it), \
     work.send (key, text, id?, steer?), work.read (key, count?), work.answer (key, dialog, answer), \
     work.drift, work.spend (key?). Queued launches: work.queued (key?), work.start \
     (key), work.cancel (key). \

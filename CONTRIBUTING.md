@@ -65,7 +65,10 @@ Cargo cache per OS, CPU, target and `Cargo.lock`, and Bun with its cache per `ex
   the self-hosted runners below (which share one machine) and one at a time on macOS.
 - `release build (<target>)`: both release builds, binary size and idle memory, beside `build`.
 - `cargo deny`: advisories, bans, licences and sources (cargo-deny 0.22.1, checked against its
-  published SHA-256).
+  published SHA-256), then `scripts/dependency-count.sh`: the packages the default and the voice
+  release build depend on (proc macros included) on each of the four release targets, each equal
+  to its line in `scripts/dependency-ceilings`. A pull request that changes a count sets it there,
+  and one that adds a dependency says why.
 - `contract against OMP (<target>)`: every `contract*` test against stock OMP 19.1.1, the
   minimum supported release.
 - `contract against latest OMP (<target>)`: the same tests against the latest stock release,

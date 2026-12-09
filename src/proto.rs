@@ -279,11 +279,6 @@ pub(crate) struct Status {
     /// Why no session may start with this OMP, if none may (PATCH-09).
     #[serde(default)]
     pub(crate) sessions_refused: Option<String>,
-    /// Always [`legacy_gate`]: `cataly update` of 0.2.3 and older reads the new hub's status and
-    /// needs this field, which named a feature since removed. Removable once no 0.2.3 hub or CLI
-    /// can still be updating (DESIGN 9.2, leftovers).
-    #[serde(default = "legacy_gate")]
-    pub(crate) quota_gate: Value,
     /// The lead's model and phase; `None` when the config has no `[lead]`.
     #[serde(default)]
     pub(crate) lead: Option<String>,
@@ -306,11 +301,6 @@ pub(crate) struct Status {
 pub(crate) struct ToolCapabilities {
     pub(crate) session: String,
     pub(crate) nonstock: Vec<String>,
-}
-
-/// The `quota_gate` value older clients parse: open, nothing holding it.
-pub(crate) fn legacy_gate() -> Value {
-    serde_json::json!({ "held": false, "causes": [], "lifted_until_ms": null })
 }
 
 /// The sessions a hub brought back at start. `lead` and `lanes` keep the shape a 0.1.1 `cataly update`

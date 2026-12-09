@@ -269,6 +269,10 @@ jobs:
           tar -xzf "$name.tar.gz" "$name/cargo-deny"
           cd "$GITHUB_WORKSPACE"
           "$RUNNER_TEMP/$name/cargo-deny" --log-level warn check
+      # The packages each build depends on, against scripts/dependency-ceilings (DESIGN 10.2).
+      - name: Dependency count
+        if: success() || failure()
+        run: sh scripts/dependency-count.sh
 
   # Every contract binary against both minimum and latest stock OMP on every event, including
   # workflow_call: release.yml requires a green full CI on the tagged commit before building.

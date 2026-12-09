@@ -28,11 +28,12 @@ mod policy;
 mod support;
 
 use hosted_controls::Control;
-use hosted_harness::{Hosted, WAIT, enabled};
+use hosted_harness::{Hosted, WAIT};
 use hosted_surface::{Purpose, Surface, Violation};
 use optional::{browser_fixture, main_surface, print_profile};
 use policy::Role;
 use serde_json::json;
+use support::contract::enabled;
 
 #[test]
 fn optional_stock_features_are_classified_and_owner_disables_survive() {

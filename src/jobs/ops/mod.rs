@@ -244,7 +244,7 @@ fn act(e: &EventRecord) -> Act {
         // The key 0.2.10 gave its pressure alert, so a card opened before the update closes too.
         "host.low" => Act::Open("pressure".into(), AlertKind::Pressure),
         "host.cleared" => Act::Close("pressure".into()),
-        "quota.level" => Act::Once(AlertKind::Quota),
+        "quota.level" | "quota.login_expired" | "quota.pace" => Act::Once(AlertKind::Quota),
         "backup.refused" => Act::Open(key("backup"), AlertKind::Backup),
         "backup.clean" => Act::Close(key("backup")),
         "github.pr" | "github.notification" | "pr.feedback" | "pr.check_failed" | "pr.merged" => {
@@ -372,38 +372,12 @@ impl<B: Board + ?Sized> Turn<'_, B> {
             force,
         )
         .await;
-        let posted = message.is_some()
-            || match self.message(&key).await {
-                Some(m) => {
-                    self.keep_pin(&m).await;
-                    true
-                }
-                None => false,
-            };
-        if posted {
-            self.retire_embed_panel().await;
+        if message.is_none()
+            && let Some(m) = self.message(&key).await
+        {
+            self.keep_pin(&m).await;
         }
         due
-    }
-
-    /// Deletes the panel a Cataly before 0.2.9 posted as an embed, and its board record, once the
-    /// Components V2 panel is up. Discord never turns a V2 message back into an embed, so the old
-    /// panel keeps its own record (destination `ops:<channel id>`): a rolled-back hub finds none
-    /// and posts its panel again instead of editing the V2 one forever in vain.
-    async fn retire_embed_panel(&self) {
-        let key = format!("ops:{}", self.channel);
-        let Ok(Some((old, _))) = docs::get::<Post>(self.store, BOARD, &key).await else {
-            return;
-        };
-        if let Some(m) = &old.message
-            && let Err(e) = self.board.board_delete(self.channel, m).await
-        {
-            log::warn("old ops panel not deleted", &[("error", &e)]);
-            return;
-        }
-        if let Err(e) = docs::delete(self.store, BOARD, &key).await {
-            log::warn("old ops panel record not removed", &[("error", &e)]);
-        }
     }
 
     /// The panel's message, once created.
@@ -515,13 +489,6 @@ impl<B: Board + ?Sized> Board for NoPin<'_, B> {
         upload: bool,
     ) -> BoxFut<'a, Result<(), String>> {
         self.0.board_edit(channel, message, text, upload)
-    }
-    fn board_delete<'a>(
-        &'a self,
-        channel: &'a str,
-        message: &'a str,
-    ) -> BoxFut<'a, Result<(), String>> {
-        self.0.board_delete(channel, message)
     }
 }
 
@@ -783,17 +750,6 @@ impl Board for Messages<'_> {
                     .await
                     .map_err(|e| e.why)
             }
-        })
-    }
-
-    fn board_delete<'a>(
-        &'a self,
-        channel: &'a str,
-        message: &'a str,
-    ) -> BoxFut<'a, Result<(), String>> {
-        Box::pin(async move {
-            let (channel, message) = (channel_id(channel)?, channel_id(message)?);
-            self.rest.delete(channel, message).await.map_err(|e| e.why)
         })
     }
 

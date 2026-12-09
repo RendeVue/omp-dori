@@ -13,10 +13,15 @@
 //! systemd reads that file itself (`EnvironmentFile=`); launchd has no such key, so the agent runs
 //! `/bin/sh`, which reads the file and replaces itself with the hub (`exec`, same process).
 //!
-//! On Linux the unit also caps glibc's malloc arenas at one (`MALLOC_ARENA_MAX`): with one arena per
-//! thread the hub's freed memory stayed in a dozen arenas and its RSS kept rising while the live heap
-//! stayed level (`docs/measurements.md`, "Heap slope"). Children never see it: their environment is
-//! built from an allow-list (`sys::command`).
+//! On Linux the unit also sets three of glibc's malloc settings for the hub. One arena
+//! (`MALLOC_ARENA_MAX`): with one arena per thread the hub's freed memory stayed in a dozen arenas
+//! and its RSS kept rising while the live heap stayed level (`docs/measurements.md`, "Heap slope").
+//! And the two thresholds at their starting values (`MALLOC_MMAP_THRESHOLD_`,
+//! `MALLOC_TRIM_THRESHOLD_`), which stops glibc raising them: once it had freed one large buffer (a
+//! 15 MB file read by the backup job) it took every later one from the heap and kept it
+//! (`docs/measurements.md`, "Memory by allocator"). A build linked against musl, as the releases
+//! are, ignores all three. Children never see them: their environment is built from an allow-list
+//! (`sys::command`).
 //!
 //! A stop sends TERM to the hub alone (`KillMode=mixed`, as launchd does): the hub sets its own
 //! stopping mark, then ends its sessions, worker links, job runs and stream jobs itself. What is
@@ -184,7 +189,8 @@ fn definition_with_env(
         let path = systemd_escape(unit.path, true);
         let mut text = format!(
             "[Unit]\nDescription=Cataly hub\n\n[Service]\nType=notify\nNotifyAccess=main\n\
-Environment=\"PATH={path}\"\nEnvironment=\"MALLOC_ARENA_MAX=1\"\n"
+Environment=\"PATH={path}\"\nEnvironment=\"MALLOC_ARENA_MAX=1\"\n\
+Environment=\"MALLOC_MMAP_THRESHOLD_=131072\"\nEnvironment=\"MALLOC_TRIM_THRESHOLD_=131072\"\n"
         );
         for entry in xdg {
             let (name, value) = entry?;
@@ -590,7 +596,10 @@ mod tests {
                 "Environment=\"PATH=/h/.bun/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin\"\n"
             ));
             assert!(text.contains("EnvironmentFile=-/h/.config/cataly/secrets/service.env\n"));
-            assert!(text.contains("Environment=\"MALLOC_ARENA_MAX=1\"\n"));
+            assert!(text.contains(
+                "Environment=\"MALLOC_ARENA_MAX=1\"\nEnvironment=\"MALLOC_MMAP_THRESHOLD_=131072\"\n\
+                 Environment=\"MALLOC_TRIM_THRESHOLD_=131072\"\n"
+            ));
         }
     }
 

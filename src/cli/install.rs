@@ -23,7 +23,7 @@ use crate::sys::release::{self, Version};
 
 mod rollback_config;
 mod say;
-use rollback_config::{PublishedConfig, RollbackConfig};
+use rollback_config::RollbackConfig;
 use say::Say;
 
 /// The daemon socket answer that decides "running" (IR req. 26).
@@ -463,7 +463,7 @@ async fn switch_to(
         return Outcome::Held(e);
     }
     if let Some(closed) = closed {
-        return restart_switch(l, paths, &version, current, closed, say, None).await;
+        return restart_switch(l, paths, &version, current, closed, say).await;
     }
     match activate(l, &version, current) {
         Ok(()) => Outcome::Done(say.switched_files(current, &version, answering)),
@@ -486,18 +486,14 @@ async fn restart_switch(
     was: &str,
     closed: Instant,
     say: Say,
-    config: Option<PublishedConfig>,
 ) -> Outcome {
     if let Err(e) = layout_ops::switch(l, version)
         .and_then(|()| layout_ops::settle_records(l, Some(was)).map(drop))
     {
         if l.current_version().as_deref() == Some(was) {
-            return match rollback_config::restore(config, &paths.config_file) {
-                Ok(()) if start_and_wait(l, paths, was, say).await.is_ok() => Outcome::Held(e),
-                Ok(()) => Outcome::NeedsAttention(say.not_started_again(&e)),
-                Err(restore) => Outcome::NeedsAttention(
-                    say.stopped_see_status_install(&format!("{e}; {restore}")),
-                ),
+            return match start_and_wait(l, paths, was, say).await {
+                Ok(()) => Outcome::Held(e),
+                Err(_) => Outcome::NeedsAttention(say.not_started_again(&e)),
             };
         }
         return Outcome::NeedsAttention(say.stopped_see_status_install(&e));
@@ -530,21 +526,9 @@ async fn restart_switch(
             if let Err(e) = back {
                 return Outcome::NeedsAttention(say.switch_back_failed(&why, was, &e));
             }
-            let restored = rollback_config::restore(config, &paths.config_file);
-            let started = start_and_wait(l, paths, was, say).await;
-            match (started, restored) {
-                (Ok(()), Ok(())) => Outcome::SwitchedBack(say.came_back(version, &why, was)),
-                (Ok(()), Err(restore)) => Outcome::NeedsAttention(format!(
-                    "{}; {restore}",
-                    say.came_back(version, &why, was)
-                )),
-                (Err(e), Ok(())) => {
-                    Outcome::NeedsAttention(say.neither_came_up(version, &why, was, &e))
-                }
-                (Err(e), Err(restore)) => Outcome::NeedsAttention(format!(
-                    "{}; {restore}",
-                    say.neither_came_up(version, &why, was, &e)
-                )),
+            match start_and_wait(l, paths, was, say).await {
+                Ok(()) => Outcome::SwitchedBack(say.came_back(version, &why, was)),
+                Err(e) => Outcome::NeedsAttention(say.neither_came_up(version, &why, was, &e)),
             }
         }
     }
@@ -814,13 +798,14 @@ async fn start_and_wait(l: &Layout, paths: &Paths, version: &str, say: Say) -> R
 const REFRESH_WAIT: Duration = Duration::from_secs(60);
 /// What that binary needs to find this user's files and service manager, besides the variables
 /// every child gets.
-const REFRESH_ENV: [&str; 6] = [
+const REFRESH_ENV: [&str; 7] = [
     "XDG_CONFIG_HOME",
     "XDG_DATA_HOME",
     "XDG_STATE_HOME",
     "XDG_RUNTIME_DIR",
     "DBUS_SESSION_BUS_ADDRESS",
     "PI_CODING_AGENT_DIR",
+    "PI_CONFIG_DIR",
 ];
 
 /// Has `version`'s own binary rewrite the service definition and the manager reload it, so the
@@ -1148,53 +1133,28 @@ async fn rollback(p: &Parsed, paths: &Paths, say: Say) -> Outcome {
             return Outcome::Held(why);
         }
     }
-    let config = match config.publish(&paths.config_file, say) {
-        Ok(config) => config,
-        Err(e) => {
-            if running && start_and_wait(&l, paths, &current, say).await.is_err() {
-                return Outcome::NeedsAttention(say.not_started_again(&e));
-            }
-            return Outcome::Held(e);
+    if let Err(e) = config.verify(&paths.config_file) {
+        if running && start_and_wait(&l, paths, &current, say).await.is_err() {
+            return Outcome::NeedsAttention(say.not_started_again(&e));
         }
-    };
+        return Outcome::Held(e);
+    }
     // Only now is the restart known not to be held: the version rolled back from is never
     // announced again (IR req. 37).
     if let Err(e) = crate::sys::fs::write_atomic(&l.silenced(), current.as_bytes()) {
-        let restored = rollback_config::restore(config, &paths.config_file);
-        let restarted = !running || start_and_wait(&l, paths, &current, say).await.is_ok();
-        return match (restarted, restored) {
-            (true, Ok(())) => Outcome::Held(e.to_string()),
-            (false, Ok(())) => Outcome::NeedsAttention(say.not_started_again(&e.to_string())),
-            (true, Err(restore)) => Outcome::NeedsAttention(format!("{e}; {restore}")),
-            (false, Err(restore)) => {
-                Outcome::NeedsAttention(say.not_started_again(&format!("{e}; {restore}")))
-            }
-        };
+        if running && start_and_wait(&l, paths, &current, say).await.is_err() {
+            return Outcome::NeedsAttention(say.not_started_again(&e.to_string()));
+        }
+        return Outcome::Held(e.to_string());
     }
     if running {
-        return restart_switch(
-            &l,
-            paths,
-            &previous.version,
-            &current,
-            Instant::now(),
-            say,
-            config,
-        )
-        .await;
+        return restart_switch(&l, paths, &previous.version, &current, Instant::now(), say).await;
     }
     match layout_ops::switch(&l, &previous.version)
         .and_then(|()| layout_ops::settle_records(&l, Some(&current)).map(drop))
     {
         Ok(()) => Outcome::Done(say.rolled_back_files(&current, &previous.version, answering)),
-        Err(mut e) => {
-            if l.current_version().as_deref() == Some(&current)
-                && let Err(restore) = rollback_config::restore(config, &paths.config_file)
-            {
-                e = format!("{e}; {restore}");
-            }
-            Outcome::NeedsAttention(say.see_status_install(&e))
-        }
+        Err(e) => Outcome::NeedsAttention(say.see_status_install(&e)),
     }
 }
 
@@ -1911,8 +1871,7 @@ mod tests {
                 .unwrap();
         }
         let english = Say(Language::English);
-        let outcome =
-            restart_switch(&layout, &paths, "new", "old", Instant::now(), english, None).await;
+        let outcome = restart_switch(&layout, &paths, "new", "old", Instant::now(), english).await;
         let Outcome::NeedsAttention(reason) = outcome else {
             panic!("an incompatible automatic rollback must need owner attention");
         };

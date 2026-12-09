@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use support::TestHub;
-use support::contract::enabled;
+use support::contract::{enabled, installed_omp};
 use support::discord::FakeDiscord;
 use support::model::{FakeModel, models_yml};
 
@@ -28,17 +28,6 @@ const OWNER: &str = "400000000000000001";
 const CH: &str = "600000000000000001";
 const OPS: &str = "600000000000000002";
 const FLAGS: &str = "extra_flags = [\"--no-skills\", \"--no-rules\", \"--no-context-files\"]\n";
-
-fn installed_omp() -> PathBuf {
-    if let Some(path) = std::env::var_os("CATALY_CONTRACT_OMP_PATH") {
-        return PathBuf::from(path);
-    }
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    std::env::split_paths(&path)
-        .map(|d| d.join("omp"))
-        .find(|p| p.is_file())
-        .expect("omp on PATH")
-}
 
 /// Isolated stock OMP profile and launcher settings shared by both runtimes.
 fn session_profile(catalog: &str, runtime: &str, omp_settings: &str) -> (TestHub, String) {

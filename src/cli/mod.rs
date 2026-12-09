@@ -723,8 +723,10 @@ fn print_lanes(rows: &[Value]) {
         let minutes = row["opened_ms"]
             .as_i64()
             .map_or(0, |at| (now - at) / 60_000);
+        let progress = lead::progress_text(&row["progress"])
+            .map_or_else(String::new, |progress| format!(" | {progress}"));
         out::line(&format!(
-            "{key} [{}] {} | {minutes}m | agent {} | goal {} | approvals {} | {report}",
+            "{key} [{}] {} | {minutes}m | agent {} | goal {} | approvals {}{progress} | {report}",
             field("thread"),
             field("summary"),
             field("agent"),

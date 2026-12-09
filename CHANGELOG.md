@@ -19,9 +19,45 @@
   written from now on names those.
 - A release supports an update straight from the two releases before it, and a rollback to them
   (`CONTRIBUTING.md`). For this one those are 0.2.11 and 0.2.12; 0.2.10 is no longer among them.
+- The cleanup of an ops panel posted as an embed before 0.2.9 is gone, and with it one store read
+  on every panel pass.
+- `cataly rollback` no longer rewrites the config into 0.2.10's setting names (`[lead]`, `[lanes]`,
+  `lane_threads`) or leaves a `config.toml.before-rollback-*` copy. The supported targets, 0.2.11
+  and 0.2.12, read the current names. A config the target rejects is refused as before, and
+  rollback never edits the file.
 
 ### Changes
 
+- Cataly answers questions about itself from the reference of the version that runs: its
+  guidance tells it to read `docs/config.md` at the running version's tag instead of answering
+  from memory. A work session's proof names what it did not check, in its `evidence`, so you see
+  that on the proof card. Both are guidance only; no setting, tool input or stored field changes.
+- A quota job warns when a limit is on its way to run out before it resets. The level alerts
+  say how much is used; they do not say that a weekly limit at 60 % with four days to go will not
+  last. Once in a limit's window, when the average rate of the window so far uses the limit up
+  before its reset, the job sends `quota.pace` with the share used, the time to the reset and the
+  time until it runs out, and the ops channel posts it under `alerts.quota`. It comes only while
+  the limit is below every alert level (their alerts tell the rest), waits until a quarter of the
+  window has passed, needs no setting, and skips limits that do not report their window and paid
+  extra usage. A config that names the new event is one 0.2.11 and 0.2.12 refuse.
+- A closed work session's worktree that only build output keeps can be removed by asking. A
+  close has always kept a worktree with ignored files, so every session that built something
+  left its worktree behind for good, with a reason that did not say why. The close now says when
+  ignored files are all that keeps a worktree and names them, and Cataly asks you; on your own
+  message it removes the worktree with them (`work.clean`). Nothing else changes: the close
+  itself still deletes no ignored file, and uncommitted, untracked or unpushed work, uncertain
+  input, and a session that is open or was stopped keep their worktree whatever you say. So do
+  a worktree with a Git repository of its own inside and one where another work session runs,
+  was stopped, or finished and kept it. A work session's record no longer lists a worktree once
+  it is removed (`cataly status work` showed the old path).
+- A quota job says when OMP dropped a login. OMP removes an OAuth login by itself when its refresh
+  fails or the provider revokes it, and until now only failing sessions showed it. `omp usage`
+  already lists such logins; the job now sends `quota.login_expired` once for each (provider and
+  how long ago, never the account), and the ops channel posts it under `alerts.quota`. Signing in
+  again with `omp login` ends it; a login lost again later is reported again. A job's first tick
+  only records what is listed, as it does for levels. Nothing is stored that 0.2.11 or 0.2.12
+  cannot read; a config that names the new event (a template or a route for it) is one they
+  refuse, so take that line out before rolling back.
 - `cataly status stats --json` shows where an answer's time goes, per relay (`discord_answer`,
   `telegram_answer`, `slack_answer`): one read of the waiting answers, one lookup of the room an
   answer goes to, one part's post, and an answer stored to its first part's post stored. Nothing
@@ -74,10 +110,31 @@
 - `cataly status stats` tells the hub's own data apart in its memory (`anon_bytes` in `--json`):
   most of an idle hub's resident memory is pages of the program file, which nothing the hub keeps
   can change. Linux only; macOS does not tell.
+- Less memory held. The store's page caches are halved (1 MiB for the writer, 256 KiB for each
+  reader; long use ends with about 1.4 MB less of the hub's own data, at the same speed). And for a
+  hub built from source, whose glibc kept every large buffer it had once freed (18 MB after the
+  backup job read one 15 MB file), the service unit pins glibc's two thresholds
+  (`MALLOC_MMAP_THRESHOLD_`, `MALLOC_TRIM_THRESHOLD_`) beside the one arena it already set: the
+  same tick now leaves 3 MB. The released binaries are linked against musl and were not affected.
 - The release binary is smaller again: on linux-x64 with voice, 20,960,920 bytes where `main`
   built 21,878,424 (-4.2 %). Store reads, supervised hub tasks and the part of the relay pipeline
   that does not depend on the relay are each built once, where every caller, task and relay had
   its own copy. Nothing they do changes.
+- `cataly status work` shows how far a work session has got: its todo list (tasks done of all,
+  and the one in progress) and how full its context window is, as OMP last reported them
+  (`progress` in `--json` and in `work.status`; absent while OMP reports none, and for a session
+  in the terminal runtime). `cataly status chat` shows the same for Cataly's own session. It
+  costs no model call and no Discord post or edit, and nothing new is stored.
+
+### Fixes
+
+- The bridge link is placed and looked for where OMP reads it when `PI_CONFIG_DIR` names OMP's
+  profile folder: `~/<PI_CONFIG_DIR>/agent/extensions`, as OMP 19.1.1 and later resolve it. Cataly
+  passed the variable on to OMP but kept the link in `~/.omp/agent/extensions`, so a hub started
+  with it ran OMP without the bridge while `cataly health` reported the link as fine. A hub
+  started with the variable now makes the link there by itself; `PI_CODING_AGENT_DIR` still wins,
+  and a hub with neither is unchanged. The hub's own `cataly` children and a worker's
+  `cataly update` get the variable too, so they resolve the same folder.
 
 ### Fixes
 
@@ -96,6 +153,12 @@
 
 ### Internal
 
+- The hosted contract test against the latest OMP passes on OMP 19.4.10, where the `task` tool
+  always runs its subagent in the background and answers with a spawn receipt: the structured
+  child's result is read from the completion notice that follows. 19.1.1 and 19.4.2 still answer
+  in the tool result, and the test reads it there.
+- Unit tests and the npm package test no longer fail now and then with "Text file busy" when
+  they run a script or binary they just wrote: `cp`, a child process, writes the file they run.
 - `docs/measurements.md` records the 0.2.12 baseline: the idle hub's own CPU and that of the
   programs it starts, store commits, real wake and answer latencies, the release binary by part
   and four build settings tried.
@@ -125,6 +188,10 @@
   contract tests, and `short()` of the voice crate.
 - `docs/measurements.md` has the soak run on 0.2.12 and on `main` the same day (the same rise,
   no descriptor, thread or task kept) and what wakes the idle hub, thread by thread.
+- The hub's status reply no longer carries `quota_gate`, which only `cataly update` of 0.2.3 and
+  older read; 0.2.11 and 0.2.12 default it when it is absent.
+- `docs/measurements.md` has the hub's memory on the released (musl) build and on a glibc build
+  under three allocator settings.
 - CI's idle-memory step prints the hub's anonymous memory beside its resident memory and holds
   the Linux targets to a limit for it (half again above the first figures: 3,140 kB on linux-x64,
   3,488 kB on linux-arm64). `DESIGN.md` 2.3 names it as the figure to judge a change to what the
@@ -136,6 +203,11 @@
   run printed: linux-x64 21,080,984 bytes with voice and 12,384,656 without, linux-arm64
   17,190,712 and 10,636,976), and for the two macOS targets what `main` printed after it
   (darwin-arm64 16,140,688 and 9,560,992, darwin-x64 19,564,488 and 11,213,624).
+- CI's `cargo deny` job counts the packages the default and the voice release build depend on,
+  proc macros included, on each release target (88 and 256 on linux-x64 today), and fails when a
+  count differs from its line in `scripts/dependency-ceilings`. A pull request that adds a
+  dependency sets the new count and says why; one that removes some sets the lower count, so the
+  room is not filled later unnoticed.
 
 ## 0.2.12 (2026-12-08)
 

@@ -399,7 +399,7 @@ params! {
     /// The answer to a dialog.
     ANSWER: "answer", Type::Open, "the answer, in the shape the dialog asks for", [Lead], false;
     /// A submission's evidence.
-    EVIDENCE: "evidence", Type::Text, "a link or path that shows it", [Lead, Lane], false;
+    EVIDENCE: "evidence", Type::Text, "what shows it (a link or path), and what you did not check", [Lead, Lane], false;
     /// A worktree path.
     PATH: "path", Type::Text, "a worktree path", [Lane], false;
     /// Who the work session needs a reply from.

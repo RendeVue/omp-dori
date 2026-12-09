@@ -3,8 +3,9 @@ use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 
-use crate::hosted_harness::{Hosted, enabled};
+use crate::hosted_harness::Hosted;
 use crate::policy::{Class, Hiding, Role, STOCK, Tool};
+use crate::support::contract::enabled;
 
 /// Every gate with the rows it gates.
 fn values() -> BTreeMap<&'static str, (Value, Vec<&'static Tool>)> {

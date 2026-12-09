@@ -77,14 +77,3 @@ pub(crate) async fn put<T: Serialize>(
         CoordDone::Done => Err("unexpected store answer".into()),
     }
 }
-
-pub(crate) async fn delete(store: &Store, kind: &str, id: &str) -> Result<(), String> {
-    store
-        .coord(CoordWrite::Delete {
-            kind: kind.into(),
-            id: id.into(),
-        })
-        .await
-        .map(drop)
-        .map_err(|e| e.to_string())
-}

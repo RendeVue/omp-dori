@@ -3,9 +3,10 @@ use std::io::Write;
 
 use serde_json::Value;
 
-use crate::hosted_harness::{Hosted, WAIT, enabled};
+use crate::hosted_harness::{Hosted, WAIT};
 use crate::optional::main_surface;
 use crate::policy::Role;
+use crate::support::contract::enabled;
 
 #[test]
 fn active_plan_mode_keeps_the_hosted_policy() {

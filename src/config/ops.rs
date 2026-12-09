@@ -15,7 +15,8 @@ pub(crate) const DEFAULT_DESTINATION: &str = "cataly-ops";
 pub(crate) enum AlertKind {
     /// The host over the alert level for at least five minutes.
     Pressure,
-    /// A provider limit reaching an alert level (`quota.level`).
+    /// A provider limit reaching an alert level (`quota.level`) or running out before its reset
+    /// (`quota.pace`), or a login OMP dropped (`quota.login_expired`).
     Quota,
     /// A job failing twice in a row.
     Jobs,

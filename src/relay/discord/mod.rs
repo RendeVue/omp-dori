@@ -986,27 +986,6 @@ impl Rest {
         }
     }
 
-    /// Deletes a bot message; a 404 (the message is gone) counts as deleted.
-    pub(crate) async fn delete(
-        &self,
-        channel: Snowflake,
-        message: Snowflake,
-    ) -> Result<(), RestError> {
-        match self
-            .call(
-                "DELETE channels/messages",
-                Method::DELETE,
-                &format!("/channels/{channel}/messages/{message}"),
-                None,
-                Kind::Idempotent,
-            )
-            .await
-        {
-            Err(e) if e.status == Some(404) => Ok(()),
-            other => other.map(drop),
-        }
-    }
-
     /// The typing indicator (about 10 s on Discord's side).
     pub(crate) async fn typing(&self, channel: Snowflake) -> Result<(), RestError> {
         self.call(

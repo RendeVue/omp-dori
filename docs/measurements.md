@@ -1228,3 +1228,35 @@ two runtime threads, 0.2 from the store's writer; 0.08 s of CPU in those two min
 hour. Of the timers once listed to trim, the two that tick every second are the stall detector and
 the heartbeat it watches, which have to stay apart to detect anything, and the others (every 30 or
 60 s) are under 0.2 wakes a second together. They are left as they are.
+
+## Memory by allocator (2026-12-09, Linux x64)
+
+The released binaries are linked against musl; a build from source and CI's release job are linked
+against glibc. The two keep freed memory very differently, so the hub's memory was measured on
+both: 0.2.12 as released (musl), and `main` built here (glibc) under the settings of the systemd
+unit. Anonymous memory is the hub's own data; the rest of the resident figure is pages of the
+program file.
+
+| Measure | 0.2.12 released (musl) | glibc, default | glibc, one arena (the unit until now) | glibc, one arena, thresholds pinned (the unit now) |
+| --- | --- | --- | --- | --- |
+| Idle on an empty config: resident, anonymous | 12.8 MB, 2.4 MB | 15.9 MB, 3.2 MB | | |
+| Anonymous before and after a backup tick that reads one 15 MB file | 2.4 MB, 2.5 MB | 3.4 MB, 18.9 MB (34.2 MB after the second tick) | 2.9 MB, 18.3 MB | 3.1 MB, 3.2 MB |
+| Anonymous after the soak's 2000 iterations | 6.2 MB | 17.1 MB | 8.8 MB | 7.9 MB |
+
+glibc raises its mmap and trim thresholds each time a large block is freed, so after the first
+15 MB buffer every later one is taken from the heap and stays there. That is how the owner's hub,
+on a build from source, went from 4.6 MB of anonymous memory to 18.9 MB in two backup ticks and to
+28.5 MB in a day. Setting `MALLOC_MMAP_THRESHOLD_` and `MALLOC_TRIM_THRESHOLD_` to their starting
+values (131,072 bytes) stops the raising: a large buffer is mapped, and unmapped when freed. Either
+one alone has the same effect on the backup case. The unit sets both beside `MALLOC_ARENA_MAX=1`.
+musl reads none of them and needs none: it gave the buffer back by itself.
+
+The store's page caches were 2 MiB for the writer and 512 KiB for each of two readers. Halved (1 MiB
+and 256 KiB), the soak under the unit's settings ends at 6.6-6.7 MB of anonymous memory where it
+ended at 8.1 MB (two runs each, side by side), in the same time (215-218 s for all four): the store
+read through a smaller cache is a read of pages the kernel already holds.
+
+What the released hub holds of its own is therefore about 2.5 MB on an empty config, 4.5 to 4.8 MB
+on the owner's idle hub with its store (0.2.12, measured above) and about 6 MB after the soak; the
+10 to 13 MB beside it in its resident figure are pages of its own program file, which the kernel
+keeps only while nothing else wants the memory.

@@ -335,9 +335,20 @@ pub(crate) mod tests {
         Scratch(dir)
     }
 
-    /// Marks a test script executable by its owner only.
+    /// Marks a test script executable by its owner only. The file this process wrote can still be
+    /// open for writing in a child another test thread forked and has not yet exec'd, and running
+    /// it then fails with "Text file busy"; so `cp`, a child of its own, writes the file that is
+    /// kept, which this process never opens for writing.
     pub(crate) fn make_executable(path: &Path) {
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        let copy = path.with_extension("executable");
+        let copied = std::process::Command::new("cp")
+            .arg(path)
+            .arg(&copy)
+            .status()
+            .unwrap();
+        assert!(copied.success(), "cp {}", path.display());
+        fs::set_permissions(&copy, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::rename(&copy, path).unwrap();
     }
 
     /// An installed version folder is read-only; the scratch directory holding one still goes,

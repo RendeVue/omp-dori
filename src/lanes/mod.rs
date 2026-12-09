@@ -745,6 +745,13 @@ impl<R: Runtime> Lanes<R> {
                 self.reopen(key()?, p::NOTE.text(input), self.owner_word(input).await?)
                     .await?,
             ),
+            "clean" => {
+                let word = self
+                    .owner_word(input)
+                    .await?
+                    .ok_or("cleaning a kept worktree requires the owner's message")?;
+                text(self.clean(key()?, &word).await?)
+            }
             "send" => text(
                 self.send(
                     key()?,
