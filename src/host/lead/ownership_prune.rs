@@ -7,6 +7,16 @@ use std::path::{Path, PathBuf};
 use super::{Evidence, owned_here, reconcile_attempt};
 use crate::store::Store;
 
+fn retry_interrupted<T>(mut run: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    for _ in 0..2 {
+        match run() {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            result => return result,
+        }
+    }
+    run()
+}
+
 async fn referenced(store: &Store, handle: &str, evidence: &Evidence) -> Result<bool, String> {
     let handle = handle.to_string();
     let session = evidence.session.clone();
@@ -36,13 +46,26 @@ async fn prune_with<I>(
 where
     I: IntoIterator<Item = io::Result<PathBuf>>,
 {
-    let entries = match entries(&state.join("startup")) {
+    // A failed read can end a directory iterator. Restart a transiently interrupted scan before
+    // acting on any of its results, rather than trusting it to resume at the interrupted entry.
+    let paths = retry_interrupted(|| {
+        entries(&state.join("startup"))?
+            .into_iter()
+            .filter_map(|entry| match entry {
+                Err(error) if error.kind() != io::ErrorKind::Interrupted => {
+                    crate::log::warn("startup directory entry unreadable", &[("error", &error)]);
+                    None
+                }
+                entry => Some(entry),
+            })
+            .collect::<io::Result<Vec<_>>>()
+    });
+    let paths = match paths {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e.to_string()),
     };
-    for entry in entries {
-        let path = entry.map_err(|e| e.to_string())?;
+    for path in paths {
         let Some(handle) = path
             .file_name()
             .and_then(|name| name.to_str())
@@ -105,10 +128,13 @@ where
             }
         }
         // Handles are one-use; a superseded handle is never installed back into a lane record.
-        match remove(&path) {
+        match retry_interrupted(|| remove(&path)) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.to_string()),
+            Err(error) => crate::log::warn(
+                "startup receipt removal failed; retained",
+                &[("handle", &handle), ("error", &error)],
+            ),
         }
     }
     Ok(())
@@ -119,6 +145,17 @@ mod tests {
     use super::*;
     use crate::host::lead::ownership::{Ownership, recorded};
     use crate::host::startup::Cleanup;
+
+    #[test]
+    fn persistent_interruptions_stop_after_three_attempts() {
+        let mut attempts = 0;
+        let result: io::Result<()> = retry_interrupted(|| {
+            attempts += 1;
+            Err(io::ErrorKind::Interrupted.into())
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert_eq!(attempts, 3);
+    }
 
     #[tokio::test]
     async fn interrupted_scan_retries_and_retains_only_the_unreadable_entry() {
