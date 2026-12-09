@@ -1,7 +1,8 @@
 //! Prune settled attempt receipts only after all durable consumers have released their handles. An
 //! attempt this hub process still owns is never settled.
 
-use std::path::Path;
+use std::io;
+use std::path::{Path, PathBuf};
 
 use super::{Evidence, owned_here, reconcile_attempt};
 use crate::store::Store;
@@ -17,18 +18,38 @@ async fn referenced(store: &Store, handle: &str, evidence: &Evidence) -> Result<
 }
 
 pub(crate) async fn prune(state: &Path, store: &Store) -> Result<(), String> {
-    let entries = match std::fs::read_dir(state.join("startup")) {
+    prune_with(
+        state,
+        store,
+        |dir| std::fs::read_dir(dir).map(|entries| entries.map(|entry| entry.map(|e| e.path()))),
+        |path| std::fs::remove_file(path),
+    )
+    .await
+}
+
+async fn prune_with<I>(
+    state: &Path,
+    store: &Store,
+    mut entries: impl FnMut(&Path) -> io::Result<I>,
+    mut remove: impl FnMut(&Path) -> io::Result<()>,
+) -> Result<(), String>
+where
+    I: IntoIterator<Item = io::Result<PathBuf>>,
+{
+    let entries = match entries(&state.join("startup")) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e.to_string()),
     };
     for entry in entries {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let name = entry.file_name();
-        let Some(handle) = name.to_str().and_then(|name| name.strip_suffix(".json")) else {
+        let path = entry.map_err(|e| e.to_string())?;
+        let Some(handle) = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_suffix(".json"))
+        else {
             continue;
         };
-        let path = entry.path();
         if owned_here(&path) {
             continue;
         }
@@ -84,7 +105,7 @@ pub(crate) async fn prune(state: &Path, store: &Store) -> Result<(), String> {
             }
         }
         // Handles are one-use; a superseded handle is never installed back into a lane record.
-        match std::fs::remove_file(&path) {
+        match remove(&path) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.to_string()),
@@ -98,6 +119,71 @@ mod tests {
     use super::*;
     use crate::host::lead::ownership::{Ownership, recorded};
     use crate::host::startup::Cleanup;
+
+    #[tokio::test]
+    async fn interrupted_scan_retries_and_retains_only_the_unreadable_entry() {
+        let state = crate::sys::fs::tests::scratch("attempt-scan-retry");
+        let (store, writer) = Store::open(&state.join("store.db"), &state.join("backup")).unwrap();
+        let owner = Ownership::prepare(&state, "settled").unwrap();
+        owner.finished(Cleanup::LocalReaped).unwrap();
+        drop(owner);
+        let mut scans = 0;
+        let outcome = prune_with(
+            &state,
+            &store,
+            |dir| {
+                scans += 1;
+                match scans {
+                    1 => Err(io::ErrorKind::Interrupted.into()),
+                    2 => Ok(vec![Err(io::ErrorKind::Interrupted.into())]),
+                    _ => Ok(vec![
+                        Err(io::ErrorKind::PermissionDenied.into()),
+                        Ok(dir.join("settled.json")),
+                    ]),
+                }
+            },
+            |path| std::fs::remove_file(path),
+        )
+        .await;
+        let still_recorded = recorded(&state, "settled").unwrap();
+        drop(store);
+        writer.join().unwrap().unwrap();
+        assert!(outcome.is_ok(), "{outcome:?}");
+        assert_eq!(scans, 3);
+        assert!(!still_recorded);
+    }
+
+    #[tokio::test]
+    async fn interrupted_removal_retries_without_stalling_other_receipts() {
+        let state = crate::sys::fs::tests::scratch("attempt-remove-retry");
+        let (store, writer) = Store::open(&state.join("store.db"), &state.join("backup")).unwrap();
+        for name in ["retry", "retained", "later"] {
+            let owner = Ownership::prepare(&state, name).unwrap();
+            owner.finished(Cleanup::LocalReaped).unwrap();
+        }
+        let mut retries = 0;
+        let outcome = prune_with(
+            &state,
+            &store,
+            |dir| {
+                Ok(["retry", "retained", "later"].map(|name| Ok(dir.join(format!("{name}.json")))))
+            },
+            |path| match path.file_stem().and_then(|s| s.to_str()) {
+                Some("retry") if retries == 0 => {
+                    retries += 1;
+                    Err(io::ErrorKind::Interrupted.into())
+                }
+                Some("retained") => Err(io::ErrorKind::PermissionDenied.into()),
+                _ => std::fs::remove_file(path),
+            },
+        )
+        .await;
+        let present = ["retry", "retained", "later"].map(|h| recorded(&state, h).unwrap());
+        drop(store);
+        writer.join().unwrap().unwrap();
+        assert!(outcome.is_ok(), "{outcome:?}");
+        assert_eq!(present, [false, true, false]);
+    }
 
     #[tokio::test]
     async fn pruning_keeps_referenced_and_unknown_attempts_without_an_age_cutoff() {
