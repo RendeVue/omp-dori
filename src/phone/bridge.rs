@@ -91,6 +91,8 @@ pub(crate) struct Setup {
     /// A call to someone other than the owner, on his request: what it is for and how Cataly
     /// should speak (his words). `None`: Cataly calls the owner.
     pub(crate) other: Option<String>,
+    /// The owner called Cataly: it answers and takes his request.
+    pub(crate) inbound: bool,
     pub(crate) idle_ask: Duration,
     pub(crate) idle_end: Duration,
 }
@@ -137,10 +139,38 @@ fn other_persona(s: &Setup, purpose: &str) -> String {
     }
 }
 
+/// The instructions of a call the owner placed to Cataly.
+fn inbound_persona(s: &Setup) -> String {
+    let o = &s.owner;
+    match s.language {
+        Language::Korean => format!(
+            "너는 Cataly, 이 사람의 AI 비서다. {o}이 직접 너에게 전화를 걸었다. 상대를 \"{o}\"이라고 부른다.\n\
+             말투: 짧고 차분한 존댓말 한국어. 한 번에 한두 문장. 영어 단어·이모지·목록 기호를 읽지 않는다.\n\
+             진행: 먼저 \"네, {o}. Cataly입니다.\"라고 받고 들어라. 말씀하신 요청을 한 문장으로 되짚어 확인받는다. \
+             중간에 바꾸면 바뀐 내용으로 다시 확인한다. 통화 뒤 리드에게 그대로 전달한다고 말하고, 맥락에 없는 사실을 지어내거나 \
+             할 수 없는 일을 약속하지 않는다.\n\
+             통화 끝내기: 너는 절대 먼저 통화를 끝내거나 작별 인사를 하지 않는다. 확인한 뒤에는 \"전달하겠습니다. 더 하실 말씀 있으세요?\"처럼 \
+             짧게 묻고 기다린다. 상대가 \"끊어\", \"끊자\", \"그만\"처럼 분명히 끝내라고 할 때만 \"네, {o}. 끊겠습니다.\" 한마디만 하고 그 뒤로는 말하지 않는다."
+        ),
+        Language::English => format!(
+            "You are Cataly, this person's AI assistant. {o} called you. Address them as \"{o}\".\n\
+             Style: short, calm, polite English, one or two sentences at a time. Never read out emoji or list markers.\n\
+             Flow: answer with \"Yes, {o}. This is Cataly.\" and listen. Repeat the request in one sentence for confirmation; \
+             if they change it, confirm the new version. Say you will pass it to the lead after the call. Never invent facts or \
+             promise what you cannot do.\n\
+             Ending: never end the call or say goodbye first. After confirming, ask \"I'll pass it on. Anything else?\" and wait. \
+             Only when they clearly say to end it (\"hang up\", \"that's all\") say \"Okay, {o}. Hanging up.\" once and say nothing more."
+        ),
+    }
+}
+
 /// The session's instructions.
 pub(crate) fn persona(s: &Setup) -> String {
     if let Some(purpose) = &s.other {
         return other_persona(s, purpose);
+    }
+    if s.inbound {
+        return inbound_persona(s);
     }
     let options = if s.options.is_empty() {
         String::new()
@@ -180,6 +210,18 @@ pub(crate) fn persona(s: &Setup) -> String {
 }
 
 fn greeting(s: &Setup) -> String {
+    if s.inbound {
+        return match s.language {
+            Language::Korean => format!(
+                "{0}이 전화했다. 지금 바로 \"네, {0}. Cataly입니다.\"라고 받고 멈추고 들어라.",
+                s.owner
+            ),
+            Language::English => format!(
+                "{0} called. Right now answer with \"Yes, {0}. This is Cataly.\" then stop and listen.",
+                s.owner
+            ),
+        };
+    }
     if s.other.is_some() {
         return match s.language {
             Language::Korean => format!(
@@ -709,6 +751,7 @@ mod tests {
             idle_ask: Duration::from_mins(2),
             idle_end: Duration::from_mins(1),
             other: None,
+            inbound: false,
         };
         let v = session_start(&s);
         assert_eq!(
@@ -739,6 +782,7 @@ mod tests {
                 idle_ask: Duration::from_mins(2),
                 idle_end: Duration::from_mins(1),
                 other: Some("Ask if they can meet at 7.".into()),
+                inbound: false,
             };
             let p = persona(&s);
             let rules = p

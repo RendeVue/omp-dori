@@ -452,6 +452,7 @@ params! {
     SKIP_FOR: "skip_for", Type::Texts, "phone.setup: the owner's own lines for what never makes a call", [Lead], false;
     /// Phone on or off.
     ENABLED: "enabled", Type::Flag, "phone.setup: turn phone calls on or off", [Lead], false;
+    INBOUND: "inbound", Type::Flag, "phone.setup: 한국AI통신 only: keep the number's line and answer the owner's calls to Cataly", [Lead], false;
     /// A saved reset.
     RESET: "reset", Type::Text, "omp.reset: the saved reset to spend, <provider>/<credential id> as listed", [Lead], false;
 }

@@ -31,6 +31,7 @@ async fn one_real_call_through_the_configured_carrier() {
         question: "Live test of Cataly phone calls: which works better, 1 or 2?".into(),
         options: vec!["1 the first".into(), "2 the second".into()],
         callee: None,
+        incoming: None,
     };
     let id = format!("live-{}", crate::sys::now_ms());
     let plan = plan(

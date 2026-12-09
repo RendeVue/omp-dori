@@ -40,9 +40,10 @@ pub(crate) mod defaults {
 }
 
 /// Every `[phone]` key.
-const KEYS: [&str; 33] = [
+const KEYS: [&str; 34] = [
     "enabled",
     "provider",
+    "inbound",
     "koreaaitel_file",
     "koreaaitel_api_base",
     "to",
@@ -110,6 +111,8 @@ pub(crate) use crate::phone::hours::{Hours, Tier, Window};
 pub(crate) struct PhoneSettings {
     pub(crate) enabled: bool,
     pub(crate) carrier: Carrier,
+    /// 한국AI통신: the hub keeps the number's agent connection and answers the owner's calls.
+    pub(crate) inbound: bool,
     /// The owner's phone (E.164).
     pub(crate) to: Option<String>,
     /// The Twilio number Cataly calls from (E.164).
@@ -159,6 +162,7 @@ impl Default for PhoneSettings {
         Self {
             enabled: false,
             carrier: Carrier::Twilio,
+            inbound: false,
             to: None,
             from: None,
             twilio_file: None,
@@ -304,6 +308,7 @@ pub(super) fn parse(load: &mut Vec<ConfigError>, root: &mut Section<'_>) -> Phon
 #[allow(clippy::too_many_lines)]
 fn read(errors: &mut Vec<ConfigError>, s: &mut Section<'_>, out: &mut PhoneSettings) {
     out.enabled = s.bool(errors, "enabled").unwrap_or(false);
+    out.inbound = s.bool(errors, "inbound").unwrap_or(false);
     match s.string(errors, "provider") {
         None | Some("twilio") => {}
         Some("koreaaitel") => out.carrier = Carrier::KoreaAiTel,
@@ -322,6 +327,9 @@ fn read(errors: &mut Vec<ConfigError>, s: &mut Section<'_>, out: &mut PhoneSetti
                 errors.push(s.error(key, "expected an E.164 number such as \"+15551234567\""));
             }
         }
+    }
+    if out.inbound && out.carrier != Carrier::KoreaAiTel {
+        errors.push(s.error("inbound", "incoming calls need provider = \"koreaaitel\""));
     }
     for key in ["twilio_file", "koreaaitel_file", "key_file"] {
         if let Some(file) = s.string(errors, key) {
@@ -533,5 +541,15 @@ mod tests {
             paths,
             ["phone.never_hours[1]", "phone.max_call", "phone.tunnel"]
         );
+    }
+
+    #[test]
+    fn incoming_calls_need_koreaaitel() {
+        let twilio = phone("[phone]\ninbound = true\n");
+        let paths: Vec<&str> = twilio.refused.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(paths, ["phone.inbound"]);
+        let kat = phone("[phone]\nprovider = \"koreaaitel\"\ninbound = true\n");
+        assert!(kat.refused.is_empty(), "{:?}", kat.refused);
+        assert!(kat.settings.inbound);
     }
 }

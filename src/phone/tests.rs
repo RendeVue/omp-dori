@@ -66,6 +66,19 @@ struct Seen {
     /// 한국AI통신: the control connection is open; calls Cataly refused on it.
     control_open: bool,
     rejected: Vec<String>,
+    /// 한국AI통신: calls Cataly placed.
+    creates: usize,
+}
+
+/// How Cataly holds the 한국AI통신 number in a test call.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kat {
+    /// Its own agent connection for the one call it places.
+    PerCall,
+    /// The hub's resident connection, lent to the call it places.
+    Resident,
+    /// The owner called; the hub accepted the call.
+    Incoming,
 }
 
 type Shared = Arc<Mutex<Seen>>;
@@ -292,7 +305,7 @@ async fn twilio(seen: Shared, hang: watch::Sender<bool>) -> Base {
 /// media WebSocket, all on one port. On `POST /calls` the owner "answers": the control connection
 /// names a media URL, and a call to another number comes in meanwhile (Cataly must refuse it).
 #[allow(clippy::too_many_lines)]
-async fn koreaaitel_api(seen: Shared, hang: watch::Sender<bool>) -> Base {
+async fn koreaaitel_api(seen: Shared, hang: watch::Sender<bool>) -> (Base, u16) {
     let tcp = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let port = tcp.local_addr().unwrap().port();
     let hang = Arc::new(hang);
@@ -381,7 +394,11 @@ async fn koreaaitel_api(seen: Shared, hang: watch::Sender<bool>) -> Base {
                         header(&head, "idempotency-key").is_some(),
                         "a repeat cannot place a second call"
                     );
-                    seen.lock().unwrap().status = "ringing".into();
+                    {
+                        let mut s = seen.lock().unwrap();
+                        s.status = "ringing".into();
+                        s.creates += 1;
+                    }
                     respond(&mut conn, 201, &json!({"callId": CALL, "status": "queued"})).await;
                     send(
                         json!({"event": "call.incoming", "callId": "CAother", "from": "01000000199"}),
@@ -421,7 +438,10 @@ async fn koreaaitel_api(seen: Shared, hang: watch::Sender<bool>) -> Base {
             });
         }
     });
-    Base::parse(&format!("http://127.0.0.1:{port}")).unwrap()
+    (
+        Base::parse(&format!("http://127.0.0.1:{port}")).unwrap(),
+        port,
+    )
 }
 
 /// The fake answer model: the last menu word the owner said.
@@ -546,11 +566,21 @@ struct Run {
 }
 
 async fn place(script: Vec<Step>, idle: Duration, cancel_after: Option<Duration>) -> Run {
-    place_with(Carrier::Twilio, script, idle, cancel_after, None).await
+    place_with(
+        Carrier::Twilio,
+        Kat::PerCall,
+        script,
+        idle,
+        cancel_after,
+        None,
+    )
+    .await
 }
 
+#[allow(clippy::too_many_lines)]
 async fn place_with(
     carrier: Carrier,
+    kat: Kat,
     script: Vec<Step>,
     idle: Duration,
     cancel_after: Option<Duration>,
@@ -559,6 +589,7 @@ async fn place_with(
     let dir = crate::sys::fs::tests::scratch("phone-call");
     let seen: Shared = Arc::default();
     let (hang, _) = watch::channel(false);
+    let mut media_port = 0;
     let (line, to, from) = if carrier == Carrier::Twilio {
         let base = twilio(Arc::clone(&seen), hang.clone()).await;
         let creds = twilio::Credentials::new(ACCOUNT, Some(TOKEN), None).unwrap();
@@ -568,7 +599,8 @@ async fn place_with(
             "+15555550111",
         )
     } else {
-        let base = koreaaitel_api(Arc::clone(&seen), hang.clone()).await;
+        let (base, port) = koreaaitel_api(Arc::clone(&seen), hang.clone()).await;
+        media_port = port;
         let creds = koreaaitel::Credentials::new(KAT_ACCOUNT, KAT_KEY).unwrap();
         (
             Line::KoreaAiTel(koreaaitel::KoreaAiTel::new(base, creds)),
@@ -601,6 +633,7 @@ async fn place_with(
             idle_ask: idle,
             idle_end: idle,
             other: other.map(str::to_string),
+            inbound: kat == Kat::Incoming,
         },
         reader: answer::Reader {
             base: api_base,
@@ -608,9 +641,32 @@ async fn place_with(
             model: "gpt-6-luna".into(),
             owner: "Owner".into(),
             other: other.is_some(),
+            inbound: kat == Kat::Incoming,
         },
         why: "test".into(),
+        agent: None,
+        incoming: None,
     };
+    let mut plan = plan;
+    let mut resident = None;
+    match kat {
+        Kat::PerCall => {}
+        Kat::Resident => {
+            let Line::KoreaAiTel(k) = &plan.line else {
+                unreachable!()
+            };
+            let agent = k.agent(&plan.from).await.unwrap();
+            plan.agent = Some(agent.clone());
+            resident = Some(agent);
+        }
+        Kat::Incoming => {
+            seen.lock().unwrap().status = "in-progress".into();
+            plan.incoming = Some(call::Incoming {
+                call: CALL.into(),
+                media_url: format!("ws://127.0.0.1:{media_port}/media/one-time-7f3a"),
+            });
+        }
+    }
     let (stop, cancel) = watch::channel(false);
     if let Some(after) = cancel_after {
         tokio::spawn(async move {
@@ -623,6 +679,13 @@ async fn place_with(
     let outcome = tokio::time::timeout(Duration::from_secs(90), call::run(plan, cancel))
         .await
         .expect("the call ends");
+    if let Some(agent) = resident {
+        assert!(
+            seen.lock().unwrap().control_open,
+            "the resident connection outlives the call"
+        );
+        drop(agent);
+    }
     Run {
         outcome,
         seen,
@@ -775,6 +838,7 @@ async fn a_hub_stop_hangs_up_and_writes_the_result() {
 async fn a_koreaaitel_call_takes_the_number_answers_on_its_media_url_and_lets_go() {
     let run = place_with(
         Carrier::KoreaAiTel,
+        Kat::PerCall,
         vec![
             Step::Say("주인님, Cataly입니다. 저녁은 한식과 양식 중 어떤 걸로 할까요?"),
             Step::Wait(300),
@@ -817,10 +881,77 @@ async fn a_koreaaitel_call_takes_the_number_answers_on_its_media_url_and_lets_go
     );
 }
 
+fn menu_call() -> Vec<Step> {
+    vec![
+        Step::Say("주인님, Cataly입니다. 저녁은 한식과 양식 중 어떤 걸로 할까요?"),
+        Step::Wait(300),
+        Step::Hear("한식"),
+        Step::Say("한식으로 기록했습니다. 더 하실 말씀 있으세요?"),
+        Step::Wait(300),
+        Step::Hear("이제 끊어"),
+        Step::Wait(200),
+        Step::Say("네, 주인님. 끊겠습니다."),
+    ]
+}
+
+#[tokio::test]
+async fn a_call_placed_on_the_hubs_resident_connection_leaves_it_open() {
+    let run = place_with(
+        Carrier::KoreaAiTel,
+        Kat::Resident,
+        menu_call(),
+        Duration::from_mins(2),
+        None,
+        None,
+    )
+    .await;
+    let v = &run.outcome.value;
+    assert_eq!(v["ended_by"], "owner-ended", "{v:#}");
+    assert_eq!(v["answer"], "한식", "{v:#}");
+    let seen = run.seen.lock().unwrap();
+    assert!(seen.hung_up);
+    assert!(
+        seen.rejected.is_empty(),
+        "calls coming in are the hub's to answer, not the call's"
+    );
+    assert!(seen.media_out >= 5, "{} frames", seen.media_out);
+}
+
+#[tokio::test]
+async fn an_incoming_call_from_the_owner_is_answered_on_its_media_url() {
+    let run = place_with(
+        Carrier::KoreaAiTel,
+        Kat::Incoming,
+        vec![
+            Step::Say("네, 주인님. Cataly입니다."),
+            Step::Wait(300),
+            Step::Hear("내일 저녁은 한식으로 예약해 줘"),
+            Step::Say("내일 저녁 한식 예약, 리드에게 전달하겠습니다. 더 하실 말씀 있으세요?"),
+            Step::Wait(300),
+            Step::Hear("끊어"),
+            Step::Wait(200),
+            Step::Say("네, 주인님. 끊겠습니다."),
+        ],
+        Duration::from_mins(2),
+        None,
+        None,
+    )
+    .await;
+    let v = &run.outcome.value;
+    assert_eq!(v["ended_by"], "owner-ended", "{v:#}");
+    assert_eq!(v["answer"], "한식", "{v:#}");
+    assert_eq!(v["call_sid"], CALL, "{v:#}");
+    let seen = run.seen.lock().unwrap();
+    assert_eq!(seen.creates, 0, "an incoming call places no call");
+    assert!(seen.hung_up, "Cataly hangs up when he says so");
+    assert!(seen.media_out >= 5, "{} frames", seen.media_out);
+}
+
 /// A call to someone else: Cataly's own goodbye ends it, and no record holds the full number.
 async fn other_call(script: Vec<Step>) -> Run {
     place_with(
         Carrier::KoreaAiTel,
+        Kat::PerCall,
         script,
         Duration::from_mins(2),
         None,

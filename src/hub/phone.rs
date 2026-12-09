@@ -59,6 +59,10 @@ struct State {
     today: Option<(jiff::civil::Date, u32)>,
     today_others: Option<(jiff::civil::Date, u32)>,
     last: Option<String>,
+    /// 한국AI통신: the number's resident agent connection, when incoming calls are on.
+    agent: Option<koreaaitel::Agent>,
+    /// The resident connection's last problem, for `phone.status`.
+    line_error: Option<String>,
 }
 
 /// The hub's phone state.
@@ -96,6 +100,177 @@ pub(crate) fn decide(settings: &PhoneSettings, at: &jiff::Zoned, urgent: Option<
             next(),
         ),
         Tier::Never => Decision::Wait("the owner never wants calls at this hour".into(), next()),
+    }
+}
+
+/// How long the resident connection waits after a failure, at most; after another program took
+/// the number, it waits this long before trying again.
+const LINE_BACKOFF_MAX: Duration = Duration::from_mins(5);
+
+/// What to do with a call coming in to the number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Answer {
+    /// The owner, and no call is running: Cataly answers.
+    Take,
+    /// Someone else, or a call is running: refused as busy.
+    Refuse,
+}
+
+/// The rule for an incoming call: only the owner's own phone, one call at a time.
+pub(crate) fn answer_for(settings: &PhoneSettings, from: &str, busy: bool) -> Answer {
+    let digits = |n: &str| -> String {
+        koreaaitel::domestic(n)
+            .chars()
+            .filter(char::is_ascii_digit)
+            .collect()
+    };
+    let from = digits(from);
+    let owner = settings.to.as_deref().map(digits);
+    if !busy && !from.is_empty() && owner.as_deref() == Some(from.as_str()) {
+        Answer::Take
+    } else {
+        Answer::Refuse
+    }
+}
+
+/// The settings that want the resident connection: 한국AI통신 with incoming calls on.
+fn wants_line(hub: &Hub) -> Option<PhoneSettings> {
+    hub.config()
+        .phone
+        .on()
+        .filter(|s| s.carrier == Carrier::KoreaAiTel && s.inbound)
+        .cloned()
+}
+
+/// Keeps the number's agent connection while incoming calls are on: answers the owner's calls,
+/// refuses the rest, and lends the connection to Cataly's own calls (so no other connection is
+/// needed). Reconnects with backoff; lets go when the setting turns off.
+async fn line(hub: Arc<Hub>, mut stop: watch::Receiver<bool>) {
+    let mut backoff = Duration::from_secs(5);
+    loop {
+        let wait = match wants_line(&hub) {
+            None => {
+                let mut s = hub.phone.state();
+                s.agent = None;
+                s.line_error = None;
+                Duration::from_secs(30)
+            }
+            Some(settings) => match hold(&hub, &settings, &mut stop).await {
+                Ok(()) => return,
+                Err(why) => {
+                    crate::log::warn("phone line closed", &[("why", &why)]);
+                    let taken = why.contains("another program");
+                    {
+                        let mut s = hub.phone.state();
+                        s.agent = None;
+                        s.line_error = Some(why);
+                    }
+                    let wait = if taken { LINE_BACKOFF_MAX } else { backoff };
+                    backoff = (backoff * 2).min(LINE_BACKOFF_MAX);
+                    wait
+                }
+            },
+        };
+        tokio::select! {
+            _ = stop.changed() => return,
+            () = tokio::time::sleep(wait) => {}
+        }
+    }
+}
+
+/// Holds one agent connection until it closes (`Err` with why), the setting changes (`Err`), or
+/// the hub stops (`Ok`).
+async fn hold(
+    hub: &Arc<Hub>,
+    settings: &PhoneSettings,
+    stop: &mut watch::Receiver<bool>,
+) -> Result<(), String> {
+    let phone::Line::KoreaAiTel(kat) = phone::Line::read(settings, &hub.paths.config_file)? else {
+        return Err("incoming calls need provider = \"koreaaitel\"".into());
+    };
+    let from = settings
+        .from
+        .clone()
+        .ok_or("the 070 number (from) is not set")?;
+    let agent = kat.agent(&from).await?;
+    let mut events = agent.subscribe();
+    {
+        let mut s = hub.phone.state();
+        s.agent = Some(agent.clone());
+        s.line_error = None;
+    }
+    crate::log::info("phone line open", &[("number", &phone::mask(&from))]);
+    loop {
+        tokio::select! {
+            _ = stop.changed() => return Ok(()),
+            () = tokio::time::sleep(Duration::from_secs(30)) => {
+                if wants_line(hub).as_ref() != Some(settings) {
+                    return Err("the phone settings changed".into());
+                }
+            }
+            event = events.recv() => {
+                let v = match event {
+                    Ok(v) => v,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        return Err("the agent connection closed".into());
+                    }
+                };
+                let field = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
+                match field("event").as_str() {
+                    "call.incoming" => incoming(hub, settings, &agent, &field("callId"), &field("from"), &field("mediaUrl")),
+                    "agent.closed" => return Err(field("reason")),
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+/// One incoming call: the owner's is answered and runs as a call; any other is refused.
+fn incoming(
+    hub: &Arc<Hub>,
+    settings: &PhoneSettings,
+    agent: &koreaaitel::Agent,
+    call: &str,
+    from: &str,
+    media_url: &str,
+) {
+    let busy = hub.phone.state().running.is_some();
+    if call.is_empty() || media_url.is_empty() || answer_for(settings, from, busy) == Answer::Refuse
+    {
+        agent.send(serde_json::json!({"event": "call.reject", "callId": call, "reason": "busy"}));
+        crate::log::info(
+            "phone call refused",
+            &[
+                ("from", &phone::mask(from)),
+                ("why", &if busy { "busy" } else { "not the owner" }),
+            ],
+        );
+        return;
+    }
+    agent.send(serde_json::json!({"event": "call.accept", "callId": call}));
+    let config = hub.config();
+    let ask = Ask {
+        question: "The owner called Cataly: take his request.".into(),
+        options: Vec::new(),
+        callee: None,
+        incoming: Some(phone::call::Incoming {
+            call: call.to_string(),
+            media_url: media_url.to_string(),
+        }),
+    };
+    let today = jiff::Zoned::now().with_time_zone(zone(settings)).date();
+    if let Err(e) = start(
+        hub,
+        &config,
+        settings,
+        &new_id(),
+        &ask,
+        "incoming call from the owner",
+        today,
+    ) {
+        crate::log::warn("phone incoming call failed", &[("error", &e)]);
     }
 }
 
@@ -231,6 +406,7 @@ async fn call_other(
         question: purpose.to_string(),
         options: Vec::new(),
         callee: Some(number.clone()),
+        incoming: None,
     };
     let today = jiff::Zoned::now().with_time_zone(zone(settings)).date();
     start(
@@ -311,6 +487,7 @@ impl Phone {
 
     /// The escalation loop: due ones are dropped, moved or called.
     pub(crate) async fn run(hub: Arc<Hub>, mut stop: watch::Receiver<bool>) -> Result<(), String> {
+        tokio::spawn(line(Arc::clone(&hub), stop.clone()));
         loop {
             tokio::select! {
                 _ = stop.changed() => return Ok(()),
@@ -477,7 +654,7 @@ fn start(
 ) -> Result<String, String> {
     let keys = Keys::read(settings, &hub.paths.config_file)?;
     crate::sys::fs::ensure_private_dir(&hub.phone.dir).map_err(|e| e.to_string())?;
-    let plan = phone::plan(
+    let mut plan = phone::plan(
         settings,
         keys,
         config.hub.language,
@@ -486,6 +663,7 @@ fn start(
         ask,
         why,
     )?;
+    plan.agent.clone_from(&hub.phone.state().agent);
     {
         let mut s = hub.phone.state();
         if let Some(r) = &s.running {
@@ -508,7 +686,7 @@ fn start(
         });
     }
     let other = ask.callee.is_some();
-    if !hub.phone.count(settings, today, other) {
+    if ask.incoming.is_none() && !hub.phone.count(settings, today, other) {
         hub.phone.state().running = None;
         return Err(if other {
             format!(
@@ -608,6 +786,21 @@ async fn status(hub: &Hub) -> Result<String, String> {
         mask(&s.to),
         mask(&s.from)
     );
+    if s.carrier == Carrier::KoreaAiTel {
+        let line = {
+            let st = hub.phone.state();
+            match (&st.agent, &st.line_error) {
+                (Some(a), _) if a.is_open() => "line held (answers the owner's calls)".to_string(),
+                (_, Some(e)) => format!("line not held: {e}"),
+                _ => "line not held yet".into(),
+            }
+        };
+        let _ = writeln!(
+            out,
+            "incoming calls: {}",
+            if s.inbound { line } else { "off".into() }
+        );
+    }
     let _ = writeln!(
         out,
         "hours ({}): {}",
@@ -873,6 +1066,14 @@ async fn setup(hub: &Hub, input: &Value) -> Result<String, String> {
             .ok_or("escalate_after: a duration such as 30m, 1h or 0s (at once), at most 24h")?;
         keys.push(("escalate_after", crate::config::file::toml_string(d)));
     }
+    if p::INBOUND.raw(input).is_some() {
+        let on = if p::INBOUND.flag(input) {
+            "true"
+        } else {
+            "false"
+        };
+        keys.push(("inbound", on.to_string()));
+    }
     let explicit = p::ENABLED.raw(input).map(|_| p::ENABLED.flag(input));
     let edited = crate::config::file::edit(&file, "", |text| {
         let mut text = text.to_string();
@@ -951,6 +1152,7 @@ async fn call(hub: &Arc<Hub>, input: &Value) -> Result<String, String> {
         question: p::QUESTION.need(input, 2000, false)?.to_string(),
         options: p::OPTIONS.list(input),
         callee: None,
+        incoming: None,
     };
     if ask.options.len() > 9 {
         return Err("options: at most 9".into());
@@ -1075,6 +1277,23 @@ mod tests {
 
     fn at(text: &str) -> jiff::Zoned {
         text.parse().unwrap()
+    }
+
+    #[test]
+    fn only_the_owners_own_phone_is_answered_and_one_call_at_a_time() {
+        let mut s = PhoneSettings {
+            carrier: Carrier::KoreaAiTel,
+            inbound: true,
+            to: Some("+821000000100".into()),
+            ..PhoneSettings::default()
+        };
+        assert_eq!(answer_for(&s, "01000000100", false), Answer::Take);
+        assert_eq!(answer_for(&s, "+82 10-0000-0100", false), Answer::Take);
+        assert_eq!(answer_for(&s, "01000000100", true), Answer::Refuse);
+        assert_eq!(answer_for(&s, "01000000199", false), Answer::Refuse);
+        assert_eq!(answer_for(&s, "", false), Answer::Refuse);
+        s.to = None;
+        assert_eq!(answer_for(&s, "01000000100", false), Answer::Refuse);
     }
 
     #[test]
@@ -1210,6 +1429,7 @@ mod tests {
                 question: "Ship it?".into(),
                 options: vec!["1 yes".into()],
                 callee: None,
+                incoming: None,
             },
             room: "discord:1".into(),
             asked_ms: 1,

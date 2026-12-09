@@ -58,6 +58,17 @@ pub(crate) struct Plan {
     pub(crate) reader: Reader,
     /// Why the call was placed: `requested`, `escalated` or `urgent: <reason>`.
     pub(crate) why: String,
+    /// 한국AI통신: the hub's resident agent connection, when it holds one.
+    pub(crate) agent: Option<koreaaitel::Agent>,
+    /// An incoming call the hub accepted, instead of a call Cataly places.
+    pub(crate) incoming: Option<Incoming>,
+}
+
+/// An incoming call the hub accepted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Incoming {
+    pub(crate) call: String,
+    pub(crate) media_url: String,
 }
 
 /// The call's end, as the event body and the result file carry it.
@@ -151,17 +162,26 @@ async fn connect(plan: &Plan, token: &str, log: &std::path::Path) -> Result<(Str
             }
         }
         Line::KoreaAiTel(kat) => {
-            let control = kat.listen(&plan.from).await?;
+            let (tx, arrivals) = mpsc::channel(1);
+            if let Some(incoming) = &plan.incoming {
+                // An answered incoming call: its media URL is already known.
+                let relay = tokio::spawn(koreaaitel::answer(
+                    kat.base().clone(),
+                    incoming.media_url.clone(),
+                    tx,
+                ));
+                return Ok((incoming.call.clone(), Way::KoreaAiTel { arrivals, relay }));
+            }
+            // The hub's resident agent connection when it holds one, else one for this call.
+            let (agent, resident) = match plan.agent.as_ref().filter(|a| a.is_open()) {
+                Some(a) => (a.clone(), true),
+                None => (kat.agent(&plan.from).await?, false),
+            };
+            let events = agent.subscribe();
             let sid = kat
                 .create(&plan.to, &plan.from, plan.ring.as_secs(), &plan.id)
                 .await?;
-            let (tx, arrivals) = mpsc::channel(1);
-            let relay = tokio::spawn(koreaaitel::relay(
-                kat.base().clone(),
-                control,
-                sid.clone(),
-                tx,
-            ));
+            let relay = tokio::spawn(koreaaitel::relay(agent, events, sid.clone(), tx, !resident));
             Ok((sid, Way::KoreaAiTel { arrivals, relay }))
         }
     }

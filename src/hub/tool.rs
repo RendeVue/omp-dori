@@ -102,12 +102,12 @@ pub(crate) fn definition(name: &str) -> Value {
     Phone calls (docs/phone.md; see your guidance's Phone calls section): phone.status (setup, \
     hours, conditions, checks, a running call, waiting escalations); phone.setup (message: his message that \
     gave it; any of provider, account_sid, auth_token, account_id, api_key, openai_key, to, from, call_hours, \
-    avoid_hours, never_hours, zone, escalate_after, call_for, skip_for, enabled): saves keys to owner-only files \
+    avoid_hours, never_hours, zone, escalate_after, call_for, skip_for, inbound, enabled): saves keys to owner-only files \
     and the rest to [phone], then checks; phone.call (question, options?, room: where you asked it, urgent? with \
     reason?, message?: only his own message asking for a call now): calls after escalate_after unless he answers \
     in room, within his hours; phone.call with number (someone else, only on his own request: message, question = \
-    his instructions, zone? when abroad); the result comes as [event phone.ended]; phone.cancel (id?): drops a \
-    waiting escalation.",
+    his instructions, zone? when abroad); the result comes as [event phone.ended], also after the owner \
+    called the 070 (inbound); phone.cancel (id?): drops a waiting escalation.",
         "parameters": crate::params::parameters(crate::params::Tool::Lead),
     })
 }

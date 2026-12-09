@@ -10,7 +10,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
@@ -165,7 +165,7 @@ impl KoreaAiTel {
 
     /// Takes the agent connection of `number` (E.164) and says hello; calls from it then reach
     /// Cataly. Refusals name the reason.
-    pub(crate) async fn listen(&self, number: &str) -> Result<http::WebSocket, String> {
+    async fn listen(&self, number: &str) -> Result<http::WebSocket, String> {
         let path = format!(
             "{}/v1/accounts/{}/agent/listen?number={}",
             self.base.path(),
@@ -329,31 +329,113 @@ fn closed(code: Option<u16>) -> String {
     }
 }
 
-/// Watches the control connection for one call: when the owner answers, opens the media stream
-/// and hands it over; refuses calls coming in to the number meanwhile; reports a lost connection
-/// or a call that ended unanswered. Runs until the call ends or the receiver is gone.
-pub(crate) async fn relay(
+/// The number's agent connection: every event fans out to the subscribers, and commands
+/// (`call.accept`, `call.reject`) go out. It closes when the last handle is dropped; its end is
+/// announced to subscribers as an `agent.closed` event with the reason.
+#[derive(Clone)]
+pub(crate) struct Agent {
     api: Base,
-    mut control: http::WebSocket,
+    events: broadcast::Sender<Value>,
+    commands: mpsc::UnboundedSender<Value>,
+}
+
+impl std::fmt::Debug for Agent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Agent")
+            .field("open", &self.is_open())
+            .finish()
+    }
+}
+
+impl Agent {
+    pub(crate) fn subscribe(&self) -> broadcast::Receiver<Value> {
+        self.events.subscribe()
+    }
+
+    pub(crate) fn send(&self, command: Value) {
+        let _ = self.commands.send(command);
+    }
+
+    pub(crate) fn is_open(&self) -> bool {
+        !self.commands.is_closed()
+    }
+
+    pub(crate) fn api(&self) -> &Base {
+        &self.api
+    }
+}
+
+impl KoreaAiTel {
+    /// Takes the agent connection of `number` and keeps it until every handle is dropped.
+    pub(crate) async fn agent(&self, number: &str) -> Result<Agent, String> {
+        let ws = self.listen(number).await?;
+        let (events, _) = broadcast::channel(64);
+        let (commands, rx) = mpsc::unbounded_channel();
+        tokio::spawn(pump(ws, events.clone(), rx));
+        Ok(Agent {
+            api: self.base.clone(),
+            events,
+            commands,
+        })
+    }
+}
+
+/// Moves events from the control socket to the subscribers and commands the other way.
+async fn pump(
+    mut ws: http::WebSocket,
+    events: broadcast::Sender<Value>,
+    mut commands: mpsc::UnboundedReceiver<Value>,
+) {
+    let why = loop {
+        tokio::select! {
+            msg = ws.next() => match msg {
+                None => break closed(None),
+                Some(Ok(Message::Text(t))) => {
+                    let v: Value = serde_json::from_str(t.as_str()).unwrap_or_default();
+                    let _ = events.send(v);
+                }
+                Some(Ok(Message::Close(frame))) => break closed(frame.map(|f| u16::from(f.code))),
+                Some(Ok(_)) => {}
+                Some(Err(e)) => break format!("한국AI통신 control connection: {e}"),
+            },
+            command = commands.recv() => if let Some(v) = command {
+                if let Err(e) = ws.send(Message::text(v.to_string())).await {
+                    break format!("한국AI통신 control connection: {e}");
+                }
+            } else {
+                let _ = ws.close(None).await;
+                break "closed by Cataly".into();
+            },
+        }
+    };
+    let _ = events.send(json!({"event": "agent.closed", "reason": why}));
+}
+
+/// Watches the agent connection for one outbound call: when the owner answers, opens the media
+/// stream and hands it over; when Cataly holds the connection only for this call, refuses calls
+/// coming in meanwhile; reports a lost connection or a call that ended unanswered. Runs until the
+/// call ends or the receiver is gone.
+pub(crate) async fn relay(
+    agent: Agent,
+    mut events: broadcast::Receiver<Value>,
     call: String,
     arrivals: mpsc::Sender<Arrival>,
+    refuse_incoming: bool,
 ) {
     let mut handed = false;
     let why = loop {
-        let text = match control.next().await {
-            None => break closed(None),
-            Some(Ok(Message::Text(t))) => t,
-            Some(Ok(Message::Close(frame))) => break closed(frame.map(|f| u16::from(f.code))),
-            Some(Ok(_)) => continue,
-            Some(Err(e)) => break format!("한국AI통신 control connection: {e}"),
+        let v = match events.recv().await {
+            Ok(v) => v,
+            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(broadcast::error::RecvError::Closed) => break closed(None),
         };
-        let v: Value = serde_json::from_str(text.as_str()).unwrap_or_default();
-        let theirs = v.get("callId").and_then(Value::as_str) == Some(call.as_str());
-        match v.get("event").and_then(Value::as_str).unwrap_or_default() {
+        let field = |k: &str| v.get(k).and_then(Value::as_str);
+        let theirs = field("callId") == Some(call.as_str());
+        match field("event").unwrap_or_default() {
             "call.outbound_ready" if theirs && !handed => {
                 handed = true;
-                let stream = match v.get("mediaUrl").and_then(Value::as_str) {
-                    Some(url) => media(&api, url).await,
+                let stream = match field("mediaUrl") {
+                    Some(url) => media(agent.api(), url).await,
                     None => Err("한국AI통신 sent no media URL".into()),
                 };
                 if arrivals.send(stream).await.is_err() {
@@ -361,26 +443,28 @@ pub(crate) async fn relay(
                 }
             }
             "call.failed" | "call.ended" if theirs => {
-                let status = v
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .or_else(|| v.get("reason").and_then(Value::as_str))
+                let status = field("status")
+                    .or_else(|| field("reason"))
                     .unwrap_or("failed");
                 break format!("the call ended before it was answered ({status})");
             }
-            "call.incoming" => {
-                if let Some(id) = v.get("callId").and_then(Value::as_str) {
-                    let reject = json!({"event": "call.reject", "callId": id, "reason": "busy"});
-                    let _ = control.send(Message::text(reject.to_string())).await;
+            "call.incoming" if refuse_incoming => {
+                if let Some(id) = field("callId") {
+                    agent.send(json!({"event": "call.reject", "callId": id, "reason": "busy"}));
                 }
             }
+            "agent.closed" => break field("reason").unwrap_or("closed").to_string(),
             _ => {}
         }
     };
     if !handed {
         let _ = arrivals.send(Err(why)).await;
     }
-    let _ = control.close(None).await;
+}
+
+/// Opens an answered incoming call's media stream and hands it over.
+pub(crate) async fn answer(api: Base, media_url: String, arrivals: mpsc::Sender<Arrival>) {
+    let _ = arrivals.send(media(&api, &media_url).await).await;
 }
 
 #[cfg(test)]

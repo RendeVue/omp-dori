@@ -46,6 +46,9 @@ pub(crate) struct Ask {
     /// A call to someone other than the owner; then `question` is the owner's instructions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) callee: Option<String>,
+    /// An incoming call from the owner the hub accepted; never saved.
+    #[serde(skip)]
+    pub(crate) incoming: Option<call::Incoming>,
 }
 
 /// A number for records and replies: its last four digits only.
@@ -134,6 +137,7 @@ pub(crate) fn plan(
     };
     let to = ask.callee.clone().unwrap_or(owner_phone);
     let other = ask.callee.is_some().then(|| ask.question.clone());
+    let inbound = ask.incoming.is_some();
     let language = settings.language.unwrap_or(hub_language);
     let owner = owner_name(settings, language);
     Ok(call::Plan {
@@ -163,6 +167,7 @@ pub(crate) fn plan(
             idle_ask: settings.idle_ask,
             idle_end: settings.idle_end,
             other: other.clone(),
+            inbound,
         },
         reader: answer::Reader {
             base: settings.api_base.clone(),
@@ -170,8 +175,11 @@ pub(crate) fn plan(
             model: settings.answer_model.clone(),
             owner,
             other: other.is_some(),
+            inbound,
         },
         why: why.to_string(),
+        agent: None,
+        incoming: ask.incoming.clone(),
     })
 }
 
