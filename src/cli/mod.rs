@@ -837,8 +837,12 @@ fn owner_verbs(p: &Parsed, hub: &mut Client, as_json: bool) -> Option<Result<(),
                             .error
                             .as_deref()
                             .map_or_else(String::new, |e| format!("  error: {e}"));
+                        let lane = pr.lane.as_deref().map_or_else(String::new, |l| {
+                            let thread = pr.thread.as_deref().unwrap_or("its own");
+                            format!("  work session {l}, thread {thread}")
+                        });
                         out::line(&format!(
-                            "{:<32} {:<12} {:<8} since {}{error}",
+                            "{:<32} {:<12} {:<8} since {}{lane}{error}",
                             pr.pr,
                             pr.job,
                             pr.state,

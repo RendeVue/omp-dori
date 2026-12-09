@@ -408,7 +408,10 @@ async fn handle(hub: &Hub, name: &str, raw: Value, caller: &Authority) -> Result
             let p: TargetParams = params(raw)?;
             let target = p.target.unwrap_or_default();
             let pr = if name == method::PR_FOLLOW {
-                hub.jobs.pr_follow(&target, p.job.as_deref()).await?
+                let (lane, thread) = (p.lane.as_deref(), p.thread.as_deref());
+                hub.jobs
+                    .pr_follow(&target, p.job.as_deref(), lane, thread)
+                    .await?
             } else {
                 hub.jobs.pr_unfollow(&target, p.job.as_deref()).await?
             };

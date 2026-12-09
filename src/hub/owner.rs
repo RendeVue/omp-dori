@@ -246,7 +246,13 @@ pub(crate) async fn follow(hub: &Hub, op: &str, input: &Value) -> Result<String,
     } else {
         method::PR_UNFOLLOW
     };
-    let params = json!({ "target": p::PR.need(input, 200, true)?, "job": p::NAME.text(input) });
+    // Unfollowing reads no link: the work session and thread are for following only.
+    let params = json!({
+        "target": p::PR.need(input, 200, true)?,
+        "job": p::NAME.text(input),
+        "lane": p::KEY.text(input),
+        "thread": p::THREAD.text(input),
+    });
     call(hub, verb, params).await
 }
 
