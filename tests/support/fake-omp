@@ -55,6 +55,11 @@
 #                               prompt`, ended the same way;
 #                               with omp-data/limit (a text) a message containing that text ends its
 #                               turn with no answer and a usage-limit error in prompt_result;
+#                               with omp-data/cost-cap (a text) a message containing that text
+#                               reaches the cost cap during its run, as stock OMP 19.4 does: its
+#                               user entry, agent_start, the cost-gate error notice, an answerless
+#                               aborted assistant message, agent_end, the `cost_cap` prompt_result
+#                               and session_settled;
 #                               with omp-data/fallback (a reason) a message containing FALLBACK fails
 #                               on the session's model with that reason and runs on fake/backup, as
 #                               stock OMP 19.4's retry fallback does: the model_change entry, then
@@ -266,6 +271,14 @@ turn() {
     if [ -f "$dir/limit" ] && printf '%s' "$msg" | grep -qF "$(cat "$dir/limit")"; then
         echo '{"type":"agent_end"}'
         printf '{"type":"prompt_result","id":"%s","agentInvoked":true,"status":"error","error":{"message":"You have hit your usage limit","retryable":false},"sessionSettled":true}\n' "$2"
+        echo '{"type":"session_settled"}'
+        return
+    fi
+    if [ -f "$dir/cost-cap" ] && printf '%s' "$msg" | grep -qF "$(cat "$dir/cost-cap")"; then
+        echo '{"type":"notice","level":"error","source":"cost-gate","message":"Cost cap reached: this session spent $0.10 of its $0.10 cap (--max-cost / session.maxCost), so the next model request was not sent."}'
+        echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":""}],"stopReason":"aborted","errorMessage":"stopped at the cap"}}'
+        echo '{"type":"agent_end","messages":[]}'
+        printf '{"type":"prompt_result","id":"%s","agentInvoked":true,"status":"error","error":{"message":"Cost cap reached at $0.10","retryable":false,"code":"cost_cap"},"sessionSettled":true}\n' "$2"
         echo '{"type":"session_settled"}'
         return
     fi

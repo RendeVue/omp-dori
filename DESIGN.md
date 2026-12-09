@@ -642,7 +642,20 @@ not establish a hard no-spend guarantee:
   no code path that picks another provider, account or model. Only `model.set` on the owner's word changes
   the requested model, as the owner names it.
 - A fallback to a metered (API-key) model bills per token. An owner-set OMP cost limit is a
-  session backstop, not a provider billing firewall.
+  session backstop, not a provider billing firewall. OMP's limits reach every hosted session,
+  Cataly's long-lived chat included, from its settings or from `[sessions] extra_flags`: only the
+  cost cap (`session.maxCost`, `--max-cost`) stops model requests; the cost warning
+  (`session.warnCost`, `--warn-cost`) only warns; `--max-time` is a time limit after which OMP
+  runs no more model turns while the process stays up. `cataly config check` says so for those flags, found by name only (OMP refuses an invalid value at start). A
+  refusal at the cost cap (a prompt's `error.code: "cost_cap"`, or OMP's `notice` with
+  `source: "cost-gate"` and `level: "error"`, which also comes in a goal's own turns) is no usage
+  limit: it does not quota-block. The session tells it once until an assistant answer after it
+  shows requests going out again (`stopReason` `stop`, `toolUse` or `length`), or the session
+  starts again. A completed prompt does not re-arm it: a local slash command completes with no
+  model call, and OMP's late result of a turn answered before the cap can follow the cap's notice.
+  For Cataly's chat, which cannot answer then, it goes to the owner directly
+  (`session.cost_capped`, the home room like the other owner notices); for a work session, as an
+  urgent alert in its thread. Tern sessions show the cap in their terminal only.
 - Quota exhausted for good (a turn ends with a usage-limit error in `prompt_result`, meaning the chain is
   exhausted or absent) marks the session quota-blocked: no nudges, reminders or deliveries other than owner
   requests; Cataly is told once (OPC-58, OPC-64). A completed turn ends the block. Cataly's block

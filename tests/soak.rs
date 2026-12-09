@@ -6,7 +6,9 @@
 //! `CATALY_SOAK_ITER` sets the iterations (default 2000). For bisection, `CATALY_SOAK_SKIP` leaves
 //! parts out (comma list of `discord`, `send`, `restarts`, `lanes`, `jobs`, `reconnects`), and the
 //! allocator's `MALLOC_*` and `GLIBC_TUNABLES` variables and `LD_PRELOAD` (a heap sampler, see
-//! `docs/measurements.md`) are passed to the hub.
+//! `docs/measurements.md`) are passed to the hub. `CATALY_SOAK_ANON_KIB` fails the run when the
+//! anonymous memory's slope after the warm-up (KiB per 1000 iterations) is above it; unset, the
+//! slope is only reported.
 
 #![allow(
     clippy::unwrap_used,
@@ -133,6 +135,30 @@ fn assert_counts_level(samples: &[Sample]) {
         last.tasks <= warm.tasks + 16,
         "tasks grew: {warm:?} -> {last:?}"
     );
+}
+
+/// With a budget, the anonymous memory's slope after the warm-up may not pass it: memory every
+/// iteration keeps is retained, not a cache filling.
+fn assert_anon_budget(samples: &[Sample], budget: Option<f64>) {
+    let Some(budget) = budget else {
+        return;
+    };
+    let anon = slope(samples, |s| s.anon_kib);
+    assert!(
+        anon <= budget,
+        "anonymous memory rose {anon:.1} KiB per 1000 iterations after the warm-up, over the \
+         budget of {budget:.0} KiB (CATALY_SOAK_ANON_KIB)"
+    );
+}
+
+/// `CATALY_SOAK_ANON_KIB`, read before the run: unset is no budget; anything but a finite number
+/// above zero fails at once, so a typo neither costs a whole run nor passes every slope.
+fn anon_budget() -> Option<f64> {
+    let raw = std::env::var("CATALY_SOAK_ANON_KIB").ok()?;
+    match raw.trim().parse::<f64>() {
+        Ok(budget) if budget.is_finite() && budget > 0.0 => Some(budget),
+        _ => panic!("CATALY_SOAK_ANON_KIB must be a finite number of KiB above zero, not {raw:?}"),
+    }
 }
 
 fn iterations() -> usize {
@@ -348,6 +374,7 @@ fn lane_cycle(hub: &TestHub, key: &str) {
 #[test]
 #[ignore = "soak; run with --release --ignored --nocapture"]
 fn hub_soak() {
+    let budget = anon_budget();
     let total = iterations();
     let every = (total / 40).max(1);
     let fake = FakeDiscord::start();
@@ -447,5 +474,6 @@ fn hub_soak() {
         hub.json(&["status", "stats", "--json"])["retained"]
     );
     assert_counts_level(&samples);
+    assert_anon_budget(&samples, budget);
     assert!(hub.stop().success());
 }
