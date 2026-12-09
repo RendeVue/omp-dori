@@ -28,6 +28,8 @@
 
 ### Changes
 
+- Discord intake stops and reports a history page whose messages are out of order instead
+  of retrying the same protocol fault indefinitely.
 - A new Cataly chat session without `[cataly] cwd` works in its own folder, `~/cataly-lead`
   (made owner-only the first time), instead of your home folder, so its files, and what keys on
   the working folder (project rules, memory tools), no longer mix with everything else started
