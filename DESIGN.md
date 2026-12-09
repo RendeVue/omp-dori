@@ -405,6 +405,28 @@ tool queue and status-read rules, and whose tokens are priced at `backend_prices
 a failure to say, goes back as commentary for that delegation; nothing Responses-only is sent to
 GPT-Live. CI tests it against the fake realtime server's client mode.
 
+### 5.3 Phone calls
+
+Phone calls (`src/phone/`, settings in `src/config/phone.rs`, operations in `src/hub/phone.rs`) are Rust
+only and need no resident process. Nothing runs between calls: no listener, no tunnel, no timer apart from the
+pending escalations the hub already holds. With Twilio, a call starts a listener on `127.0.0.1` (random port) and a
+`cloudflared` quick tunnel, and stops both when it ends; Twilio is asked for the call with inline TwiML that
+connects a media stream to the tunnel. With 한국AI통신 (`provider = "koreaaitel"`) nothing is reachable from
+outside: Cataly opens the number's agent control WebSocket, places the call through the API without a URL, and
+opens the one-time media WebSocket the control connection announces (`call.outbound_ready`). That carrier has no
+call time limit, so Cataly ends the call at `max_call`. The call's state is polled every 3 seconds, so no webhook and no
+public address are kept. Phone audio (G.711 μ-law, 8 kHz) goes unchanged to GPT-Live, with `store: false`.
+
+Every call writes records in the state folder (an append-only line log, a live file replaced atomically and a
+result), and any ending, including an error or a hub stop, still writes the result. The answer is re-read by a
+Responses model while the call runs and once at the end; an empty reading never replaces a known answer. The
+owner's hours (call, avoid, never), the one-call-at-a-time rule, the daily cap and the cancelling of a
+pending escalation by any owner message in its room are checked in code when a call is asked for, not left to
+the model. The result reaches Cataly as an `[event phone.ended]`.
+A call to someone other than the owner needs the owner's own message and a confirmed number; the hub refuses the
+owner's and the carrier's numbers, enforces the callee's quiet hours, its own call limit and a separate daily
+cap, and writes only the last four digits of the number to records.
+
 ## 6. Job engine
 
 ### 6.1 One table, one stream

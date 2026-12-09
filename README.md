@@ -55,6 +55,31 @@
 - **Finished means checked.** Work in its own session reports back with the checks
   Cataly ran and anything that could not be checked.
 
+## Phone calls
+
+When a blocking question goes unanswered, Cataly can phone you. It asks in your chat first and calls
+only after a wait you choose (30 minutes by default; `0s` calls at once), and a reply in that room
+cancels the call. It calls for a question whose missing answer stops work, such as approving a
+release right before it ships or confirming a payment. It never calls for progress reports,
+completion notices or news.
+
+- Calls go through your own Twilio account (or 한국AI통신 with a Korean 070 number, the choice for
+  Korea) and OpenAI's GPT-Live. You choose the call hours; there
+  are times it will not call and times it calls only if it is truly urgent.
+- Nothing runs between calls. With Twilio, each call starts a local listener and a
+  `cloudflared` quick tunnel and stops both when it ends; 한국AI통신 needs neither, as every
+  connection goes out from your machine.
+- Cataly never hangs up first. You say when to end, or you hang up.
+- On your request it can also call someone else for an errand, always saying it is your AI assistant,
+  within quiet hours, a short time limit and a daily cap. It never does so on its own.
+- Records stay on your machine, 30 days by default. Audio is not recorded.
+- It is off by default. Say "set up phone calls" to Cataly and it asks for the hours, the keys and
+  your number; it can also set up the accounts in your browser, and asks before every step that
+  costs money.
+
+Calls cost money on both providers. See [phone calls](docs/phone.md) for setup, prices, privacy and
+how to undo it.
+
 ## How it works
 
 <picture>

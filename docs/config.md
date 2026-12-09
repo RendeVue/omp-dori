@@ -94,6 +94,9 @@ trimmed, must not be empty). Default locations, next to the config file:
 | Telegram bot token | `secrets/telegram-token` | `[telegram] token_file` |
 | Slack tokens, one per line: `app=xapp-…` and `api=xoxb-…` | `secrets/slack-tokens` | `[slack] token_file` |
 | Voice provider key | `secrets/voice-key` | `[voice] key_file` |
+| Twilio account, lines `account_sid=AC…` and `auth_token=…` | `secrets/twilio` | `[phone] twilio_file` |
+| 한국AI통신 account, lines `account_id=…` and `api_key=…` | `secrets/koreaaitel` | `[phone] koreaaitel_file` |
+| Phone-call OpenAI key | `secrets/phone-key` | `[phone] key_file` |
 
 Every `token_file` / `key_file` value must be an absolute path. A token file that is missing, empty,
 owned by someone else or readable by others is refused, and the error names only the path.
@@ -656,6 +659,72 @@ search_price = 0.014
 
 No longer used: `[transcribe]` and the `cataly transcribe` command are removed. The section is
 accepted and ignored, `cataly config check` warns once, and it can be deleted.
+
+## `[phone]`
+
+`[phone]` lets Cataly phone you through Twilio or 한국AI통신 and OpenAI's GPT-Live when a blocking question goes
+unanswered. It is off unless `enabled = true`. The guide is [phone.md](phone.md); the usual way to
+fill this section is to tell Cataly "set up phone calls", which writes it with the `phone.setup`
+operation and saves the keys into their files.
+
+Nothing runs between calls. With Twilio, each call opens a listener on `127.0.0.1` and a `cloudflared` quick
+tunnel, and closes both when it ends. With 한국AI통신 there is no listener and no tunnel: every
+connection goes out from your machine. When enabled, `to`, `from` and `call_hours` are required.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `enabled` | `false` | Turns phone calls on. |
+| `provider` | `"twilio"` | The carrier: `"twilio"` or `"koreaaitel"` (한국AI통신, Korean 070 numbers). |
+| `to` | none | Your phone number in E.164 form (`+15555550100`). Required when enabled. |
+| `from` | none | The carrier number that calls you (the Twilio number or the 070 number), E.164. Required when enabled. |
+| `call_hours` | none | Windows when Cataly may call, e.g. `["mon-fri 09:00-21:00", "sat,sun 10:00-20:00"]`. Required when enabled. |
+| `avoid_hours` | `[]` | Windows to avoid: only a truly urgent call, with its reason recorded. |
+| `never_hours` | `[]` | Windows when Cataly never calls. An escalation waits for the next call time. |
+| `zone` | system zone | IANA zone of the windows. |
+| `escalate_after` | `"30m"` | How long a blocking question waits in the channel before the call, 0 to 24 hours. `"0s"` calls at once. |
+| `call_for` | `[]` | Your own lines about when to call (at most 20 lines of 1 to 300 characters). |
+| `skip_for` | `[]` | Your own lines about what never makes a call (same limits). |
+| `max_call` | `"30m"` | Longest call, 1 minute to 4 hours. |
+| `ring` | `"30s"` | How long it rings before counting as no answer, 10 seconds to 2 minutes. |
+| `idle_ask` | `"2m"` | Silence before Cataly asks once whether to hang up, 10 seconds to 30 minutes. |
+| `idle_end` | `"1m"` | Further silence after that before the call ends, 10 seconds to 30 minutes. |
+| `daily_calls` | `6` | Calls per local day, 0 to 100. `0` means no cap. |
+| `others_quiet_hours` | `["daily 21:00-09:00"]` | Windows when Cataly does not call other people, in the callee's zone. No override. |
+| `others_max_call` | `"3m"` | Longest call to someone else, 1 to 10 minutes. |
+| `others_daily_calls` | `5` | Calls to other people per local day, 0 to 20, apart from `daily_calls`. `0` turns them off. |
+| `keep_days` | `30` | Days call records are kept, 0 to 3650. `0` removes each once Cataly has the event. |
+| `speech_model` | `"gpt-live-1.1"` | The speech model. |
+| `voice` | `"marin"` | The voice. |
+| `answer_model` | `"gpt-6-luna"` | The Responses model that reads your answer from the conversation. |
+| `name` | by `[hub]` language | How Cataly addresses you on the phone (1 to 40 characters, one line). |
+| `language` | `[hub]` language | `"ko"` or `"en"`. |
+| `cloudflared` | `"cloudflared"` | Program name or path. Twilio only. |
+| `twilio_file` | `secrets/twilio` | Absolute path. Lines `account_sid=AC…` and `auth_token=…` (or `account_sid`, `api_key=SK…` and `api_secret=…`). |
+| `koreaaitel_file` | `secrets/koreaaitel` | Absolute path. Lines `account_id=…` and `api_key=…`. |
+| `key_file` | `secrets/phone-key` | Absolute path. The OpenAI API key. |
+| `api_base` | `"https://api.openai.com"` | OpenAI's address. |
+| `twilio_api_base`, `koreaaitel_api_base`, `tunnel` | none | Overrides for tests, which use a loopback address. `tunnel` applies to Twilio only. |
+
+Window syntax is `<days> HH:MM-HH:MM`. Days are `mon` to `sun`, ranges such as `mon-fri`, lists
+such as `sat,sun`, `daily`, `*`, `weekdays` or `weekends`; with no days the window is daily. An end
+earlier than the start runs past midnight and belongs to the start day. `24:00` is allowed as an
+end. `never_hours` beats `avoid_hours`, which beats `call_hours`; any time outside every call
+window counts as avoid.
+
+```toml
+[phone]
+enabled = true
+to = "+15555550100"
+from = "+15555550101"
+call_hours = ["mon-fri 09:00-21:00", "sat,sun 10:00-20:00"]
+never_hours = ["daily 23:00-07:00"]
+zone = "America/New_York"
+escalate_after = "1h"
+```
+
+Calls to someone else happen only on your request (see [phone.md](phone.md#calling-someone-else-for-you)); the records keep only the last four digits of their number.
+
+Records are written under the state folder in `phone/` and removed after `keep_days`.
 
 ## `[work]`
 

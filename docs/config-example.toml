@@ -36,6 +36,23 @@ owner = "100000000000000002"            # your user ID
 channels = ["100000000000000003"]       # watched channels; the only one is also Cataly's home
 remote_approvals = false
 
+# Phone calls: Cataly phones you when a blocking question goes unanswered (docs/phone.md).
+# The keys are in secrets/twilio and secrets/phone-key, next to this file. Numbers are examples.
+[phone]
+enabled = false
+provider = "twilio"                     # or "koreaaitel" (070 number, secrets/koreaaitel)
+to = "+15555550100"                     # your phone, E.164
+from = "+15555550101"                   # your Twilio number
+call_hours = ["mon-fri 09:00-21:00", "sat,sun 10:00-20:00"]
+avoid_hours = ["mon-fri 08:00-09:00"]   # only a truly urgent call, with its reason recorded
+never_hours = ["daily 23:00-07:00"]     # never; an escalation waits for the next call time
+zone = "America/New_York"
+escalate_after = "30m"                  # "0s" calls at once
+# Calls to someone else, only on your request (defaults shown):
+# others_quiet_hours = ["daily 21:00-09:00"]
+# others_max_call = "3m"
+# others_daily_calls = 5
+
 # Defaults for work sessions.
 [work]
 model = "anthropic/claude-sonnet-4-5"

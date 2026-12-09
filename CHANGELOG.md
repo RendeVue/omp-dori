@@ -28,6 +28,22 @@
 
 ### Changes
 
+- Phone calls. Cataly can phone you through your own Twilio account, or 한국AI통신 (a Korean 070 number, `provider = "koreaaitel"`), and OpenAI's GPT-Live when a
+  question that stops work goes unanswered, and talk it through. It asks in the channel first and
+  calls after `escalate_after` (30 minutes by default); a reply in that room cancels the call. You
+  set call hours in three tiers (call, avoid, never) and can edit when it calls with `call_for` and
+  `skip_for`. Say "set up phone calls" to Cataly: it asks for the hours and conditions, saves the
+  keys into owner-only files, and offers a test call. It can also set up the accounts in your
+  browser, asking before every step that costs money. It is off by default (`[phone]`,
+  `enabled = false`); see `docs/phone.md`. Nothing runs between calls: with Twilio each call starts a
+  local listener and a `cloudflared` quick tunnel and stops both at the end; with 한국AI통신 every
+  connection goes out from your machine, with no tunnel and no `cloudflared`. On your request it can also call someone else for an errand (`phone.call` with a number): it
+  confirms the number and purpose with you first, says it is your AI assistant, keeps to the
+  callee's quiet hours (`others_quiet_hours`), a short limit (`others_max_call`) and a daily cap
+  (`others_daily_calls`), and keeps only the last four digits of the number. Records are kept in the state
+  folder for `keep_days` (30), audio is not recorded, and Cataly never hangs up first. New
+  operations: `phone.status`, `phone.setup`, `phone.call` and `phone.cancel`.
+
 - Cataly answers questions about itself from the reference of the version that runs: its
   guidance tells it to read `docs/config.md` at the running version's tag instead of answering
   from memory. A work session's proof names what it did not check, in its `evidence`, so you see
