@@ -68,6 +68,18 @@ Korea's 정보통신망법 limits advertising calls, including at night). Cataly
 your personal errands, never bulk or sales calls. You are responsible for following the rules where the
 person lives. This is not legal advice.
 
+## Calling Cataly
+
+With 한국AI통신 and `inbound = true`, the hub keeps the 070's agent connection and answers when you
+call that number from your own phone (`to`). Cataly says "Yes, … This is Cataly." ("네, …. Cataly입니다."),
+listens, repeats your request back, and passes it to itself after the call as an `[event phone.ended]`
+whose `answer` is your request. It ends only when you say so or hang up, as on its own calls. A call
+from any other number, or while another call runs, is refused as busy. These calls do not count
+toward `daily_calls`. `phone.status` shows whether the line is held. Twilio does not answer calls yet.
+
+Only one program can hold the 070's agent connection: turn `inbound` on only when no other
+voice-agent program uses that number.
+
 ## Choosing a carrier
 
 `[phone] provider` picks who places the call:
@@ -299,7 +311,7 @@ Save the number in your contacts so you recognise it.
 
 ## Turning it off and undoing it
 
-1. Set `enabled = false` in `[phone]`. Nothing runs between calls, so nothing else needs stopping.
+1. Set `enabled = false` in `[phone]`. The hub lets go of the 070's line within a minute; nothing else needs stopping.
 2. Delete `secrets/twilio` or `secrets/koreaaitel`, and `secrets/phone-key`, and the `phone/` records if you want them gone.
 3. Release the Twilio number, or cancel the 한국AI통신 plan and number, so it stops billing.
 4. Revoke the Twilio token or API key, or the 한국AI통신 API key, and the OpenAI key.

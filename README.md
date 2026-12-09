@@ -66,9 +66,9 @@ completion notices or news.
 - Calls go through your own Twilio account (or 한국AI통신 with a Korean 070 number, the choice for
   Korea) and OpenAI's GPT-Live. You choose the call hours; there
   are times it will not call and times it calls only if it is truly urgent.
-- Nothing runs between calls. With Twilio, each call starts a local listener and a
-  `cloudflared` quick tunnel and stops both when it ends; 한국AI통신 needs neither, as every
-  connection goes out from your machine.
+- With Twilio nothing runs between calls: each call starts a local listener and a `cloudflared`
+  quick tunnel and stops both when it ends. 한국AI통신 needs neither, as every connection goes out
+  from your machine; with `inbound = true` Cataly keeps the 070's line and answers when you call it.
 - Cataly never hangs up first. You say when to end, or you hang up.
 - On your request it can also call someone else for an errand, always saying it is your AI assistant,
   within quiet hours, a short time limit and a daily cap. It never does so on its own.

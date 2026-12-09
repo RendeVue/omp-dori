@@ -35,7 +35,8 @@
   `skip_for`. Say "set up phone calls" to Cataly: it asks for the hours and conditions, saves the
   keys into owner-only files, and offers a test call. It can also set up the accounts in your
   browser, asking before every step that costs money. It is off by default (`[phone]`,
-  `enabled = false`); see `docs/phone.md`. Nothing runs between calls: with Twilio each call starts a
+  `enabled = false`); see `docs/phone.md`. With 한국AI통신 and `inbound = true` it also answers
+  when you call the 070 from your own phone, takes your request and refuses other callers. Otherwise nothing runs between calls: with Twilio each call starts a
   local listener and a `cloudflared` quick tunnel and stops both at the end; with 한국AI통신 every
   connection goes out from your machine, with no tunnel and no `cloudflared`. On your request it can also call someone else for an errand (`phone.call` with a number): it
   confirms the number and purpose with you first, says it is your AI assistant, keeps to the

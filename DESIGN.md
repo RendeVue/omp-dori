@@ -408,7 +408,7 @@ GPT-Live. CI tests it against the fake realtime server's client mode.
 ### 5.3 Phone calls
 
 Phone calls (`src/phone/`, settings in `src/config/phone.rs`, operations in `src/hub/phone.rs`) are Rust
-only and need no resident process. Nothing runs between calls: no listener, no tunnel, no timer apart from the
+only and need no resident process unless 한국AI통신 incoming calls are on (below). Otherwise nothing runs between calls: no listener, no tunnel, no timer apart from the
 pending escalations the hub already holds. With Twilio, a call starts a listener on `127.0.0.1` (random port) and a
 `cloudflared` quick tunnel, and stops both when it ends; Twilio is asked for the call with inline TwiML that
 connects a media stream to the tunnel. With 한국AI통신 (`provider = "koreaaitel"`) nothing is reachable from
@@ -423,6 +423,9 @@ Responses model while the call runs and once at the end; an empty reading never 
 owner's hours (call, avoid, never), the one-call-at-a-time rule, the daily cap and the cancelling of a
 pending escalation by any owner message in its room are checked in code when a call is asked for, not left to
 the model. The result reaches Cataly as an `[event phone.ended]`.
+With 한국AI통신 and `inbound` on, one hub task keeps the number's agent connection (reconnecting with backoff, and
+waiting 5 minutes when another program took it), answers only calls from the owner's own phone while no call runs,
+refuses the rest as busy, and lends the same connection to Cataly's own calls; the carrier allows one per number.
 A call to someone other than the owner needs the owner's own message and a confirmed number; the hub refuses the
 owner's and the carrier's numbers, enforces the callee's quiet hours, its own call limit and a separate daily
 cap, and writes only the last four digits of the number to records.
