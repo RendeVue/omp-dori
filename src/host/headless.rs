@@ -72,7 +72,11 @@ const HANDLED_EVENTS: &[&str] = &[
     "retry_fallback_applied",
     "model_changed",
     "rpc_frame_error",
+    "notice",
 ];
+/// The `source` of OMP's cost-gate notices: `level: "error"` when it refused a request at the cost
+/// cap, `level: "warning"` when spending passed the warning threshold (which refuses nothing).
+const COST_GATE: &str = "cost-gate";
 /// Numbered events kept per session (HOST req. 76).
 const EVENT_KEEP: usize = 256;
 /// Event page size on demand (HOST req. 76).
@@ -536,6 +540,8 @@ struct State {
     interrupted: bool,
     transcript_seen: bool,
     quota_blocked: Option<String>,
+    /// OMP refused a request at the cost cap and it was told, until a model answer comes after it.
+    cost_capped: bool,
     spend_offers: VecDeque<i64>,
     cancelled_offers: VecDeque<String>,
     /// The fallback OMP moved to and the hub reported, until the requested model is back.
@@ -605,7 +611,9 @@ impl State {
         self.latest
             .as_ref()
             .filter(|_| self.idle())
-            .ok_or_else(|| "the session is not idle".into())
+            .ok_or_else(|| {
+                "the session is not idle; retry the model change when the current turn and queued work have finished".into()
+            })
     }
 }
 
@@ -745,14 +753,16 @@ fn cut(text: &str) -> (String, bool) {
 /// How OMP and providers word a usage limit.
 const USAGE_LIMIT: [&str; 4] = ["usage limit", "quota", "limit reached", "limit exceeded"];
 
+/// OMP's cost cap (`session.maxCost`): not a usage limit, and no fallback model lifts it.
+fn is_cost_cap(error: &Value) -> bool {
+    error.get("code").and_then(Value::as_str) == Some("cost_cap")
+}
+
 fn is_usage_limit(error: &Value) -> bool {
     let code = error
         .get("code")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    if code == "cost_cap" {
-        return false;
-    }
     let message = error
         .get("message")
         .and_then(Value::as_str)
@@ -1808,6 +1818,7 @@ impl Inner {
                 drop(st);
                 self.queue_readback();
             }
+            "notice" => self.on_notice(frame),
             "rpc_frame_error" => {
                 self.fault("OMP lost a frame (rpc_frame_error); trust in the stream ended");
             }
@@ -1828,6 +1839,15 @@ impl Inner {
             .unwrap_or_default();
         if role != "assistant" && role != "user" {
             return;
+        }
+        // A model answer proves requests go out again: the cost cap, if any, was raised.
+        let answered = role == "assistant"
+            && matches!(
+                message.get("stopReason").and_then(Value::as_str),
+                Some("stop" | "toolUse" | "length")
+            );
+        if answered {
+            self.lock().cost_capped = false;
         }
         let Some(text) = dialogs::message_text(message).filter(|t| !t.trim().is_empty()) else {
             return;
@@ -1924,6 +1944,28 @@ impl Inner {
         }
     }
 
+    /// OMP's cost gate refused a request, in a prompt's turn or a goal's own turn (which answers
+    /// no prompt). Its warnings and every other notice are not a cap.
+    fn on_notice(&self, frame: &Value) {
+        if frame.get("source").and_then(Value::as_str) == Some(COST_GATE)
+            && frame.get("level").and_then(Value::as_str) == Some("error")
+        {
+            let message = frame.get("message").and_then(Value::as_str);
+            self.cost_capped(&mut self.lock(), message);
+        }
+    }
+
+    /// OMP refused a request at the cost cap. Every later one is refused too until the cap is
+    /// raised, so it is told once, until a model answer after it shows requests going out again
+    /// or the session restarts.
+    fn cost_capped(&self, st: &mut State, message: Option<&str>) {
+        if !st.cost_capped {
+            st.cost_capped = true;
+            let message = message.unwrap_or("cost cap reached").to_string();
+            self.emit(st, SessionEvent::CostCapped { message });
+        }
+    }
+
     fn on_prompt_result(self: &Arc<Self>, frame: &Value) {
         let status = frame
             .get("status")
@@ -1937,7 +1979,9 @@ impl Inner {
             .map(str::to_string);
         let mut st = self.lock();
         st.fresh = false;
-        if status == "error" && error.is_some_and(is_usage_limit) {
+        if status == "error" && error.is_some_and(is_cost_cap) {
+            self.cost_capped(&mut st, message.as_deref());
+        } else if status == "error" && error.is_some_and(is_usage_limit) {
             let text = message
                 .clone()
                 .unwrap_or_else(|| "usage limit reached".into());
@@ -1946,6 +1990,8 @@ impl Inner {
                 self.emit(&mut st, SessionEvent::QuotaBlocked { message: text });
             }
         } else if status == "completed" {
+            // Not the cost cap's end: a prompt answered locally (a slash command) or a late result
+            // of a turn answered before the cap completes too. Only a model answer re-arms it.
             st.quota_blocked = None;
         }
         self.emit(
@@ -2783,6 +2829,147 @@ mod tests {
         }
         assert_eq!(offers, 3);
         assert!(snapshot.dialogs.is_empty(), "offers never stay pending");
+    }
+
+    /// A prompt OMP refuses at the session's cost cap is told once, not once per refused prompt; it
+    /// is no usage-limit block. A completed prompt does not re-arm it: a slash command answered
+    /// locally completes with no model call, and OMP's late `completed` for a turn answered before
+    /// the cap (its answer, then the next goal turn's refusal, then that result) comes after the
+    /// cap was told. Only a model answer after the notice does.
+    #[tokio::test]
+    async fn a_cost_cap_is_told_once_until_a_model_answers_after_it() {
+        let fake = Fake::start();
+        let session = started(&fake).await;
+        let mut events = session.subscribe();
+        let capped = json!({"type": "prompt_result", "id": "c", "agentInvoked": true, "status": "error",
+            "error": {"message": "Session cost limit reached ($5.00)", "retryable": false, "code": "cost_cap"},
+            "sessionSettled": true});
+        let local = json!({"type": "prompt_result", "id": "u", "agentInvoked": false,
+            "status": "completed", "sessionSettled": true});
+        let late = json!({"type": "prompt_result", "id": "p", "agentInvoked": true,
+            "status": "completed", "sessionSettled": false});
+        let answer = json!({"type": "message_end", "message": {"role": "assistant",
+            "stopReason": "stop", "content": [{"type": "text", "text": "the answer"}]}});
+        let refused = json!({"type": "notice", "level": "error", "source": "cost-gate",
+            "message": "Cost cap reached: spent $5.00 of its $5.00 cap"});
+        for frame in [
+            capped.clone(),
+            capped.clone(),
+            local,
+            capped.clone(),
+            answer,
+            refused,
+            late,
+            capped,
+        ] {
+            fake.push(frame);
+        }
+        let mut seen = Vec::new();
+        while seen
+            .iter()
+            .filter(|e| matches!(e, SessionEvent::Settled { .. }))
+            .count()
+            < 6
+        {
+            let (_, event) = tokio::time::timeout(Duration::from_secs(3), events.recv())
+                .await
+                .expect("the six results never settled")
+                .unwrap();
+            if matches!(
+                event,
+                SessionEvent::Settled { .. }
+                    | SessionEvent::CostCapped { .. }
+                    | SessionEvent::QuotaBlocked { .. }
+            ) {
+                seen.push(event);
+            }
+        }
+        let told: Vec<&str> = seen
+            .iter()
+            .map(|e| match e {
+                SessionEvent::CostCapped { .. } => "capped",
+                SessionEvent::Settled { status, .. } => status.as_str(),
+                _ => "quota",
+            })
+            .collect();
+        assert_eq!(
+            told,
+            [
+                "capped",
+                "error",
+                "error",
+                "completed",
+                "error",
+                "capped",
+                "completed",
+                "error"
+            ],
+            "{seen:?}"
+        );
+        assert!(
+            matches!(&seen[0], SessionEvent::CostCapped { message } if message.contains("cost limit"))
+        );
+        assert_eq!(session.snapshot().quota_blocked, None);
+    }
+
+    /// A goal's own turns answer no prompt, so OMP's cost-gate error notice tells the cap there:
+    /// once, not for a cost warning or another error notice, and again only after a model answer
+    /// showed requests going out (a stop before the model call is no answer).
+    #[tokio::test]
+    async fn a_cost_gate_notice_in_a_goal_turn_is_told_once_until_a_model_answers() {
+        let fake = Fake::start();
+        let session = started(&fake).await;
+        let mut events = session.subscribe();
+        let notice = |level: &str, source: &str, message: &str| json!({"type": "notice", "level": level, "source": source, "message": message});
+        let refused = notice(
+            "error",
+            "cost-gate",
+            "Cost cap reached: spent $1.00 of its $1.00 cap",
+        );
+        let assistant = |stop: &str, text: &str| {
+            json!({"type": "message_end", "message": {"role": "assistant", "stopReason": stop,
+                "content": [{"type": "text", "text": text}]}})
+        };
+        let end = json!({"type": "agent_end", "messages": []});
+        for frame in [
+            json!({"type": "agent_start"}),
+            notice(
+                "warning",
+                "cost-gate",
+                "Cost warning: past its $0.50 warning threshold",
+            ),
+            notice("error", "session-persistence", "could not save"),
+            refused.clone(),
+            assistant("aborted", "stopped before the model call"),
+            end.clone(),
+            json!({"type": "agent_start"}),
+            refused.clone(),
+            end.clone(),
+            json!({"type": "agent_start"}),
+            assistant("stop", "answered after the cap was raised"),
+            refused,
+            end,
+        ] {
+            fake.push(frame);
+        }
+        let mut told = Vec::new();
+        let mut ended = 0;
+        while ended < 3 {
+            let (_, event) = tokio::time::timeout(Duration::from_secs(3), events.recv())
+                .await
+                .expect("the three goal turns never ended")
+                .unwrap();
+            match event {
+                SessionEvent::TurnEnded { .. } => ended += 1,
+                SessionEvent::CostCapped { message } => told.push((ended, message)),
+                _ => {}
+            }
+        }
+        assert_eq!(told.len(), 2, "{told:?}");
+        assert_eq!(told[0].0, 0, "{told:?}");
+        assert!(told[0].1.starts_with("Cost cap reached"), "{told:?}");
+        assert_eq!(told[1].0, 2, "told again only after the answer: {told:?}");
+        assert_eq!(session.snapshot().quota_blocked, None);
     }
 
     /// Acceptance check 9 (session side): one fallback event per move OMP makes, however often it

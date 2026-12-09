@@ -424,6 +424,34 @@ fn opens(taking: &mut bool, snapshot: &Snapshot) -> bool {
     *taking && (!was || snapshot.status == Status::Idle)
 }
 
+/// The owner's words when Cataly's chat reached OMP's cost cap: what stopped, and how to go on for
+/// each place the cap can come from.
+fn cost_cap_text(language: crate::config::Language, message: &str) -> String {
+    match language {
+        crate::config::Language::Korean => format!(
+            "Cataly 대화가 OMP 비용 한도에 닿아 OMP가 모델 요청을 더 보내지 않습니다. 한도를 올리기 전까지 \
+             Cataly는 메시지에 답할 수 없습니다.\n\
+             - 한도가 OMP 설정 session.maxCost라면 거기서 올리거나 지우세요. 다음 요청부터 적용되며 다시 \
+             시작할 필요가 없습니다.\n\
+             - 한도가 [sessions] extra_flags의 --max-cost라면 고친 뒤 `cataly config reload`, 이어서 \
+             `cataly chat stop`과 `cataly chat start`를 하세요.\n\
+             대화와 작업은 그대로 있습니다. 모델이 다시 답하거나 대화가 다시 시작된 뒤(잠들었다 깨어날 \
+             때와 허브 재시작 포함) 또 닿으면 다시 알려 드립니다.\nOMP: {message}"
+        ),
+        crate::config::Language::English => format!(
+            "Cataly's chat reached OMP's cost cap: OMP sends no more model requests for it. Until the \
+             cap is raised, Cataly cannot answer.\n\
+             - If the cap is OMP's session.maxCost setting, raise or remove it there: the next request \
+             uses it, no restart needed.\n\
+             - If it is --max-cost in [sessions] extra_flags, change it, run `cataly config reload`, \
+             then `cataly chat stop` and `cataly chat start`.\n\
+             The conversation and its work are kept. You hear this again if the cap is reached after the \
+             model answered again or the chat started again (a wake from sleep and a hub \
+             restart included).\nOMP: {message}"
+        ),
+    }
+}
+
 /// The recovery of a lead row the hub left starting with no session ID. Every start journals its
 /// ownership before it spawns, and an unconfirmed journal is never pruned, so no journal proves
 /// nothing was spawned: a 0.2.6 row (it wrote none and marked such rows failed) or a crash before
@@ -1645,6 +1673,20 @@ impl<R: Runtime> Lead<R> {
             .await;
     }
 
+    /// OMP refused a request at the cost cap: every later one is refused too until the cap is
+    /// raised, so Cataly cannot answer and the owner is told directly. The session tells it once
+    /// until a request is answered again or the session starts again.
+    fn cost_capped(&self, message: &str) {
+        let language = self.env.config.borrow().hub.language;
+        self.emit(
+            Emit::new(EventKind::CostCapped, Severity::Warning, true, "lead")
+                .with("notice", cost_cap_text(language, message))
+                .with("role", "lead")
+                .with("message", message)
+                .for_owner(),
+        );
+    }
+
     /// Follows one session's events: hub events, inbox wakes, the stop record and the restart.
     async fn watch(
         self: Arc<Self>,
@@ -1738,6 +1780,7 @@ impl<R: Runtime> Lead<R> {
                 | SessionEvent::ModelChanged { .. }
                 | SessionEvent::LinkLost
                 | SessionEvent::InterruptUnconfirmed => {}
+                SessionEvent::CostCapped { message } => self.cost_capped(&message),
             }
         }
     }

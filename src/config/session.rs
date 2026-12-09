@@ -113,6 +113,38 @@ impl Default for SessionSettings {
     }
 }
 
+/// OMP's spending and time limits: as extra flags they reach every hosted session, the chat too.
+const LIMIT_FLAGS: [&str; 3] = ["--max-cost", "--warn-cost", "--max-time"];
+
+impl SessionSettings {
+    /// The entries of `extra_flags` naming one of OMP's spending or time limits, by flag name
+    /// alone: OMP itself refuses an invalid value at start, so Cataly does not judge values.
+    fn limit_flags(&self) -> Vec<&str> {
+        self.extra_flags
+            .iter()
+            .map(String::as_str)
+            .filter(|flag| {
+                let name = flag.split_once('=').map_or(*flag, |(name, _)| name);
+                LIMIT_FLAGS.contains(&name)
+            })
+            .collect()
+    }
+
+    /// The one `cataly config check` warning for OMP's spending and time limits in `extra_flags`.
+    /// A warning, not a refusal.
+    pub(crate) fn limit_warning(&self) -> Option<String> {
+        let found = self.limit_flags();
+        (!found.is_empty()).then(|| {
+            format!(
+                "sessions.extra_flags holds {}: extra flags reach every session Cataly hosts, \
+                 Cataly's own chat included; only --max-cost stops model requests (--warn-cost \
+                 only warns, --max-time ends model turns after that time)",
+                found.join(", ")
+            )
+        })
+    }
+}
+
 /// `[cataly]`: present means the hub keeps a standing chat session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LeadSettings {
@@ -509,6 +541,47 @@ mod tests {
         ] {
             assert!(extra_flag_error(bad).is_some(), "{bad}");
         }
+    }
+
+    /// OMP's spending and time limits in `extra_flags` are found by flag name alone, whatever the
+    /// value, and give one warning; other flags give none. The file stays valid.
+    #[test]
+    fn cost_and_time_limits_in_extra_flags_warn_once() {
+        let sessions = |list: &str| {
+            crate::config::parse(&format!("[sessions]\nextra_flags = [{list}]\n"))
+                .map(|c| c.sessions)
+        };
+        let s = sessions(
+            "\"--max-cost=5\", \"--no-skills\", \"--max-time=8h\", \"--warn-cost=lots\", \
+             \"--max-cost\"",
+        )
+        .unwrap();
+        assert_eq!(
+            s.limit_flags(),
+            [
+                "--max-cost=5",
+                "--max-time=8h",
+                "--warn-cost=lots",
+                "--max-cost"
+            ]
+        );
+        let warned = s.limit_warning().expect("limits warn");
+        for flag in ["--max-cost=5", "--max-time=8h", "--warn-cost=lots"] {
+            assert!(warned.contains(flag), "{flag}: {warned}");
+        }
+        assert!(!warned.contains("--no-skills"), "{warned}");
+        for quiet in [
+            "",
+            "\"--no-skills\"",
+            "\"--max-costs=5\"",
+            "\"--service-tier=flex\"",
+        ] {
+            let s = sessions(quiet).unwrap();
+            assert!(s.limit_flags().is_empty(), "{quiet}");
+            assert_eq!(s.limit_warning(), None, "{quiet}");
+        }
+        // A value in its own entry is positional text, refused like any other.
+        assert!(sessions("\"--max-cost\", \"5\"").is_err());
     }
 
     #[test]
