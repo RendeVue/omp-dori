@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Changes
+
+- A second work session opened from an owner message that already has a work session's thread
+  gets a thread of its own in that channel, whose first post links the message, instead of being
+  refused (Discord gives a message one thread). The thread creation is journaled per work
+  session, so a restart never makes it twice; a creation from the message still in doubt is still
+  refused. Cataly's guidance now says: independent work gets its own thread, sequential or related
+  work shares the first session's thread.
+
 ### Fixes
 
 - Discord voice waits one second between failed connection attempts. A ready call still gets an

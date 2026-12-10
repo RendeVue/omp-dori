@@ -335,7 +335,7 @@ Each relay (Discord, Telegram, Slack) implements one trait; everything after nor
 | Seen mark | ⏳ on admission (👀 on Telegram), in parallel with hand-off; replaced by ✅ (👌 on Telegram) after the answer is posted. Failure never re-admits the request (MSG-04, DISC-OUT-08). |
 | Typing | Discord only, driven by session state (OJ-30, owner-jobs requirement 57): from turn start, renewed every 8 s, stopped at turn end, session fault or stop, and after 30 minutes of one turn (changed in 0.2.11). Other relays report "unsupported". |
 | Questions | Post a form or approval card, receive answers as `Inbound::Answer` (buttons on Discord; replies on all). |
-| Threads | Create and rename; a post in the work-session forum (the watched forum with a status tag) carries its status as a forum tag, nothing is archived and no title carries a status word (changed in 0.2.11; Discord threads and forum posts; Slack thread memory). |
+| Threads | Create and rename; a post in the work-session forum (the watched forum with a status tag) carries its status as a forum tag, nothing is archived and no title carries a status word (changed in 0.2.11; Discord threads and forum posts; Slack thread memory). Discord gives a message one thread, so a second work session's thread from the same owner message starts in that channel without a starter message, its first post a link to the message (DISC-OUT req. 53). |
 | Health | Connected, last good event, receive-lag percentiles (TELE-07, MSG requirement 15). |
 
 Shared pipeline, one implementation: normalise → gate → durable arrival queue → route (open question answer,

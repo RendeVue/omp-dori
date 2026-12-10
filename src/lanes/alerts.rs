@@ -317,7 +317,8 @@ mod tests {
             _: &'a str,
             _: &'a str,
             _: &'a str,
-        ) -> BoxFut<'a, Result<String, (bool, String)>> {
+            _: bool,
+        ) -> BoxFut<'a, Result<crate::lanes::NewThread, (bool, String)>> {
             Box::pin(std::future::ready(Err((false, "not here".into()))))
         }
     }

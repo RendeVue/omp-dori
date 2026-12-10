@@ -339,12 +339,23 @@ Totals: KEEP 12, SIMPLIFY 8, MERGE 4, DROP 4.
     server and permission overwrites (else, or when the forum is gone, as before), starting with
     a link to the source message and tagged in progress. A creating open may carry one
     kickoff line from the lead, posted once as the new thread's first message after the lane starts.
+    Changed after 0.2.14: Discord gives a message one thread, so once another lane's thread from
+    the source is confirmed, a later lane's thread from it is a thread of its own: in the source's
+    listed channel (or beside its thread) without a starter message, its first post a link to the
+    source and the kickoff after it; a forum or media parent's starter message is that link, and a
+    post in the work-session forum is made as before.
 54. Lane thread operations are journaled before the request is sent: source, lane, parent, a
     fingerprint of the requested operation, time, state (pending, created, confirmed), and any
-    thread ID seen. The journal is written atomically and fsynced.
+    thread ID seen. The journal is written atomically and fsynced. Record an acknowledged thread
+    before separate writes. If a standalone thread needs a separate source link, keep it `created`
+    until that post is confirmed; a rejected or uncertain link stops the open and reports the
+    existing thread for inspection. Do not attempt the kickoff or recreate the thread.
 55. Replaying the same operation for the same source returns the confirmed thread without a request.
     A different operation for the same source, a second creation for the same lane, or a pending or
-    created entry is refused with an explanation; nothing is recreated.
+    created entry is refused with an explanation; nothing is recreated. Changed after 0.2.14: a
+    lane's own thread from a source another lane's confirmed thread came from (req. 53) is
+    journaled under that source and the lane's key, with the same replay and refusals; a pending
+    or created entry for the source still refuses every later lane from it.
 56. A created thread is accepted only if its parent is the expected parent, its owner is the bot, its
     type matches the parent kind, it is not journaled for another lane, and (for forums) it has a
     starter message ID. Otherwise the candidate ID is journaled and the outcome is uncertain.

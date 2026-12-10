@@ -13,7 +13,7 @@ use tokio::sync::watch;
 use super::{ChannelRef, Rest, Sent, Snowflake, Upload};
 use crate::config::Config;
 use crate::lanes::attach::File;
-use crate::lanes::{BoxFut, Posted, ThreadStatus, Threads};
+use crate::lanes::{BoxFut, NewThread, Posted, ThreadStatus, Threads};
 use crate::relay::http::Kind;
 
 /// The status words earlier versions put in front of a lane thread's title; the next status change
@@ -179,19 +179,34 @@ async fn source(
     }
 }
 
-/// Where a lane thread from a message in `room` goes: `None` for a thread on the message itself in a
-/// listed channel, else the listed parent beside the source thread with the sibling thread type
-/// (`None` for a forum or media post).
+/// The type of a thread started without a message in a channel of type `kind`: an announcement
+/// channel takes announcement threads (10), others public threads (11).
+fn sibling(kind: Option<u64>) -> u64 {
+    if kind == Some(5) { 10 } else { 11 }
+}
+
+/// Where a lane thread from a message in `room` goes, with the source's server: `None` for a
+/// thread on the message itself in a listed channel, else the channel the thread starts in with
+/// the thread type (`None` for a forum or media post). `alone`: the message already has a thread,
+/// so a message in a listed channel gets one beside it in that channel.
 async fn beside(
     rest: &Rest,
     config: &Config,
     room: Snowflake,
-) -> Result<Option<(Snowflake, Option<u64>)>, (bool, String)> {
+    alone: bool,
+) -> Result<(Option<(Snowflake, Option<u64>)>, Option<String>), (bool, String)> {
+    let (channel, parent) = source(rest, config, room).await?;
+    let guild = channel
+        .get("guild_id")
+        .and_then(Value::as_str)
+        .map(str::to_string);
     // A message inside a thread under a listed channel: Discord nests no threads, so the new
     // thread starts beside it in that listed channel without a starter message; a forum or
-    // media parent takes a post with a starter message instead.
-    let Some(parent) = source(rest, config, room).await?.1 else {
-        return Ok(None);
+    // media parent takes a post with a starter message instead. Discord gives a message one
+    // thread, so a second from a message in a listed channel starts beside it there.
+    let Some(parent) = parent else {
+        let kind = channel.get("type").and_then(Value::as_u64);
+        return Ok((alone.then_some((room, Some(sibling(kind)))), guild));
     };
     let home = rest.channel(parent).await.map_err(|e| (false, e.why))?;
     let kind = home.get("type").and_then(Value::as_u64);
@@ -203,9 +218,12 @@ async fn beside(
             "the forum requires a tag on every post; no work session thread was made".into(),
         ));
     }
-    // An announcement channel takes announcement threads (10), others public threads (11).
-    let sibling = (!forum).then_some(if kind == Some(5) { 10 } else { 11 });
-    Ok(Some((parent, sibling)))
+    Ok((Some((parent, (!forum).then(|| sibling(kind)))), guild))
+}
+
+/// A link to the message `message` in `room` of the server `guild`.
+fn link(guild: &str, room: Snowflake, message: Snowflake) -> String {
+    format!("https://discord.com/channels/{guild}/{room}/{message}")
 }
 
 impl DiscordThreads {
@@ -388,7 +406,8 @@ impl DiscordThreads {
         room: &str,
         message: &str,
         title: &str,
-    ) -> Result<String, (bool, String)> {
+        alone: bool,
+    ) -> Result<NewThread, (bool, String)> {
         let (rest, config) = self.client().map_err(|e| (false, e))?;
         let (room, message) = (
             id(room).map_err(|e| (false, e))?,
@@ -411,7 +430,7 @@ impl DiscordThreads {
         // Without the forum, where the thread goes is known (and refused) before the proof.
         let place = match forum {
             Some(_) => None,
-            None => Some(beside(&rest, &config, room).await?),
+            None => Some(beside(&rest, &config, room, alone).await?),
         };
         proven(&rest, room, message, owner).await?;
         if let Some((f, tags, guild)) = forum {
@@ -425,7 +444,7 @@ impl DiscordThreads {
             let body = json!({ "name": title, "auto_archive_duration": 10080,
                 "applied_tags": working,
                 "message": {
-                    "content": format!("https://discord.com/channels/{guild}/{room}/{message}"),
+                    "content": link(&guild, room, message),
                     "allowed_mentions": { "parse": [], "replied_user": false } } });
             let path = format!("/channels/{f}/threads");
             match rest
@@ -438,7 +457,7 @@ impl DiscordThreads {
                 )
                 .await
             {
-                Ok(created) => return self.made(&rest, &config, &created, f, owner).await,
+                Ok(created) => return Self::made(rest, &config, &created, f, owner, None),
                 // Never made: the forum was deleted or closed to the bot; the next lane looks again.
                 Err(e) if !e.uncertain && matches!(e.status, Some(403 | 404)) => {
                     self.forget_forum();
@@ -449,9 +468,11 @@ impl DiscordThreads {
         // Elsewhere the thread sits on or beside the source.
         let place = match place {
             Some(place) => place,
-            None => beside(&rest, &config, room).await?,
+            None => beside(&rest, &config, room, alone).await?,
         };
-        let (home, call, path, body) = match place {
+        // A DM has no server; its link names `@me`.
+        let link = link(place.1.as_deref().unwrap_or("@me"), room, message);
+        let (home, call, path, body) = match place.0 {
             None => (
                 room,
                 "POST channels/messages/threads",
@@ -463,7 +484,7 @@ impl DiscordThreads {
                 "POST channels/threads",
                 format!("/channels/{p}/threads"),
                 json!({ "name": title, "auto_archive_duration": 10080,
-                    "message": { "content": title,
+                    "message": { "content": if alone { &link } else { title },
                     "allowed_mentions": { "parse": [], "replied_user": false } } }),
             ),
             Some((p, Some(sibling))) => (
@@ -477,18 +498,19 @@ impl DiscordThreads {
             .call(call, Method::POST, &path, Some(body), Kind::Once)
             .await
             .map_err(|e| (e.uncertain, e.why))?;
-        self.made(&rest, &config, &created, home, owner).await
+        let opener = (alone && matches!(place.0, Some((_, Some(_))))).then_some(link);
+        Self::made(rest, &config, &created, home, owner, opener)
     }
 
-    /// The thread Discord made under `home`, with the owner added when asked.
-    async fn made(
-        &self,
-        rest: &Rest,
+    /// Verify the acknowledgment. The lane runs the optional membership write after journaling it.
+    fn made(
+        rest: Arc<Rest>,
         config: &Config,
         created: &Value,
         home: Snowflake,
         owner: Snowflake,
-    ) -> Result<String, (bool, String)> {
+        opener: Option<String>,
+    ) -> Result<NewThread, (bool, String)> {
         let thread = created
             .get("id")
             .and_then(Value::as_str)
@@ -503,18 +525,24 @@ impl DiscordThreads {
                 "Discord's answer named no thread under the source channel".into(),
             ));
         };
-        if config.lanes.thread_member {
-            let _ = rest
-                .call(
-                    "PUT channels/thread-members",
-                    Method::PUT,
-                    &format!("/channels/{thread}/thread-members/{owner}"),
-                    None,
-                    Kind::Idempotent,
-                )
-                .await;
-        }
-        Ok(thread.to_string())
+        let add_owner = config.lanes.thread_member.then(|| {
+            Box::pin(async move {
+                let _ = rest
+                    .call(
+                        "PUT channels/thread-members",
+                        Method::PUT,
+                        &format!("/channels/{thread}/thread-members/{owner}"),
+                        None,
+                        Kind::Idempotent,
+                    )
+                    .await;
+            }) as BoxFut<'static, ()>
+        });
+        Ok(NewThread {
+            id: thread.to_string(),
+            opener,
+            add_owner,
+        })
     }
 }
 
@@ -542,8 +570,9 @@ impl Threads for DiscordThreads {
         room: &'a str,
         message: &'a str,
         title: &'a str,
-    ) -> BoxFut<'a, Result<String, (bool, String)>> {
-        Box::pin(self.create_now(room, message, title))
+        alone: bool,
+    ) -> BoxFut<'a, Result<NewThread, (bool, String)>> {
+        Box::pin(self.create_now(room, message, title, alone))
     }
 }
 
@@ -606,7 +635,10 @@ mod tests {
         answers: &[Value],
     ) -> (Result<String, (bool, String)>, Vec<(String, Value)>) {
         let (threads, seen) = rig(channels, guild, answers).await;
-        let made = threads.create_now("30", "40", "T").await;
+        let made = threads
+            .create_now("30", "40", "T", false)
+            .await
+            .map(|t| t.id);
         (made, requests(&seen))
     }
 
@@ -682,6 +714,55 @@ mod tests {
         let (line, body) = &seen[3];
         assert!(line.starts_with("POST /api/channels/10/threads "), "{line}");
         assert_eq!(body["type"], 10);
+    }
+
+    /// A message that already has a work session's thread takes no second one: the next starts in
+    /// the message's channel without a starter message, and its first post links the message.
+    #[tokio::test]
+    async fn a_second_lane_thread_from_a_message_starts_beside_it_and_links_it() {
+        let (threads, seen) = rig(
+            &["30"],
+            None,
+            &[
+                json!({ "id": "30", "type": 0, "guild_id": "9" }),
+                owner_message(),
+                json!({ "id": "50", "parent_id": "30" }),
+                json!({ "id": "50", "type": 11, "parent_id": "30" }),
+                json!({ "id": "60", "channel_id": "50" }),
+            ],
+        )
+        .await;
+        let made = threads.create_now("30", "40", "T", true).await.unwrap();
+        assert_eq!(made.id, "50");
+        assert_eq!(
+            requests(&seen).len(),
+            3,
+            "creation does not post the separate opener"
+        );
+        let opener = made.opener.unwrap();
+        assert_eq!(
+            threads.post_now(&made.id, &opener, "link:50", &[]).await,
+            Posted::Confirmed
+        );
+        let seen = requests(&seen);
+        let (line, body) = &seen[2];
+        assert!(line.starts_with("POST /api/channels/30/threads "), "{line}");
+        assert_eq!(body["name"], "T");
+        assert_eq!(body["type"], 11);
+        assert!(body.get("message").is_none(), "{body}");
+        assert!(
+            !seen
+                .iter()
+                .any(|(line, _)| line.contains("/messages/40/threads")),
+            "nothing on the message"
+        );
+        let (line, body) = &seen[4];
+        assert!(
+            line.starts_with("POST /api/channels/50/messages "),
+            "{line}"
+        );
+        assert_eq!(body["content"], "https://discord.com/channels/9/30/40");
+        assert_eq!(body["allowed_mentions"]["parse"], json!([]));
     }
 
     #[tokio::test]
