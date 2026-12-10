@@ -78,6 +78,10 @@ whose `answer` is your request. It ends only when you say so or hang up, as on i
 from any other number, or while another call runs, is refused as busy. These calls do not count
 toward `daily_calls`. `phone.status` shows whether the line is held. Twilio does not answer calls yet.
 
+Cataly knows it is you only by the caller's number, and caller numbers can be forged. So what is said
+on an incoming call is never taken as a written instruction: Cataly confirms the request in the chat,
+in writing, before acting on anything irreversible.
+
 Only one program can hold the 070's agent connection: turn `inbound` on only when no other
 voice-agent program uses that number.
 
