@@ -4,6 +4,8 @@
 
 ### Fixes
 
+- Discord voice waits one second between failed connection attempts. A ready call still gets an
+  immediate reconnect, and leaving the voice channel cancels any waiting retry (#697).
 - Discord voice calls start again. Discord now sends the voice endpoint with a path after the port
   (`host:443/<channel id>`); Cataly dropped it and the voice server answered the handshake with
   404, so the call never started (#692).

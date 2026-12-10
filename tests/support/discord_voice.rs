@@ -44,6 +44,8 @@ struct State {
     ws: Option<mpsc::UnboundedSender<Value>>,
     connections: usize,
     request_uri: String,
+    reject_connections: bool,
+    rejected: Vec<Instant>,
 }
 
 /// A running fake voice server.
@@ -71,6 +73,13 @@ impl VoiceServer {
         let shared = Arc::clone(&state);
         runtime.spawn(async move {
             while let Ok((stream, _)) = tcp.accept().await {
+                {
+                    let mut state = shared.lock().unwrap();
+                    if state.reject_connections {
+                        state.rejected.push(Instant::now());
+                        continue;
+                    }
+                }
                 let state = Arc::clone(&shared);
                 tokio::spawn(socket(stream, state, udp_port, dave));
             }
@@ -144,6 +153,14 @@ impl VoiceServer {
 
     pub fn request_uri(&self) -> String {
         self.state.lock().unwrap().request_uri.clone()
+    }
+
+    pub fn reject_connections(&self, reject: bool) {
+        self.state.lock().unwrap().reject_connections = reject;
+    }
+
+    pub fn rejected(&self) -> Vec<Instant> {
+        self.state.lock().unwrap().rejected.clone()
     }
 
     /// Arrival times of the bot's RTP packets.
