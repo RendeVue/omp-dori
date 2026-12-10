@@ -4,6 +4,8 @@
 
 ### Fixes
 
+- A form question shows the label wrapped around a textarea, just as it does for an input or a
+  choice list. Prefilled text remains the field's value.
 - Discord intake stops and reports an out-of-order history page instead of retrying the same
   protocol fault indefinitely.
 
