@@ -708,7 +708,7 @@ async fn intake_event(hub: &Hub, outcome: &phone::call::Outcome) {
     }
 }
 
-/// Starts a call in the background; its end becomes a `phone.ended` event.
+/// Starts a call in the background; inbound calls report only an unverified message.
 fn start(
     hub: &Arc<Hub>,
     config: &Config,
@@ -776,45 +776,7 @@ fn start(
     let stop = hub.shutdown.clone();
     tokio::spawn(async move {
         let outcome = phone::call::run(plan, stop).await;
-        let answer = if inbound {
-            intake_event(&hub, &outcome).await;
-            "unverified incoming call".into()
-        } else {
-            let answer = match (&outcome.answer, &outcome.choice) {
-                (Some(a), Some(c)) => format!("{a} (choice {c})"),
-                (Some(a), None) => a.clone(),
-                _ => String::new(),
-            };
-            ended_event(
-                &hub,
-                &outcome.id,
-                &outcome.status,
-                &outcome.ended_by,
-                &answer,
-                serde_json::to_string_pretty(&outcome.value).ok(),
-            )
-            .await;
-            answer
-        };
-        {
-            let mut s = hub.phone.state();
-            s.running = None;
-            s.last = Some(format!(
-                "{}: {}{}, {}",
-                outcome.id,
-                outcome.status,
-                if outcome.ended_by.is_empty() {
-                    String::new()
-                } else {
-                    format!(", {}", outcome.ended_by)
-                },
-                if answer.is_empty() {
-                    "no answer".into()
-                } else {
-                    answer
-                }
-            ));
-        }
+        finish_call(&hub, &outcome, inbound).await;
         if !inbound && keep_days == 0 {
             phone::record::prune(&hub.phone.dir, 0, None);
         }
@@ -823,6 +785,45 @@ fn start(
         "calling now (call {id}); the result comes back as [event phone.ended]. While it runs, \
          phone.status shows the conversation so far"
     ))
+}
+
+async fn finish_call(hub: &Hub, outcome: &phone::call::Outcome, inbound: bool) {
+    let answer = if inbound {
+        intake_event(hub, outcome).await;
+        "unverified incoming call".into()
+    } else {
+        let answer = match (&outcome.answer, &outcome.choice) {
+            (Some(a), Some(c)) => format!("{a} (choice {c})"),
+            (Some(a), None) => a.clone(),
+            _ => String::new(),
+        };
+        ended_event(
+            hub,
+            &outcome.id,
+            &outcome.status,
+            &outcome.ended_by,
+            &answer,
+            serde_json::to_string_pretty(&outcome.value).ok(),
+        )
+        .await;
+        answer
+    };
+    let mut s = hub.phone.state();
+    s.running = None;
+    let ended_by = if outcome.ended_by.is_empty() {
+        String::new()
+    } else {
+        format!(", {}", outcome.ended_by)
+    };
+    let answer = if answer.is_empty() {
+        "no answer"
+    } else {
+        &answer
+    };
+    s.last = Some(format!(
+        "{}: {}{ended_by}, {answer}",
+        outcome.id, outcome.status
+    ));
 }
 
 /// `phone.status`.
