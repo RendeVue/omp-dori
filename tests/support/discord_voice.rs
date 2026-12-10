@@ -23,7 +23,9 @@ use serde_json::{Value, json};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+use tokio_tungstenite::tungstenite::handshake::server::{
+    Callback, ErrorResponse, Request, Response,
+};
 
 const MODE: &str = "aead_aes256_gcm_rtpsize";
 const KEY: [u8; 32] = [7; 32];
@@ -194,12 +196,17 @@ impl VoiceServer {
     }
 }
 
-async fn socket(stream: tokio::net::TcpStream, state: Arc<Mutex<State>>, udp_port: u16, dave: u16) {
-    let handshake = |request: &Request, response: Response| {
-        state.lock().unwrap().request_uri = request.uri().to_string();
+struct RecordUri<'a>(&'a Mutex<State>);
+
+impl Callback for RecordUri<'_> {
+    fn on_request(self, request: &Request, response: Response) -> Result<Response, ErrorResponse> {
+        self.0.lock().unwrap().request_uri = request.uri().to_string();
         Ok(response)
-    };
-    let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(stream, handshake).await else {
+    }
+}
+
+async fn socket(stream: tokio::net::TcpStream, state: Arc<Mutex<State>>, udp_port: u16, dave: u16) {
+    let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(stream, RecordUri(&state)).await else {
         return;
     };
     let (tx, mut rx) = mpsc::unbounded_channel();
