@@ -1,6 +1,7 @@
 //! Prune settled attempt receipts only after all durable consumers have released their handles. An
 //! attempt this hub process still owns is never settled.
 
+use std::io;
 use std::path::Path;
 
 use super::{Evidence, owned_here, reconcile_attempt};
@@ -17,6 +18,14 @@ async fn referenced(store: &Store, handle: &str, evidence: &Evidence) -> Result<
 }
 
 pub(crate) async fn prune(state: &Path, store: &Store) -> Result<(), String> {
+    prune_with(state, store, |path| std::fs::remove_file(path)).await
+}
+
+async fn prune_with(
+    state: &Path,
+    store: &Store,
+    mut remove: impl FnMut(&Path) -> io::Result<()>,
+) -> Result<(), String> {
     let entries = match std::fs::read_dir(state.join("startup")) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -84,10 +93,13 @@ pub(crate) async fn prune(state: &Path, store: &Store) -> Result<(), String> {
             }
         }
         // Handles are one-use; a superseded handle is never installed back into a lane record.
-        match std::fs::remove_file(&path) {
+        match remove(&path) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.to_string()),
+            Err(error) => crate::log::warn(
+                "startup receipt removal failed; retained",
+                &[("handle", &handle), ("error", &error)],
+            ),
         }
     }
     Ok(())
@@ -98,6 +110,28 @@ mod tests {
     use super::*;
     use crate::host::lead::ownership::{Ownership, recorded};
     use crate::host::startup::Cleanup;
+
+    #[tokio::test]
+    async fn a_receipt_that_cannot_be_removed_is_kept_and_cleanup_goes_on() {
+        let state = crate::sys::fs::tests::scratch("attempt-remove-failure");
+        let (store, writer) = Store::open(&state.join("store.db"), &state.join("backup")).unwrap();
+        for name in ["first", "retained", "later"] {
+            let owner = Ownership::prepare(&state, name).unwrap();
+            owner.finished(Cleanup::LocalReaped).unwrap();
+        }
+        let outcome = prune_with(&state, &store, |path| {
+            if path.file_stem().and_then(|s| s.to_str()) == Some("retained") {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            std::fs::remove_file(path)
+        })
+        .await;
+        let present = ["first", "retained", "later"].map(|h| recorded(&state, h).unwrap());
+        drop(store);
+        writer.join().unwrap().unwrap();
+        assert!(outcome.is_ok(), "{outcome:?}");
+        assert_eq!(present, [false, true, false]);
+    }
 
     #[tokio::test]
     async fn pruning_keeps_referenced_and_unknown_attempts_without_an_age_cutoff() {

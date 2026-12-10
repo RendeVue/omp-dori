@@ -149,6 +149,8 @@
 
 ### Fixes
 
+- Attempt receipt cleanup no longer stops at a receipt it cannot remove. It keeps that receipt,
+  logs why, and goes on with the rest.
 - Replacing a one-line configuration value now keeps its trailing TOML comment.
 - A work session's report keeps its line breaks and blank lines in its thread post, so a list or
   several paragraphs read as written instead of as one long line. Paths, links and secret-shaped
