@@ -134,6 +134,15 @@
 ### Fixes
 
 - Replacing a one-line configuration value now keeps its trailing TOML comment.
+- A submitted work session no longer fails Cataly's close on checks it already passed.
+  `work.close` ran every check again and counted an owner check as failing, so a work session
+  waiting for your confirmation could never be closed that way, and one whose checks passed could
+  fail later, for example a check of an open pull request once you merged it. Now the recorded
+  proof stands: while your confirmation is pending, the close says so and names the proof card's
+  button or your own message, and a proof that passed closes with only unsent work checked again.
+  A work session that never submitted runs its checks as before, and your word still overrides
+  failing checks. A pending owner item reads `owner confirmation: …` (`주인님 확인: …` on the
+  card) instead of `owner owner confirmation: …`.
 - A work session's report is no longer refused with `unknown field` when the model fills the
   tool's other fields with empty values (`"evidence": ""`, `"path": ""` or `null`). A report that
   sets `evidence` or `path` to a real value is still refused, with the operation the field
