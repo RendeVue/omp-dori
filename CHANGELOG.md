@@ -28,6 +28,8 @@
 
 ### Changes
 
+- If a work session's turn has already ended, the reply to a steering request tells the caller
+  to send the message without steering. The caller can reuse the same request ID.
 - A work session whose goal is still active but that has stopped taking turns is no longer missed.
   After 15 minutes settled idle, with no dialog open and no message waiting undelivered, the owner
   gets one alert in its thread, else the room it started from, else the home room; a new turn
