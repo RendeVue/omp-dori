@@ -197,17 +197,7 @@ Totals: KEEP 12, SIMPLIFY 8, MERGE 4, DROP 4.
     Every part is a plain post there with its own nonce, none carries a message reference, and the
     confirmed first part counts as the confirmed linked reply (rules 16, 33). A lane-owned thread
     keeps its kickoff first and the lead's one-line pointer in the channel. The owner's later
-    messages in that thread still go to the lane (intake spec req. 41). When the lead takes lane
-    threads (`[cataly] work_threads = "cataly"`, intake spec req. 41) a lane-owned thread started
-    from the message takes the whole answer like any other, after its kickoff. A thread a lane made
-    from the message is known from its journal (req. 54) before any read, also over a read kept
-    from before it was made. An open marks the message it makes a thread from before it journals
-    anything; while it runs, the first part waits for a later round, not counted among the three
-    reads: until the thread is made, and then, when the open posts a kickoff, until the open is
-    done. It is checked again after a read, for an open that began during it. A launch queued
-    for its worker posts its kickoff when it starts; the answer does not wait for that. A thread
-    a lane made beside the message (req. 53) or as a forum post is not started from it: the
-    answer stays the reply where the message is.
+    messages in that thread still go to the lane (intake spec req. 41).
     A thread started from a message takes the message's ID, and the Gateway shows each thread as
     it is made. A request therefore has no thread, and nothing is read for it, when all of this
     holds: it arrived live as its own `MESSAGE_CREATE`; no thread event, and no message update
