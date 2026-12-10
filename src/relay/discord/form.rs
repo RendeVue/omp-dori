@@ -376,7 +376,7 @@ impl Reader {
             "textarea" => {
                 let (name, words, required, limits) =
                     self.textarea.take().ok_or("malformed nesting")?;
-                self.fields.push(Field {
+                self.push_labelled_field(Field {
                     label: String::new(),
                     name,
                     kind: FieldKind::Text,
@@ -385,9 +385,6 @@ impl Reader {
                     required,
                     limits,
                 });
-                if self.label.is_some() {
-                    self.pending.push((self.fields.len() - 1, None));
-                }
             }
             _ => {}
         }
@@ -422,7 +419,7 @@ impl Reader {
                 let name = field_name(t)?;
                 self.new_field(&name)?;
                 let multiple = t.has("multiple");
-                self.fields.push(Field {
+                self.push_labelled_field(Field {
                     name: name.clone(),
                     label: String::new(),
                     kind: if multiple {
@@ -435,9 +432,6 @@ impl Reader {
                     required: t.has("required"),
                     limits: Limits::default(),
                 });
-                if self.label.is_some() {
-                    self.pending.push((self.fields.len() - 1, None));
-                }
                 self.select = Some(name);
             }
             "option" => {
@@ -456,6 +450,13 @@ impl Reader {
             _ => {}
         }
         Ok(())
+    }
+
+    fn push_labelled_field(&mut self, field: Field) {
+        if self.label.is_some() {
+            self.pending.push((self.fields.len(), None));
+        }
+        self.fields.push(field);
     }
 
     fn new_field(&self, name: &str) -> Result<(), String> {
@@ -513,7 +514,7 @@ impl Reader {
             }
             "text" | "number" | "hidden" => {
                 self.new_field(&name)?;
-                self.fields.push(Field {
+                self.push_labelled_field(Field {
                     name,
                     label: String::new(),
                     kind: if kind == "hidden" {
@@ -526,9 +527,6 @@ impl Reader {
                     required,
                     limits: Limits::of(t, kind == "number", false)?,
                 });
-                if self.label.is_some() {
-                    self.pending.push((self.fields.len() - 1, None));
-                }
             }
             other => return Err(format!("the input type {other} is not supported")),
         }
