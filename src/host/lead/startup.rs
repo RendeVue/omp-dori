@@ -23,6 +23,16 @@ pub(crate) const RETRY_DELAYS: [Duration; 5] = {
     ]
 };
 
+/// Suspend the stock deadline while independently bounded optional preparation runs.
+pub(crate) async fn outside_stock_budget<T>(
+    deadline: tokio::time::Instant,
+    prepare: impl Future<Output = T>,
+) -> (T, tokio::time::Instant) {
+    let began = tokio::time::Instant::now();
+    let result = prepare.await;
+    (result, deadline + began.elapsed())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum StartupStage {

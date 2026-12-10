@@ -79,7 +79,7 @@ pub(crate) fn sender_workflow(sender: &str) -> Option<Workflow> {
     Workflow::parse(sender.strip_prefix(WORKFLOW_SENDER)?)
 }
 
-fn batch_workflow(text: &str) -> Option<Workflow> {
+pub(crate) fn batch_workflow(text: &str) -> Option<Workflow> {
     let header = text.lines().next()?;
     delivery_id(header)?;
     sender_workflow(header.split_once("] from ")?.1)

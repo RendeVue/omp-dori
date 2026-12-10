@@ -23,10 +23,6 @@ const CHECK_EVERY: Duration = Duration::from_mins(10);
 const RETRY_WHEN_OFF: Duration = Duration::from_secs(5);
 /// A missing proof may delay a local launch only briefly.
 const LOCAL_PROBE_LIMIT: Duration = Duration::from_secs(3);
-/// Two 1 s exit waits (TERM, then KILL) and 2 s to drain the command's pipes.
-const LOCAL_PROBE_CLEANUP: Duration = Duration::from_secs(4);
-/// Stop optional preparation before it takes the last of the session's startup budget.
-pub(crate) const STOCK_STARTUP_RESERVE: Duration = Duration::from_secs(10);
 /// Workers can also need to download the pinned release.
 pub(crate) const WORKER_PREPARE_LIMIT: Duration = Duration::from_secs(20);
 
@@ -105,7 +101,6 @@ pub(crate) async fn selected_for_omp(
     state: &Path,
     role: Role,
     omp: &Path,
-    deadline: tokio::time::Instant,
     cancel: &mut watch::Receiver<bool>,
 ) -> Result<Option<Package>, crate::host::StartError> {
     use tokio::time::{Instant, timeout_at};
@@ -115,23 +110,14 @@ pub(crate) async fn selected_for_omp(
         startup::{Cleanup, StartupOutcome, StartupStage, cancelled},
     };
 
-    let failed = |outcome, detail: &str| StartError::Startup {
+    let cancelled_start = || StartError::Startup {
         stage: StartupStage::Spawn,
-        outcome,
+        outcome: StartupOutcome::Cancelled,
         cleanup: Cleanup::NotSpawned,
-        detail: detail.into(),
+        detail: "startup cancelled before spawn".into(),
     };
-    let cancelled_start = || failed(StartupOutcome::Cancelled, "startup cancelled before spawn");
-    let now = Instant::now();
-    let probe_budget = deadline
-        .saturating_duration_since(now)
-        .saturating_sub(STOCK_STARTUP_RESERVE + LOCAL_PROBE_CLEANUP)
-        .min(LOCAL_PROBE_LIMIT);
-    let probe_deadline = now + probe_budget;
+    let probe_deadline = Instant::now() + LOCAL_PROBE_LIMIT;
     let selection = async {
-        if probe_budget.is_zero() {
-            return None;
-        }
         timeout_at(probe_deadline, selected(store, state, role))
             .await
             .inspect_err(|_| {
@@ -187,12 +173,6 @@ pub(crate) async fn selected_for_omp(
     } else {
         None
     };
-    if Instant::now() >= deadline {
-        return Err(failed(
-            StartupOutcome::Timeout,
-            "the startup deadline passed before spawn",
-        ));
-    }
     Ok(package)
 }
 

@@ -234,15 +234,12 @@ impl Runtime for Tern {
             return Err(StartError::Refused(INSTALL_HINT.into()));
         };
         let role = spec.tool_role();
-        let package = superkit::selected_for_omp(
-            &self.store,
-            &self.state,
-            role,
-            &self.omp,
+        let (package, deadline) = super::startup::outside_stock_budget(
             deadline,
-            &mut cancel,
+            superkit::selected_for_omp(&self.store, &self.state, role, &self.omp, &mut cancel),
         )
-        .await?;
+        .await;
+        let package = package?;
         crate::sys::fs::ensure_private_dir(&self.spill)
             .map_err(|e| StartError::Refused(e.to_string()))?;
         let ownership = Arc::new(

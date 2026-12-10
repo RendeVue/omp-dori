@@ -267,15 +267,12 @@ impl Headless {
         let role = spec.tool_role();
         let overlay = crate::omp::launch::overlay_path(&self.state, role);
         let mut pins = crate::omp::launch::policy_env(&overlay).map_err(StartError::Refused)?;
-        let package = superkit::selected_for_omp(
-            &self.store,
-            &self.state,
-            role,
-            &self.exe,
+        let (package, deadline) = super::startup::outside_stock_budget(
             deadline,
-            &mut cancel,
+            superkit::selected_for_omp(&self.store, &self.state, role, &self.exe, &mut cancel),
         )
-        .await?;
+        .await;
+        let package = package?;
         pins.push(crate::omp::launch::superkit_pin(package.is_some()));
         let argv = Launch {
             exe: &self.exe,
@@ -417,7 +414,7 @@ impl Headless {
                 StartupOutcome::Cancelled,
                 "startup cancelled before spawn".into(),
             )),
-            prepared = tokio::time::timeout_at(deadline, self.prepare_remote(&spec, worker, token, deadline)) => {
+            prepared = tokio::time::timeout_at(deadline, self.prepare_remote(&spec, worker)) => {
                 prepared.unwrap_or_else(|_| Err(not_spawned(
                     StartupOutcome::Timeout,
                     format!("{worker}: the startup deadline passed before spawn"),
@@ -426,10 +423,39 @@ impl Headless {
         };
         let PreparedRemote {
             link,
-            argv,
-            env,
-            workflow_package,
+            target,
+            overlay,
+            instructions,
+            mut pins,
         } = prepared?;
+        let role = spec.tool_role();
+        let (superkit, deadline) = super::startup::outside_stock_budget(deadline, async {
+            tokio::select! {
+                biased;
+                () = super::startup::cancelled(&mut cancel) => Err(not_spawned(
+                    StartupOutcome::Cancelled,
+                    "startup cancelled before spawn".into(),
+                )),
+                package = self.prepare_remote_superkit(&link, role) => Ok(package),
+            }
+        })
+        .await;
+        let superkit = superkit?;
+        let argv = Launch {
+            exe: Path::new("omp"),
+            model: &spec.model,
+            thinking: spec.thinking.as_deref(),
+            target: &target,
+            overlay: &overlay,
+            instructions: instructions.as_deref(),
+            superkit: superkit.as_deref(),
+            extra: &self.extra_flags,
+            role,
+        }
+        .argv();
+        // Only the worker's OMP profile and logins, with pins that outrank its own `.env`.
+        pins.push(crate::omp::launch::superkit_pin(superkit.is_some()));
+        let env = worker_env(token, pins);
         let cwd = spec.cwd.display().to_string();
         // Once the request may have reached the worker, a deadline or cancellation is unknown
         // ownership, not a refusal. The durable token remains available for reconciliation.
@@ -480,7 +506,12 @@ impl Headless {
                     .await);
             }
         };
-        let settings = self.settings(deadline, cancel, owner.take(), workflow_package);
+        let settings = self.settings(
+            deadline,
+            cancel,
+            owner.take(),
+            superkit.filter(|_| role == crate::omp::tools::Role::Lane),
+        );
         Session::bind(rpc, rx, Proc::Remote(Box::new(remote)), spec, settings).await
     }
 
@@ -489,8 +520,6 @@ impl Headless {
         &self,
         spec: &StartSpec,
         worker: &str,
-        token: &str,
-        deadline: tokio::time::Instant,
     ) -> Result<PreparedRemote, StartError> {
         let refused = |e: String| StartError::Refused(format!("{worker}: {e}"));
         let link = crate::worker::link::connect(worker)
@@ -554,53 +583,28 @@ impl Headless {
                 _ => return Err(refused("the session file is not on this worker".into())),
             },
         };
-        let superkit_there = self.prepare_remote_superkit(&link, role, deadline).await;
-        let argv = Launch {
-            exe: Path::new("omp"),
-            model: &spec.model,
-            thinking: spec.thinking.as_deref(),
-            target: &target,
-            overlay: &overlay_there,
-            instructions: instructions_there.as_deref(),
-            superkit: superkit_there.as_deref(),
-            extra: &self.extra_flags,
-            role,
-        }
-        .argv();
-        // The worker's own OMP profile and logins: nothing of this machine's environment goes along,
-        // and the overlay's policy pins outrank the worker's own `.env` files (DESIGN 12.2 A13).
-        let mut pins = pins;
-        pins.push(crate::omp::launch::superkit_pin(superkit_there.is_some()));
-        let env = worker_env(token, pins);
         Ok(PreparedRemote {
             link,
-            argv,
-            env,
-            workflow_package: superkit_there.filter(|_| role == crate::omp::tools::Role::Lane),
+            target,
+            overlay: overlay_there,
+            instructions: instructions_there,
+            pins,
         })
     }
 
-    /// Selection and worker preparation are optional; leave time to spawn and bind.
+    /// Selection and worker preparation are optional and independently bounded.
     async fn prepare_remote_superkit(
         &self,
         link: &crate::worker::link::Link,
         role: crate::omp::tools::Role,
-        deadline: tokio::time::Instant,
     ) -> Option<PathBuf> {
-        let budget = deadline
-            .saturating_duration_since(tokio::time::Instant::now())
-            .saturating_sub(superkit::STOCK_STARTUP_RESERVE)
-            .min(superkit::WORKER_PREPARE_LIMIT);
-        if budget.is_zero() {
-            return None;
-        }
         let prepare = async {
             let Some(package) = superkit::selected(&self.store, &self.state, role).await else {
                 return Ok(None);
             };
             link.prepare_superkit(&package).await.map(Some)
         };
-        tokio::time::timeout(budget, prepare)
+        tokio::time::timeout(superkit::WORKER_PREPARE_LIMIT, prepare)
             .await
             .unwrap_or_else(|_| Err("the worker preparation deadline passed".into()))
             .inspect_err(|reason| {
@@ -614,13 +618,13 @@ impl Headless {
     }
 }
 
-/// A remote start before its spawn: the connection, OMP's argument vector on the worker and its
-/// environment there.
+/// The required worker setup before optional package preparation.
 struct PreparedRemote {
     link: Arc<crate::worker::link::Link>,
-    argv: Vec<String>,
-    env: Vec<(String, String)>,
-    workflow_package: Option<PathBuf>,
+    target: Target,
+    overlay: PathBuf,
+    instructions: Option<PathBuf>,
+    pins: Vec<(&'static str, String)>,
 }
 
 /// The start error of a `spawn` that gave no attempt to talk to, with what its answer proves about

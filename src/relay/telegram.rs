@@ -417,9 +417,9 @@ impl Relay for TelegramRelay {
         } else {
             "caption_entities"
         };
-        // Quotation is metadata, not a literal `>` in the text. Leave the original intact for
-        // conversation; a message containing quotation is not a standalone control request.
-        let quoted = message
+        // Telegram strips the markup from the text. Keep examples intact for conversation, but
+        // neither quotations nor code are standalone controls or citable owner instructions.
+        let example = message
             .get(entities)
             .and_then(Value::as_array)
             .into_iter()
@@ -427,10 +427,10 @@ impl Relay for TelegramRelay {
             .any(|e| {
                 matches!(
                     str_of(e, "type"),
-                    Some("blockquote" | "expandable_blockquote")
+                    Some("blockquote" | "expandable_blockquote" | "code" | "pre")
                 )
             });
-        (!quoted).then_some(text)
+        (!example).then_some(text)
     }
 
     /// The message's `date` (an edit keeps it; its `edit_date` is the edit's).

@@ -216,7 +216,7 @@ fn telegram_superkit_commands_use_the_owner_gate_and_original_messages() {
 }
 
 #[test]
-fn telegram_superkit_text_and_caption_quotes_do_not_authorize_controls() {
+fn telegram_superkit_text_and_caption_examples_do_not_authorize_controls() {
     let tg = FakeTelegram::start();
     let mut hub = relay_hub(Some(&tg), None, "\n[hub]\nlanguage = \"en\"\n");
     hub.tool_answers();
@@ -241,6 +241,10 @@ fn telegram_superkit_text_and_caption_quotes_do_not_authorize_controls() {
         (102, "/superkit on", "blockquote", false),
         (103, ask_on, "expandable_blockquote", false),
         (104, ask_on, "blockquote", true),
+        (105, "/superkit on", "code", false),
+        (106, "/superkit on", "pre", true),
+        (107, ask_on, "pre", false),
+        (108, ask_on, "code", true),
     ] {
         let mut quoted = FakeTelegram::message(id, FakeTelegram::dm(), 7, text);
         quoted["date"] = json!(now - 4);
@@ -268,12 +272,12 @@ fn telegram_superkit_text_and_caption_quotes_do_not_authorize_controls() {
         lead_idle(&hub);
     }
 
-    let mut own = FakeTelegram::message(105, FakeTelegram::dm(), 7, ask_on);
+    let mut own = FakeTelegram::message(109, FakeTelegram::dm(), 7, ask_on);
     own["date"] = json!(now - 3);
     own["entities"] = json!([{"type": "bold", "offset": 0, "length": 6}]);
     tg.push("message", own);
-    relay_delivered(&hub, "telegram", "7", "105");
-    let (saved, error) = lead.tool(&change(105));
+    relay_delivered(&hub, "telegram", "7", "109");
+    let (saved, error) = lead.tool(&change(109));
     assert!(!error && saved.contains("Superkit is on"), "{saved}");
     assert_eq!(superkit_setting(&hub), "on");
     assert!(hub.stop().success());

@@ -223,11 +223,15 @@ impl TestHub {
     /// so the hub is started by a shell that leaves a poller behind and execs it (same PID): the
     /// poller sends the hub TERM once this test process is gone, and ends with the hub.
     pub fn spawn_hub(&self) -> Child {
+        self.spawn_hub_as(BIN)
+    }
+
+    fn spawn_hub_as(&self, binary: &str) -> Child {
         self.link_bridge();
         let watch = "t=$PPID h=$$; (while kill -0 $t && kill -0 $h; do sleep 1; done; kill -TERM $h) \
                      >/dev/null 2>&1 & exec \"$0\" \"$@\"";
         self.sandboxed("/bin/sh")
-            .args(["-c", watch, BIN, "hub"])
+            .args(["-c", watch, binary, "hub"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -237,8 +241,13 @@ impl TestHub {
 
     /// Starts the hub and waits until `status` answers; returns the time that took.
     pub fn start(&mut self) -> Duration {
+        self.start_as(BIN)
+    }
+
+    /// Reopens this same sandbox's state using an independently built reader.
+    pub fn start_as(&mut self, binary: &str) -> Duration {
         let started = Instant::now();
-        self.child = Some(self.spawn_hub());
+        self.child = Some(self.spawn_hub_as(binary));
         self.wait_ready();
         started.elapsed()
     }

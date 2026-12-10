@@ -10,10 +10,23 @@ struct Delays {
     change_identity: bool,
 }
 
-async fn start(delays: Delays) -> (Result<Started, StartError>, Duration) {
+async fn start(
+    delays: Delays,
+    required_setup: Duration,
+    optional_preparation: Duration,
+) -> (Result<Started, StartError>, Duration) {
     let (client, server) = tokio::io::duplex(4096);
     let began = tokio::time::Instant::now();
     let deadline = began + STARTUP_BUDGET;
+    if !required_setup.is_zero() {
+        tokio::time::sleep(required_setup).await;
+    }
+    let ((), deadline) = crate::host::startup::outside_stock_budget(deadline, async {
+        if !optional_preparation.is_zero() {
+            tokio::time::sleep(optional_preparation).await;
+        }
+    })
+    .await;
     let peer = tokio::spawn(async move {
         let (read, mut write) = tokio::io::split(server);
         tokio::time::sleep(Duration::from_secs(delays.factory)).await;
@@ -60,7 +73,8 @@ async fn start(delays: Delays) -> (Result<Started, StartError>, Duration) {
     });
     let (read, write) = tokio::io::split(client);
     let (tx, rx) = mpsc::channel(EVENT_QUEUE);
-    let result = match Rpc::connect(read, write, STARTUP_BUDGET, Some(tx)).await {
+    let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let result = match Rpc::connect(read, write, left, Some(tx)).await {
         Ok(rpc) => {
             let settings = Settings {
                 deadline: Some(deadline),
@@ -116,12 +130,16 @@ async fn factory_hook_and_binding_share_the_same_sixty_second_deadline() {
         (30, 0, 29, true, 59),
         (30, 0, 31, false, 60),
     ] {
-        let (result, elapsed) = start(Delays {
-            factory,
-            hook,
-            binding,
-            change_identity: false,
-        })
+        let (result, elapsed) = start(
+            Delays {
+                factory,
+                hook,
+                binding,
+                change_identity: false,
+            },
+            Duration::ZERO,
+            Duration::ZERO,
+        )
         .await;
         assert_eq!(
             result.is_ok(),
@@ -133,13 +151,40 @@ async fn factory_hook_and_binding_share_the_same_sixty_second_deadline() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn slow_optional_preparation_does_not_take_time_from_stock_binding() {
+    // Local verification has a short deadline plus cleanup. A worker can need a longer
+    // download, after required worker setup has already spent part of its stock deadline.
+    for (required, optional) in [(0, 7), (25, 20)] {
+        for (stock, accepted) in [(59, true), (61, false)] {
+            let (result, elapsed) = start(
+                Delays {
+                    factory: 15,
+                    hook: 5,
+                    binding: stock - required - 20,
+                    change_identity: false,
+                },
+                Duration::from_secs(required),
+                Duration::from_secs(optional),
+            )
+            .await;
+            assert_eq!(result.is_ok(), accepted, "{result:?}");
+            assert_eq!(elapsed, Duration::from_secs(optional + stock.min(60)));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn repeated_identity_mismatch_holds_without_retry_permission() {
-    let (result, _) = start(Delays {
-        factory: 0,
-        hook: 0,
-        binding: 0,
-        change_identity: true,
-    })
+    let (result, _) = start(
+        Delays {
+            factory: 0,
+            hook: 0,
+            binding: 0,
+            change_identity: true,
+        },
+        Duration::ZERO,
+        Duration::ZERO,
+    )
     .await;
     let error = result.unwrap_err();
     assert!(matches!(
