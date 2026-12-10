@@ -7,6 +7,25 @@
 - Discord voice calls start again. Discord now sends the voice endpoint with a path after the port
   (`host:443/<channel id>`); Cataly dropped it and the voice server answered the handshake with
   404, so the call never started (#692).
+- A form question shows the label wrapped around a textarea, just as it does for an input or a
+  choice list. Prefilled text remains the field's value.
+- Discord intake stops and reports an out-of-order history page instead of retrying the same
+  protocol fault indefinitely.
+
+## 0.2.14 (2026-12-11)
+
+### Added
+
+- `cataly work subagents <key>` shows the owner which subagents OMP is running in a live headless
+  work session.
+- Headless work sessions forward OMP's cost warning through the existing work-alert route without
+  stopping work.
+- The Ops panel and its work-session list show the TODO counts and context use reported by OMP.
+
+### Internal
+
+- The headless session's OMP event filter no longer lists completion, approval and command output
+  frames that OMP always sends outside the filter. Cataly still handles all of them.
 
 ## 0.2.13 (2026-12-10)
 

@@ -763,6 +763,8 @@ impl<R: Runtime> Lanes<R> {
                 .await?,
             ),
             "read" => self.read(key()?, p::COUNT.uint(input)),
+            "subagents" if caller == Caller::Owner => self.subagents(key()?).await,
+            "subagents" => Err("only the owner may read a work session's subagents".into()),
             "interrupt" => {
                 let key = key()?;
                 let _turn = self.turn(key).await?;
@@ -2641,12 +2643,16 @@ mod tests {
                     run: running.run_id,
                     title: running.title,
                     status: ThreadStatus::Working,
+                    todo_counts: None,
+                    context_percent: None,
                 },
                 Line {
                     key: waiting.key,
                     run: waiting.run_id,
                     title: waiting.title,
                     status: ThreadStatus::NeedsYou,
+                    todo_counts: None,
+                    context_percent: None,
                 },
             ]
         );

@@ -92,6 +92,10 @@ impl Control for Hosting {
         each!(self, s => s.refresh().await)
     }
 
+    async fn subagents(&self) -> Result<Vec<crate::proto::WorkSubagent>, String> {
+        each!(self, s => s.subagents().await)
+    }
+
     async fn deliver(&self, delivery: Delivery) -> DeliverOutcome {
         each!(self, s => s.deliver(delivery).await)
     }

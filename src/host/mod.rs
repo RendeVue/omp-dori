@@ -262,6 +262,10 @@ pub(crate) enum SessionEvent {
     QuotaBlocked {
         message: String,
     },
+    /// OMP reached its configured warning threshold without refusing a request.
+    CostWarning {
+        message: String,
+    },
     /// OMP refused a model request at the session's cost cap (`session.maxCost`, `--max-cost`): a
     /// prompt's `cost_cap` result, or the error notice of OMP's cost gate, which also comes in a
     /// goal's own turns, where no prompt is answered. Until the cap is raised OMP sends no request.
@@ -485,6 +489,12 @@ pub(crate) trait Control: Send + Sync + 'static {
     }
     /// Reads the state back (HOST req. 5); a caller may overlap it with its own work.
     fn refresh(&self) -> impl Future<Output = Result<(), String>> + Send;
+    /// Reads the active subagents without subscribing or changing the session.
+    fn subagents(
+        &self,
+    ) -> impl Future<Output = Result<Vec<crate::proto::WorkSubagent>, String>> + Send {
+        std::future::ready(Err("subagent status requires a headless OMP session".into()))
+    }
     fn deliver(&self, delivery: Delivery) -> impl Future<Output = DeliverOutcome> + Send;
     /// Interrupts the running turn; with `turn`, only while the turn running is still that one
     /// ([`running_turn`]), checked once the state is read back, right before the abort.
