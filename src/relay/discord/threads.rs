@@ -13,8 +13,7 @@ use tokio::sync::watch;
 use super::{ChannelRef, Rest, Sent, Snowflake, Upload};
 use crate::config::Config;
 use crate::lanes::attach::File;
-use crate::lanes::{BoxFut, Posted, ThreadStatus, Threads};
-use crate::log;
+use crate::lanes::{BoxFut, NewThread, Posted, ThreadStatus, Threads};
 use crate::relay::http::Kind;
 
 /// The status words earlier versions put in front of a lane thread's title; the next status change
@@ -408,7 +407,7 @@ impl DiscordThreads {
         message: &str,
         title: &str,
         alone: bool,
-    ) -> Result<String, (bool, String)> {
+    ) -> Result<NewThread, (bool, String)> {
         let (rest, config) = self.client().map_err(|e| (false, e))?;
         let (room, message) = (
             id(room).map_err(|e| (false, e))?,
@@ -458,7 +457,7 @@ impl DiscordThreads {
                 )
                 .await
             {
-                Ok(created) => return self.made(&rest, &config, &created, f, owner).await,
+                Ok(created) => return Self::made(rest, &config, &created, f, owner, None),
                 // Never made: the forum was deleted or closed to the bot; the next lane looks again.
                 Err(e) if !e.uncertain && matches!(e.status, Some(403 | 404)) => {
                     self.forget_forum();
@@ -499,32 +498,19 @@ impl DiscordThreads {
             .call(call, Method::POST, &path, Some(body), Kind::Once)
             .await
             .map_err(|e| (e.uncertain, e.why))?;
-        let thread = self.made(&rest, &config, &created, home, owner).await?;
-        // A thread of its own starts without the message, so its first post links it (a post in
-        // a forum starts with the link).
-        if alone && matches!(place.0, Some((_, Some(_)))) {
-            let seed = format!("link:{thread}");
-            if let Posted::Rejected(why) | Posted::Uncertain(why) =
-                self.post_now(&thread, &link, &seed, &[]).await
-            {
-                log::warn(
-                    "work session thread made; the link to its message was not posted",
-                    &[("thread", &thread), ("error", &why)],
-                );
-            }
-        }
-        Ok(thread)
+        let opener = (alone && matches!(place.0, Some((_, Some(_))))).then_some(link);
+        Self::made(rest, &config, &created, home, owner, opener)
     }
 
-    /// The thread Discord made under `home`, with the owner added when asked.
-    async fn made(
-        &self,
-        rest: &Rest,
+    /// Verify the acknowledgment. The lane runs the optional membership write after journaling it.
+    fn made(
+        rest: Arc<Rest>,
         config: &Config,
         created: &Value,
         home: Snowflake,
         owner: Snowflake,
-    ) -> Result<String, (bool, String)> {
+        opener: Option<String>,
+    ) -> Result<NewThread, (bool, String)> {
         let thread = created
             .get("id")
             .and_then(Value::as_str)
@@ -539,18 +525,24 @@ impl DiscordThreads {
                 "Discord's answer named no thread under the source channel".into(),
             ));
         };
-        if config.lanes.thread_member {
-            let _ = rest
-                .call(
-                    "PUT channels/thread-members",
-                    Method::PUT,
-                    &format!("/channels/{thread}/thread-members/{owner}"),
-                    None,
-                    Kind::Idempotent,
-                )
-                .await;
-        }
-        Ok(thread.to_string())
+        let add_owner = config.lanes.thread_member.then(|| {
+            Box::pin(async move {
+                let _ = rest
+                    .call(
+                        "PUT channels/thread-members",
+                        Method::PUT,
+                        &format!("/channels/{thread}/thread-members/{owner}"),
+                        None,
+                        Kind::Idempotent,
+                    )
+                    .await;
+            }) as BoxFut<'static, ()>
+        });
+        Ok(NewThread {
+            id: thread.to_string(),
+            opener,
+            add_owner,
+        })
     }
 }
 
@@ -579,7 +571,7 @@ impl Threads for DiscordThreads {
         message: &'a str,
         title: &'a str,
         alone: bool,
-    ) -> BoxFut<'a, Result<String, (bool, String)>> {
+    ) -> BoxFut<'a, Result<NewThread, (bool, String)>> {
         Box::pin(self.create_now(room, message, title, alone))
     }
 }
@@ -643,7 +635,10 @@ mod tests {
         answers: &[Value],
     ) -> (Result<String, (bool, String)>, Vec<(String, Value)>) {
         let (threads, seen) = rig(channels, guild, answers).await;
-        let made = threads.create_now("30", "40", "T", false).await;
+        let made = threads
+            .create_now("30", "40", "T", false)
+            .await
+            .map(|t| t.id);
         (made, requests(&seen))
     }
 
@@ -737,8 +732,18 @@ mod tests {
             ],
         )
         .await;
-        let made = threads.create_now("30", "40", "T", true).await;
-        assert_eq!(made, Ok("50".to_string()));
+        let made = threads.create_now("30", "40", "T", true).await.unwrap();
+        assert_eq!(made.id, "50");
+        assert_eq!(
+            requests(&seen).len(),
+            3,
+            "creation does not post the separate opener"
+        );
+        let opener = made.opener.unwrap();
+        assert_eq!(
+            threads.post_now(&made.id, &opener, "link:50", &[]).await,
+            Posted::Confirmed
+        );
         let seen = requests(&seen);
         let (line, body) = &seen[2];
         assert!(line.starts_with("POST /api/channels/30/threads "), "{line}");

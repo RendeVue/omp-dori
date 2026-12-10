@@ -346,7 +346,10 @@ Totals: KEEP 12, SIMPLIFY 8, MERGE 4, DROP 4.
     post in the work-session forum is made as before.
 54. Lane thread operations are journaled before the request is sent: source, lane, parent, a
     fingerprint of the requested operation, time, state (pending, created, confirmed), and any
-    thread ID seen. The journal is written atomically and fsynced.
+    thread ID seen. The journal is written atomically and fsynced. Record an acknowledged thread
+    before separate writes. If a standalone thread needs a separate source link, keep it `created`
+    until that post is confirmed; a rejected or uncertain link stops the open and reports the
+    existing thread for inspection. Do not attempt the kickoff or recreate the thread.
 55. Replaying the same operation for the same source returns the confirmed thread without a request.
     A different operation for the same source, a second creation for the same lane, or a pending or
     created entry is refused with an explanation; nothing is recreated. Changed after 0.2.14: a

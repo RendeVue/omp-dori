@@ -349,13 +349,20 @@ pub(crate) fn write(tx: &Transaction<'_>, w: &LaneWrite, now: i64) -> rusqlite::
             state,
             thread,
         } => {
-            tx.execute(
+            let wrote = tx.execute(
                 "INSERT INTO thread_journal (source, lane, parent, operation, state, thread, at_ms) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
-                 ON CONFLICT (source) DO UPDATE SET state = excluded.state, thread = excluded.thread",
+                 ON CONFLICT (source) DO UPDATE SET state = excluded.state, thread = excluded.thread \
+                 WHERE thread_journal.lane = excluded.lane AND thread_journal.operation = excluded.operation \
+                   AND ((thread_journal.state = 'pending' AND excluded.state IN ('created', 'confirmed')) \
+                     OR (thread_journal.state = 'created' AND excluded.state = 'confirmed'))",
                 params![source, lane, parent, operation, state, thread, now],
             )?;
-            LaneDone::Done
+            if wrote == 0 {
+                LaneDone::Refused("a thread creation for this message is pending or differs; nothing was recreated".into())
+            } else {
+                LaneDone::Done
+            }
         }
         LaneWrite::JournalDrop { source } => {
             tx.execute("DELETE FROM thread_journal WHERE source = ?1", [source])?;
