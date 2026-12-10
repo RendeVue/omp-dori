@@ -62,15 +62,15 @@ pub(crate) enum ConnEvent {
 /// TLS, host, port and WebSocket URL of a voice endpoint; plain WebSocket only for a loopback
 /// host (tests). Discord's `VOICE_SERVER_UPDATE` endpoint may carry a path after the port
 /// (`seas.discord.media:443/<channel id>`), and the voice server answers 404 without it.
-fn split(endpoint: &str) -> (bool, String, u16, String) {
+fn split(endpoint: &str) -> (bool, &str, u16, String) {
     let (authority, path) = endpoint
         .find('/')
         .map_or((endpoint, "/"), |at| endpoint.split_at(at));
     let (host, port) = match authority.rsplit_once(':') {
-        Some((h, p)) => (h.to_string(), p.parse().unwrap_or(443)),
-        None => (authority.to_string(), 443),
+        Some((h, p)) => (h, p.parse().unwrap_or(443)),
+        None => (authority, 443),
     };
-    let tls = !matches!(host.as_str(), "127.0.0.1" | "localhost");
+    let tls = !matches!(host, "127.0.0.1" | "localhost");
     let scheme = if tls { "wss" } else { "ws" };
     let url = format!("{scheme}://{host}:{port}{path}?v=8");
     (tls, host, port, url)
@@ -122,8 +122,8 @@ async fn open<H: VoiceHost>(
     join: Join,
     events: mpsc::Sender<ConnEvent>,
 ) -> Result<Conn, String> {
-    let (tls, h, port, url) = split(&join.endpoint);
-    let io = timeout(CONNECT, host.connect(tls, &h, port))
+    let (tls, hostname, port, url) = split(&join.endpoint);
+    let io = timeout(CONNECT, host.connect(tls, hostname, port))
         .await
         .map_err(|_| "voice connect timed out".to_string())??;
     let config = WebSocketConfig::default()
@@ -654,17 +654,14 @@ mod tests {
     fn endpoint_path_reaches_the_url() {
         let (tls, host, port, url) = split("seas.discord.media:443/1580591627750346888");
         assert!(tls);
-        assert_eq!((host.as_str(), port), ("seas.discord.media", 443));
+        assert_eq!((host, port), ("seas.discord.media", 443));
         assert_eq!(url, "wss://seas.discord.media:443/1580591627750346888?v=8");
     }
 
     #[test]
     fn endpoint_without_path_keeps_the_root() {
         let (_, host, port, url) = split("sweetwater-12345.discord.media:2048");
-        assert_eq!(
-            (host.as_str(), port),
-            ("sweetwater-12345.discord.media", 2048)
-        );
+        assert_eq!((host, port), ("sweetwater-12345.discord.media", 2048));
         assert_eq!(url, "wss://sweetwater-12345.discord.media:2048/?v=8");
         assert_eq!(
             split("c-icn.discord.media").3,
