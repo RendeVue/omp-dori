@@ -108,7 +108,7 @@ impl Call {
         let discord = FakeDiscord::start();
         discord.channel(CH, 0, None);
         discord.set_voice(
-            &voice.endpoint,
+            &format!("{}/{VOICE_CH}", voice.endpoint),
             json!({"id": GUILD, "channels": [{"id": VOICE_CH, "type": 2}, {"id": CH, "type": 0}],
             "voice_states": if owner_in {
                 vec![json!({"user_id": OWNER, "channel_id": VOICE_CH, "session_id": "o1"})]
@@ -141,6 +141,7 @@ impl Call {
         };
         if owner_in {
             call.hub.until(WAIT, || call.voice.ready().then_some(()));
+            assert_eq!(call.voice.request_uri(), format!("/{VOICE_CH}?v=8"));
         } else {
             call.hub.until(WAIT, || {
                 let s = call.status();
@@ -327,6 +328,39 @@ fn dropped_voice_reconnects_only_while_owner_remains() {
     assert!(!call.until(Duration::from_secs(9), |c| c.voice.connections() != 2));
     assert_eq!(call.status()["call"], "waiting");
     call.hub.stop();
+}
+
+#[test]
+fn repeated_voice_connection_failures_are_paced_and_leaving_cancels_the_retry() {
+    let mut call = Call::start("websocket", Script::default(), 0, "");
+    assert!(call.until(WAIT, |c| c.status()["present"] == true));
+    call.voice.reject_connections(true);
+    call.voice.disconnect();
+    assert!(call.until(WAIT, |c| c.voice.rejected().len() >= 3));
+    let rejected = call.voice.rejected();
+    for pair in rejected.windows(2) {
+        assert!(
+            pair[1].duration_since(pair[0]) >= Duration::from_secs(1),
+            "failed handshakes must not run back-to-back: {rejected:?}"
+        );
+    }
+    call.voice.reject_connections(false);
+    assert!(call.until(WAIT, |c| c.voice.connections() == 2
+        && c.status()["present"] == true));
+
+    let before = call.voice.rejected().len();
+    call.voice.reject_connections(true);
+    call.voice.disconnect();
+    assert!(call.until(WAIT, |c| c.voice.rejected().len() > before));
+    call.owner_in(false);
+    assert!(call.until(WAIT, |c| c.status()["call"] == "waiting"
+        && c.status()["present"] == false));
+    let after = call.voice.rejected().len();
+    assert!(
+        !call.until(Duration::from_millis(1200), |c| c.voice.rejected().len()
+            != after)
+    );
+    assert!(call.hub.stop().success());
 }
 
 #[test]

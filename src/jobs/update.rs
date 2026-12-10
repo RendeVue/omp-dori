@@ -256,6 +256,21 @@ fn changed(memory: &mut Memory, layout: Option<&Layout>) -> Option<String> {
     (previous != latest).then_some(previous)
 }
 
+/// Detect a version change for the lead's startup wake without consuming the owner's update
+/// notice. The update task still persists the version only when it sends that notice.
+pub(crate) async fn version_changed(jobs: &Jobs, layout: Option<&Layout>) -> bool {
+    match load(jobs).await {
+        Ok(mut memory) => changed(&mut memory, layout)
+            .as_deref()
+            .and_then(Version::parse)
+            .is_some(),
+        Err(error) => {
+            log::warn("previous version not read", &[("error", &error)]);
+            false
+        }
+    }
+}
+
 /// Polls the sessions until nothing is still recovering, or `wait` passes: `None` when the hub
 /// stops meanwhile, else the sessions as last seen (`None` inside while the hub has not said).
 /// Lanes whose recovery episode was seen active are followed to their end.

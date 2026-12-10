@@ -131,8 +131,9 @@ pub(crate) fn parse(value: &Value) -> Result<Vec<Signal>, String> {
     }
 }
 
+/// `text` with token shapes masked, cut; thread text masks the known values once it has cleaned it.
 fn excerpt(text: &str) -> String {
-    let masked = secrets::mask(text);
+    let masked = secrets::mask_shapes(text);
     let mut chars = masked.chars().map(|c| if c.is_control() { ' ' } else { c });
     let mut out: String = chars.by_ref().take(DETAIL).collect();
     if chars.next().is_some() {
@@ -336,6 +337,16 @@ mod tests {
     use serde_json::json;
 
     use crate::sys::fs::tests::scratch;
+
+    /// A known value that starts a link in a check's detail is masked once the thread text has cut
+    /// the link's query, so the query does not show either.
+    #[test]
+    fn a_detail_leaves_known_values_to_the_thread_text() {
+        secrets::learn("https://hooks.example.test/T1/B1");
+        let detail = excerpt("posted https://hooks.example.test/T1/B1?access_token=qq88");
+        let shown = crate::lanes::evidence::thread_text(&detail);
+        assert_eq!(shown, "posted [masked]");
+    }
 
     #[test]
     fn input_accepts_only_command_and_owner_proof_with_valid_options() {

@@ -1800,6 +1800,7 @@ impl<R: Runtime> Lead<R> {
                 | SessionEvent::DialogClosed { .. }
                 | SessionEvent::ModelChanged { .. }
                 | SessionEvent::LinkLost
+                | SessionEvent::CostWarning { .. }
                 | SessionEvent::InterruptUnconfirmed => {}
                 SessionEvent::CostCapped { message } => self.cost_capped(&message),
             }

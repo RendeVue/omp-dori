@@ -2429,6 +2429,36 @@ fn gateway_faults_resume_and_catch_up() {
     assert!(hub.stop().success());
 }
 
+/// DISC-IN req. 31 and 34: an invalid history page stops intake rather than being retried.
+#[test]
+fn discord_stops_on_an_invalid_history_order() {
+    let fake = FakeDiscord::start();
+    let mut hub = relay_hub(&fake, &[], "");
+    let baseline = 800_000_000_000_000_780;
+    fake.put(FakeDiscord::message(CH, baseline, OTHER, "baseline"));
+    hub.start();
+    ready(&hub);
+    let message = FakeDiscord::message(CH, baseline + 1, OWNER, "queued history");
+    fake.put(message.clone());
+    fake.put(message);
+    fake.gw(Gw::Op7);
+    let stopped = hub.until(Duration::from_secs(13), || {
+        let status = status(&hub);
+        (status["health"]["state"] == "stopped").then_some(status)
+    });
+    assert!(
+        stopped
+            .to_string()
+            .contains("history page was not strictly older")
+    );
+    assert!(
+        requests(&hub)
+            .iter()
+            .all(|text| !text.contains("queued history"))
+    );
+    assert!(hub.stop().success());
+}
+
 /// DISC-IN req. 29: live ignored messages cannot move the cursor past an owner message the
 /// catch-up read has not returned yet, after either a fresh READY or a hub restart.
 #[test]
@@ -4403,6 +4433,27 @@ fn answers_and_later_turns_mask_secrets_in_the_outbox_and_retries() {
         .map(Result::unwrap)
         .collect();
     assert_eq!(parts, [(0, answer.into()), (1, later.into())]);
+}
+
+/// A secret the hub's environment holds is masked in its answers, whatever its shape.
+#[test]
+fn a_secret_of_the_hub_environment_is_masked_in_answers() {
+    let fake = FakeDiscord::start();
+    let secret = "Rk5-harbor-env-12";
+    let mut hub = background_hub(&fake, &format!("the key is {secret} now"), None);
+    hub.env
+        .push(("SERVICE_API_KEY".into(), PathBuf::from(secret)));
+    hub.start();
+    ready(&hub);
+    fake.say(FakeDiscord::message(
+        CH,
+        800_000_000_000_000_471,
+        OWNER,
+        "which key?",
+    ));
+    let creates = fake.wait_creates(1, WAIT);
+    assert_eq!(creates[0].body["content"], "the key is [masked] now");
+    assert!(hub.stop().success());
 }
 
 /// A turn a background job's result starts after the answer never replaces it: the answer is the

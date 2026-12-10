@@ -185,6 +185,14 @@ const EVAL_OWNERS: &str = "Not answered: an eval approval is the owner's own. He
 the buttons on its card in the work session's thread (remote approvals on) or with `cataly work answer` \
 at the machine. You may deny it; otherwise tell him it waits.";
 
+/// How this hub startup reports recovery. A version change already has an owner notice.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RestartNotice {
+    Quiet,
+    Restart,
+    VersionChange,
+}
+
 /// Who calls (DESIGN 9.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Caller {
@@ -763,6 +771,8 @@ impl<R: Runtime> Lanes<R> {
                 .await?,
             ),
             "read" => self.read(key()?, p::COUNT.uint(input)),
+            "subagents" if caller == Caller::Owner => self.subagents(key()?).await,
+            "subagents" => Err("only the owner may read a work session's subagents".into()),
             "interrupt" => {
                 let key = key()?;
                 let _turn = self.turn(key).await?;
@@ -2641,12 +2651,16 @@ mod tests {
                     run: running.run_id,
                     title: running.title,
                     status: ThreadStatus::Working,
+                    todo_counts: None,
+                    context_percent: None,
                 },
                 Line {
                     key: waiting.key,
                     run: waiting.run_id,
                     title: waiting.title,
                     status: ThreadStatus::NeedsYou,
+                    todo_counts: None,
+                    context_percent: None,
                 },
             ]
         );

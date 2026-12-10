@@ -2,8 +2,50 @@
 
 ## Unreleased
 
+### Fixes
+
+- Discord voice waits one second between failed connection attempts. A ready call still gets an
+  immediate reconnect, and leaving the voice channel cancels any waiting retry (#697).
+- A health file listed twice, in one health job or across two, is one check: it takes one strike per
+  tick, so the default two strikes need two bad ticks before `health.problem`, and its shortest
+  `max_age` applies.
+- An update the owner asks Cataly for now gets the hub's `CATALY_RELEASE_KEY`, as `cataly update`
+  in a shell does. A build without a compiled-in release key no longer stops such an update before
+  it can check the release's signature. Only the update gets the key; other child processes do
+  not, and a published release still uses its compiled-in key.
+- A chat-requested hub restart checks existing work and replies to the original message even
+  without an explicit follow-up. A service restart that recovers work sessions also reports
+  the recovery counts and wakes the lead, without restarting paused work. An update that changes
+  the running version wakes the lead even when work was idle, without adding a second update notice.
+- Discord voice calls start again. Discord now sends the voice endpoint with a path after the port
+  (`host:443/<channel id>`); Cataly dropped it and the voice server answered the handshake with
+  404, so the call never started (#692).
+- A form question shows the label wrapped around a textarea, just as it does for an input or a
+  choice list. Prefilled text remains the field's value.
+- Discord intake stops and reports an out-of-order history page instead of retrying the same
+  protocol fault indefinitely.
+
+## 0.2.14 (2026-12-11)
+
+### Added
+
+- `cataly work subagents <key>` shows the owner which subagents OMP is running in a live headless
+  work session.
+- Headless work sessions forward OMP's cost warning through the existing work-alert route without
+  stopping work.
+- The Ops panel and its work-session list show the TODO counts and context use reported by OMP.
+
+### Internal
+
+- The headless session's OMP event filter no longer lists completion, approval and command output
+  frames that OMP always sends outside the filter. Cataly still handles all of them.
+
+## 0.2.13 (2026-12-10)
+
 ### Upgrade notes
 
+- OMP 19.4.8 is still the newest tested release; 19.1.1 is still the minimum. The contract
+  suite also passes on OMP 19.4.10.
 - The 0.2.10 command spellings, kept with a warning in 0.2.11 and 0.2.12, are gone. `cataly lead …`,
   `cataly lane …`, `slot`, `limits`, `stats`, `pr follow|unfollow`, `job enable|disable|list`,
   `voice restart|status`, `worker list`, `lane list|board|status`, `discord|telegram|slack status`,
@@ -72,6 +114,11 @@
   guidance tells it to read `docs/config.md` at the running version's tag instead of answering
   from memory. A work session's proof names what it did not check, in its `evidence`, so you see
   that on the proof card. Both are guidance only; no setting, tool input or stored field changes.
+- A work session checks a tool call that a restart cut short before repeating it. When the session
+  comes back, OMP gives such a call a result saying its outcome is unknown (or "No result
+  provided" when OMP could not record its exit), though the call may have run (a push, a message
+  sent); the work session's guidance now says to check what it did first, as it already did for a
+  push, merge or deploy whose outcome is unclear. Guidance only.
 - A quota job warns when a limit is on its way to run out before it resets. The level alerts
   say how much is used; they do not say that a weekly limit at 60 % with four days to go will not
   last. Once in a limit's window, when the average rate of the window so far uses the limit up
@@ -165,9 +212,16 @@
   (`progress` in `--json` and in `work.status`; absent while OMP reports none, and for a session
   in the terminal runtime). `cataly status chat` shows the same for Cataly's own session. It
   costs no model call and no Discord post or edit, and nothing new is stored.
+- Posts, cards, thread text, log lines and the recall store mask the secret values the hub holds
+  wherever they appear as written, whatever their shape: its relay tokens and voice key once
+  read, and the environment variables it started with whose name ends like a secret's
+  ([Tokens and keys](docs/config.md#tokens-and-keys)). A token replaced in its file stays masked
+  until the hub restarts.
 
 ### Fixes
 
+- Attempt receipt cleanup no longer stops at a receipt it cannot remove. It keeps that receipt,
+  logs why, and goes on with the rest.
 - Replacing a one-line configuration value now keeps its trailing TOML comment.
 - A work session's report keeps its line breaks and blank lines in its thread post, so a list or
   several paragraphs read as written instead of as one long line. Paths, links and secret-shaped
@@ -189,6 +243,9 @@
   belongs to, and nothing is stored.
 - When a headless work session is busy, a refused model change now tells the caller when to
   retry. The request is not queued and does not change the current model.
+- Rule 0 now also refuses the spend behind `doas`, in an `env -S` (`--split-string`) string, and as
+  a `find -exec`, `-execdir`, `-ok` or `-okdir` action. Before, these let it through; other `find`
+  words and `env` options stay text.
 - The bridge link is placed and looked for where OMP reads it when `PI_CONFIG_DIR` names OMP's
   profile folder: `~/<PI_CONFIG_DIR>/agent/extensions`, as OMP 19.1.1 and later resolve it. Cataly
   passed the variable on to OMP but kept the link in `~/.omp/agent/extensions`, so a hub started
@@ -196,6 +253,16 @@
   started with the variable now makes the link there by itself; `PI_CODING_AGENT_DIR` still wins,
   and a hub with neither is unchanged. The hub's own `cataly` children and a worker's
   `cataly update` get the variable too, so they resolve the same folder.
+- A pull request Cataly follows for a work session now reports in that session's thread too, as
+  the spec has it (WS-24). `pr.follow` took only the PR and the job, so new feedback, failed checks,
+  a push by someone else, merge, close and reopen of a PR a work session opened went only to the
+  `pr` job's destinations, never to the thread where you follow that work. `pr.follow` now takes
+  `key` (an open work session) and `thread` (`discord:<thread>`, or `none`; by default the
+  session's own thread, else the room it started from, as its alerts). Those events go there as
+  well while the session is open, and every event of the PR names the session; following again
+  replaces both and keeps the start, and `cataly pr list` shows them. A PR followed without a
+  work session, or for one that is closed or gone, reports as before. 0.2.11 and 0.2.12 read a
+  linked follow as a plain one.
 - With `[cataly] work_threads = "cataly"`, Cataly's answer to the message a work session's thread
   was started from (`work.open` with `thread_from`) goes into that thread, after the kickoff,
   instead of into the channel as the reply. The thread is Cataly's in that mode, so its answer
@@ -226,6 +293,9 @@
 
 ### Internal
 
+- `DESIGN.md` 9.1 states that another OMP extension can replace a bash call's input after
+  Cataly's shell veto judged it, and that Cataly cannot refuse or detect that through OMP's public
+  surfaces: extensions are trusted code, outside the veto's accidental-command boundary.
 - New tests: a new lead without `[cataly] cwd` works in `~/cataly-lead` (owner-only); a lead
   started in the home folder resumes there without making that folder, and only a fresh one
   moves; stream jobs run in the set folder, else the anchored session's, else the new default.

@@ -39,10 +39,16 @@ Use `cataly status work [key] --all` to include closed sessions, and `--json` fo
 `cataly health` diagnoses problems; `cataly status --install` checks the installation.
 A work session's line also shows its todo progress and how full its context window is, as OMP last
 reported them (`progress` in `--json`); `cataly status chat` shows the same for Cataly's session.
+The Ops panel and its work-session list show the same TODO counts and context percentage when
+available. The panel uses its normal refresh interval.
 `cataly status work <key>` shows original pending dialog IDs and short titles. Read one complete prompt
 with `cataly status work <key> --dialog <id>` (JSON, read in bounded pages), then answer with
 `cataly work answer <key> <dialog-id> '<JSON answer>'` when a question card is unavailable.
 If the prompt changes during a paged read, the read is refused rather than mixing versions.
+
+Run `cataly work subagents <key>` to see the IDs, agent names and states OMP reports for
+active subagents in a live headless work session. Use `--json` for structured output.
+Only the owner can run this command. It does not start or cancel any agents.
 
 Separate relay status, job/worker list, and stats commands became `cataly status` areas. Ask
 Cataly to manage jobs, follow pull requests, restart voice, or manage a work session. The `cataly chat`
@@ -100,6 +106,11 @@ trimmed, must not be empty). Default locations, next to the config file:
 
 Every `token_file` / `key_file` value must be an absolute path. A token file that is missing, empty,
 owned by someone else or readable by others is refused, and the error names only the path.
+
+The hub also masks, wherever they appear as written, the secrets it holds: these tokens and the
+voice key once read, and the environment variables it started with whose name ends like a secret's
+(`…_KEY`, `…TOKEN`, `…SECRET`, `…PASSWORD`, …). Values under 8 characters or with a blank are
+left out. A token replaced in its file stays masked until the hub restarts.
 
 ## Checking, writing and applying the file
 
@@ -817,6 +828,8 @@ the same way:
   then ends with OMP's `cost_cap` error until the cap is raised; a slash command OMP answers
   itself still completes.
 - A cost warning (`session.warnCost`, `--warn-cost=1`) only warns once; spending goes on.
+  For headless work sessions, Cataly forwards it as a non-urgent work alert, following
+  `[work] owner_alerts`.
 - A time limit (`--max-time=1h`, or positive seconds) ends the session's model turns that long
   after OMP started it: the session stays up and answers status requests, but runs no more model
   turns, and a new prompt ends without one.
@@ -932,7 +945,10 @@ ignore = ["bridge"]
 
 Each newer stable release is announced once, never one you rolled back from. The notice only
 tells you; say "update" to Cataly, or run `cataly update`, and it installs (it restarts a running
-hub on the new version; see the README).
+hub on the new version; see the README). A build without a compiled-in release key checks the
+release's signature with the public key in `CATALY_RELEASE_KEY` (64 hex digits). An update you ask
+Cataly for gets the hub's own value, so set it where the hub runs (for a service, in
+`secrets/service.env`).
 After the hub first runs a different version than its previous run, it says once that it was
 updated (or rolled back) and which sessions it resumed; an ordinary restart says nothing. Both go
 out like any job post (no mentions) and are not sent to Cataly as work. Without `destinations`
@@ -1288,6 +1304,13 @@ Events: `github.pr` (`repo`, `number`, `title`, `state`, `author`, `url`),
 Follows the PRs you ask Cataly to follow: new feedback from someone else, newly failed checks,
 pushes, merge, close and reopen. Keys: `gh`, `login`, `bots`, `emails` as for `github`.
 
+Cataly can follow a PR for a work session, with that session's key and optionally a thread
+(`discord:<thread>`, or `none`; by default the session's own thread, else the room it started
+from, as its alerts). While the session is open, the PR's urgent events (all but `pr.baseline`)
+also go there, and each event of the PR carries `lane` and `thread` among its fields. Following
+again replaces the session and thread and keeps the start; unfollowing ends both. A PR followed
+for no work session, or for one that is closed or gone, goes to the job's destinations only.
+
 Each tick asks GitHub once (one `gh api graphql` call for all followed PRs) which open ones changed
 since they were last read: state, head, comments, reviews, review threads and the checks of the
 head. Only a changed PR is then read in full, with six `gh api` calls, and what is reported comes
@@ -1378,7 +1401,7 @@ as `host.low` and `host.cleared`; every other check as `health.problem` and `hea
 | Key | Type | Default | Allowed | What it does |
 |---|---|---|---|---|
 | `strikes` | integer | `2` | 1–5 | Consecutive bad ticks before a problem is reported. |
-| `files` | list of tables | `[]` | each `{ path = "<absolute>", max_age = "12h" }`; `max_age` 1m–8760h, default 12h | Files that must have changed within `max_age` (check `file.<path>`). |
+| `files` | list of tables | `[]` | each `{ path = "<absolute>", max_age = "12h" }`; `max_age` 1m–8760h, default 12h | Files that must have changed within `max_age` (check `file.<path>`). A path listed more than once, here or in another health job, is one check against its shortest `max_age`. |
 
 Events: `health.problem` (`check`, `detail`), `health.cleared` (`check`), `host.low` (`cause`:
 `disk`, `memory` or both; `detail`), `host.cleared`.

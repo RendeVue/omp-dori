@@ -12,6 +12,7 @@
 
 use std::convert::Infallible;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -22,7 +23,7 @@ use hyper::service::service_fn;
 use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
 /// A response body fed from a channel, so chunks can be spaced in time.
 pub struct ChannelBody(mpsc::Receiver<Bytes>);
@@ -49,6 +50,14 @@ pub struct FakeModel {
     arrivals: Arc<Mutex<Vec<Instant>>>,
 }
 
+/// Holds the `held` model's first response until the test releases it.
+#[derive(Default)]
+pub struct ModelHold {
+    pub requested: Notify,
+    pub release: Notify,
+    used: AtomicBool,
+}
+
 /// Context window of every fake model: a real model's size. OMP switches to a fallback only when
 /// the lead's system prompt and tools fit the candidate beside its reserve, so a small window
 /// would decide which model a test reaches as the lead's prompt grows.
@@ -72,13 +81,17 @@ pub fn models_yml(port: u16, ids: &[&str]) -> String {
 
 impl FakeModel {
     pub fn start() -> Self {
+        Self::start_with_hold(None)
+    }
+
+    pub fn start_with_hold(hold: Option<Arc<ModelHold>>) -> Self {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let bodies = Arc::new(Mutex::new(Vec::new()));
         let arrivals = Arc::new(Mutex::new(Vec::new()));
-        let shared = (
+        let records = (
             Arc::clone(&seen),
             Arc::clone(&bodies),
             Arc::clone(&arrivals),
@@ -94,9 +107,11 @@ impl FakeModel {
                     let Ok((stream, _)) = listener.accept().await else {
                         continue;
                     };
-                    let shared = shared.clone();
+                    let records = records.clone();
+                    let hold = hold.clone();
                     tokio::spawn(async move {
-                        let service = service_fn(move |req| answer(req, shared.clone()));
+                        let service =
+                            service_fn(move |req| answer(req, records.clone(), hold.clone()));
                         let _ = hyper::server::conn::http1::Builder::new()
                             .serve_connection(TokioIo::new(stream), service)
                             .await;
@@ -212,6 +227,7 @@ async fn anthropic_response(tx: &mpsc::Sender<Bytes>, model: &str, refuse: bool)
 async fn answer(
     req: Request<Incoming>,
     (seen, bodies, arrivals): Records,
+    hold: Option<Arc<ModelHold>>,
 ) -> Result<Response<ChannelBody>, Infallible> {
     let arrived = Instant::now();
     // OMP's model discovery (`GET`, sent during these sessions by OMP 19.4.2) is no model request:
@@ -252,6 +268,13 @@ async fn answer(
         .as_array()
         .is_some_and(|m| m.last().is_some_and(|l| l["role"] == "tool"));
     tokio::spawn(async move {
+        if model == "held"
+            && let Some(hold) = hold
+            && !hold.used.swap(true, Ordering::Relaxed)
+        {
+            hold.requested.notify_one();
+            hold.release.notified().await;
+        }
         if messages_api {
             return anthropic_response(&tx, &model, text.contains("REFUSE")).await;
         }

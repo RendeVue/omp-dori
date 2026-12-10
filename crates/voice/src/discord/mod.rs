@@ -20,6 +20,8 @@ use crate::settings::Settings;
 
 /// Every non-ready state shares one deadline for recovery (VOICE req. 53).
 const READY: Duration = Duration::from_secs(30);
+/// Pace failed handshakes without delaying the first recovery of a ready connection.
+const RETRY: Duration = Duration::from_secs(1);
 /// A disconnect lasting this long tears the connection down...
 const DOWN: Duration = Duration::from_secs(5);
 /// ...and the bot rejoins this long after.
@@ -45,6 +47,7 @@ pub(crate) struct Voice<H: VoiceHost> {
     conn_ready: bool,
     not_ready_since: Option<Instant>,
     down_since: Option<Instant>,
+    retry_at: Option<Instant>,
     rejoin_at: Option<Instant>,
     joined: bool,
 }
@@ -65,6 +68,7 @@ impl<H: VoiceHost> Voice<H> {
             conn_ready: false,
             not_ready_since: None,
             down_since: None,
+            retry_at: None,
             rejoin_at: None,
             joined: false,
         }
@@ -88,6 +92,7 @@ impl<H: VoiceHost> Voice<H> {
             let wake = [
                 self.not_ready_since.map(|t| conn::deadline(t, READY)),
                 self.down_since.map(|t| conn::deadline(t, DOWN)),
+                self.retry_at.map(|t| conn::deadline(t, Duration::ZERO)),
                 self.rejoin_at.map(|t| conn::deadline(t, Duration::ZERO)),
             ]
             .into_iter()
@@ -117,11 +122,7 @@ impl<H: VoiceHost> Voice<H> {
                             }
                         }
                         ConnEvent::Down(why) => {
-                            self.host.log(&format!("voice connection down: {why}"));
-                            self.conn_ready = false;
-                            self.conn = None;
-                            self.down_since.get_or_insert(Instant::now());
-                            self.connect(&events_tx);
+                            self.connection_down(&why, &events_tx);
                         }
                         ConnEvent::Fatal(why) => break Err(why),
                     }
@@ -147,6 +148,10 @@ impl<H: VoiceHost> Voice<H> {
                         if self.owner_in {
                             self.rejoin_at = Some(now + REJOIN);
                         }
+                    }
+                    if self.retry_at.is_some_and(|t| now >= t) {
+                        self.retry_at = None;
+                        self.connect(&events_tx);
                     }
                     if self.rejoin_at.is_some_and(|t| now >= t) {
                         self.rejoin_at = None;
@@ -178,6 +183,20 @@ impl<H: VoiceHost> Voice<H> {
         result
     }
 
+    fn connection_down(&mut self, why: &str, events: &mpsc::Sender<ConnEvent>) {
+        self.host.log(&format!("voice connection down: {why}"));
+        let was_ready = self.conn_ready;
+        self.conn_ready = false;
+        self.conn = None;
+        let now = Instant::now();
+        self.down_since.get_or_insert(now);
+        if was_ready {
+            self.connect(events);
+        } else {
+            self.retry_at = Some(now + RETRY);
+        }
+    }
+
     async fn on_gateway(
         &mut self,
         event: GatewayEvent,
@@ -195,6 +214,8 @@ impl<H: VoiceHost> Voice<H> {
                     self.teardown().await;
                     self.checked = false;
                     self.owner_in = false;
+                } else if self.conn.is_none() && self.down_since.is_some() {
+                    self.connect(events);
                 }
             }
             GatewayEvent::Guild {
@@ -298,12 +319,18 @@ impl<H: VoiceHost> Voice<H> {
         self.bot_in = false;
         self.not_ready_since = None;
         self.down_since = None;
+        self.retry_at = None;
         self.rejoin_at = None;
     }
 
     /// Starts a connection once the session ID and the server are known.
     fn connect(&mut self, events: &mpsc::Sender<ConnEvent>) {
-        if !self.owner_in || !self.joined || !self.gateway_up || !self.bot_in {
+        if self.retry_at.is_some()
+            || !self.owner_in
+            || !self.joined
+            || !self.gateway_up
+            || !self.bot_in
+        {
             return;
         }
         let (Some(bot), Some(session_id), Some((token, endpoint))) =

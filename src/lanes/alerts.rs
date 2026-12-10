@@ -14,6 +14,12 @@ use crate::jobs::event::{Emit, EventKind, Severity, TEXT_MAX, one_line};
 use crate::log;
 use crate::sys::now_ms;
 
+const COST_WARNING: &str = "cost warning";
+const COST_WARNING_WORDS: (&str, &str) = (
+    "OMP 비용 경고 기준에 도달했습니다. 작업은 계속합니다.",
+    "OMP reached its cost warning threshold. Work continues.",
+);
+
 /// What the owner reads for one alert, in each language.
 #[derive(Debug)]
 struct Said {
@@ -104,6 +110,7 @@ fn said(key: &str, what: &str) -> Said {
             "보류 중에 턴을 시작했습니다. 계속하라고 하실 때까지 보류 상태입니다.",
             "It started a turn while on hold; it stays on hold until you continue it.",
         ),
+        COST_WARNING => COST_WARNING_WORDS,
         // Short first line; the ways to go on follow on lines of their own, so a post that cuts
         // each line at 400 characters keeps them whatever the key.
         "cost cap reached" => (
@@ -174,6 +181,10 @@ impl<R: Runtime> Lanes<R> {
         self.raise(key, Alert::new(what, detail, urgent)).await;
     }
 
+    pub(super) async fn cost_warning(&self, key: &str, detail: &str) {
+        self.alert(key, COST_WARNING, detail, false).await;
+    }
+
     pub(super) async fn alert_reopen_held(&self, key: &str, detail: &str) {
         let alert = Alert {
             recovery_result: true,
@@ -204,6 +215,10 @@ impl<R: Runtime> Lanes<R> {
                 "\nheld: {}; the work and worktree are kept",
                 alert.detail
             );
+        }
+        if alert.what == COST_WARNING {
+            words.push('\n');
+            words.push_str(alert.detail);
         }
         let tell_owner = alert.urgent || config.lanes.owner_alerts;
         let emit = Emit::new(EventKind::LaneAlert, Severity::Warning, alert.urgent, key)

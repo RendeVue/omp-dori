@@ -176,7 +176,8 @@ pub(crate) fn cut(text: &str, max: usize) -> String {
 /// name or password), backticks as plain quotes. Punctuation around a word is kept around its
 /// replacement, so "/etc/hosts," becomes "[path removed],".
 pub(crate) fn thread_text(text: &str) -> String {
-    clean_words(&crate::sys::secrets::mask(&display(text)))
+    let shown = clean_words(&crate::sys::secrets::mask_shapes(&display(text)));
+    crate::sys::secrets::mask_known(&shown).into_owned()
 }
 
 /// [`thread_text`] with the text's lines kept ([`display_lines`]), each line cleaned the same way.
@@ -185,12 +186,12 @@ pub(crate) fn thread_text(text: &str) -> String {
 /// spans than masking the folded text, the text goes folded, as [`thread_text`].
 pub(crate) fn thread_lines(text: &str) -> String {
     let kept = display_lines(text);
-    let masked = crate::sys::secrets::mask(&kept);
-    if display(&masked) != crate::sys::secrets::mask(&display(text)) {
+    let masked = crate::sys::secrets::mask_shapes(&kept);
+    if display(&masked) != crate::sys::secrets::mask_shapes(&display(text)) {
         return thread_text(text);
     }
     let lines: Vec<String> = masked.split('\n').map(clean_words).collect();
-    lines.join("\n")
+    crate::sys::secrets::mask_known(&lines.join("\n")).into_owned()
 }
 
 /// One line of masked text as the thread shows it: see [`thread_text`].
@@ -252,6 +253,20 @@ mod tests {
             ..ReportInput::default()
         };
         assert!(check_report(&input).is_ok());
+    }
+
+    /// A known value is masked in what the thread shows, after the link cleaner cut its query.
+    #[test]
+    fn thread_text_masks_known_values_after_cleaning() {
+        crate::sys::secrets::learn("https://hooks.example.test/T0/B0");
+        let text = "hook https://hooks.example.test/T0/B0?access_token=qq77 sent";
+        for shown in [thread_text(text), thread_lines(text)] {
+            assert!(
+                !shown.contains("hooks.example") && !shown.contains("qq77"),
+                "{shown}"
+            );
+            assert!(shown.contains("[masked] sent"), "{shown}");
+        }
     }
 
     /// Thread text is masked by `secrets::mask` (the home directory, secrets), then cleaned.

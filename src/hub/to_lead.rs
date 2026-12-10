@@ -83,8 +83,8 @@ fn identity_of(e: &EventRecord) -> String {
 }
 
 /// Establish the first cursor before session recovery can emit events. Existing installations
-/// retain their cursor; a new installation skips only events that predate this startup.
-pub(super) async fn prepare(store: &crate::store::Store) -> Result<(), String> {
+/// retain their cursor and return true; a new installation skips events that predate this startup.
+pub(super) async fn prepare(store: &crate::store::Store) -> Result<bool, String> {
     let (cursor, last) = store
         .read(|r| Ok((r.meta("lead_cursor")?, r.last_event_id()?)))
         .await
@@ -98,7 +98,7 @@ pub(super) async fn prepare(store: &crate::store::Store) -> Result<(), String> {
             .await
             .map_err(|e| e.to_string())?;
     }
-    Ok(())
+    Ok(cursor.is_some())
 }
 
 async fn cursor(hub: &Hub) -> Result<i64, String> {
@@ -187,6 +187,12 @@ fn text_of(e: &EventRecord, executable: &std::path::Path, files: Option<&ReportF
     } else {
         format!("[event {}] {}", e.kind, e.text)
     };
+    if e.kind == EventKind::HubResumed.name() && e.urgent {
+        text.push_str(
+            "\nCheck the current status of existing work using read-only evidence. Do not \
+             restart, replay, start or unpause any work on account of this notice.",
+        );
+    }
     if e.kind == EventKind::WorkMessage.name()
         && let Some(needs) = field(e.fields.as_deref(), "needs")
     {
