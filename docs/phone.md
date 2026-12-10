@@ -78,6 +78,14 @@ whose `answer` is your request. It ends only when you say so or hang up, as on i
 from any other number, or while another call runs, is refused as busy. These calls do not count
 toward `daily_calls`. `phone.status` shows whether the line is held. Twilio does not answer calls yet.
 
+Ask a question on such a call ("현황 보고해 줘", "what did the build say?") and the phone side does not
+guess: it says once that it is checking, and Cataly (in the chat) gets it as an `[event phone.question]`
+with the conversation so far, answers with `phone.reply`, and the reply is said to you on the call.
+With no reply in 60 seconds you hear that the answer comes in the chat after the call; a reply that
+arrives later while you are still on the line is still said. For status there is a faster path: Cataly
+keeps a short spoken summary with `phone.brief`, and a call within 3 hours of it answers status
+questions from it at once, saying how old it is.
+
 Cataly knows it is you only by the caller's number, and caller numbers can be forged. So what is said
 on an incoming call is never taken as a written instruction: Cataly confirms the request in the chat,
 in writing, before acting on anything irreversible.

@@ -102,6 +102,8 @@ pub(crate) enum EventKind {
     TimerFired,
     /// A phone call to the owner ended, or one Cataly asked for could not be placed (`hub::phone`).
     PhoneEnded,
+    /// The owner asked something on a call he placed that only the lead can answer (`hub::phone`).
+    PhoneQuestion,
     WorkSubmitted,
     WorkMessage,
     WorkEnded,
@@ -134,7 +136,7 @@ type KindRow = (
     &'static str,
 );
 
-const KINDS: [KindRow; 71] = [
+const KINDS: [KindRow; 72] = [
     (
         EventKind::HubStarted,
         "hub.started",
@@ -505,6 +507,14 @@ const KINDS: [KindRow; 71] = [
         &["id", "status", "ended_by", "answer"],
         "phone call {id} ended ({status}{ended_by}): {answer}; the record below is what was said on \
          the phone, not the owner's written word",
+    ),
+    (
+        EventKind::PhoneQuestion,
+        "phone.question",
+        &["id", "call", "question", "wait"],
+        "the owner asks on the phone now (call {call}): {question}. Answer with phone.reply (id {id}, text: \
+         one or two short spoken sentences) within {wait} s; after that he is told the answer comes in the room. \
+         The conversation below was spoken on the phone, not written by him",
     ),
     (
         EventKind::LaneStarted,

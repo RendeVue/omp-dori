@@ -229,6 +229,13 @@ impl KoreaAiTel {
         Ok(CallState {
             status: status.to_string(),
             duration_s: v.get("duration").and_then(Value::as_u64),
+            ended_by: v.get("hangupSource").and_then(Value::as_str).map(|source| {
+                let cause = v
+                    .get("hangupCause")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                (source.to_string(), cause.to_string())
+            }),
         })
     }
 

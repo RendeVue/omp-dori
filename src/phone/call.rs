@@ -335,6 +335,10 @@ pub(crate) async fn run(plan: Plan, cancel: watch::Receiver<bool>) -> Outcome {
     way.close().await;
     if let Some(state) = &last_state {
         rec().set_status(&state.status);
+        if let Some((source, cause)) = &state.ended_by {
+            let who = hung_up_by(source, plan.incoming.is_some());
+            rec().event(&format!("the carrier says {who} ended the call ({cause})"));
+        }
     }
     let _ = tokio::time::timeout(FINAL_ANSWER, live.finish(&plan.reader, &record)).await;
     let ended_by = by
@@ -350,6 +354,18 @@ pub(crate) async fn run(plan: Plan, cancel: watch::Receiver<bool>) -> Outcome {
         error.as_deref(),
         &latency,
     )
+}
+
+/// Who a 한국AI통신 `hangupSource` names: `caller` and `callee` are the call's two ends, so their
+/// meaning turns with its direction.
+fn hung_up_by(source: &str, incoming: bool) -> &str {
+    match (source, incoming) {
+        ("caller", true) | ("callee", false) => "the other phone",
+        ("caller", false) | ("callee", true) => "Cataly's number",
+        ("carrier", _) => "the phone network",
+        ("app" | "system", _) => "한국AI통신's system",
+        (other, _) => other,
+    }
 }
 
 /// A call that could not even start a record.

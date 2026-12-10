@@ -29,6 +29,8 @@ use std::path::{Path, PathBuf};
 use crate::config::Language;
 use crate::config::phone::{Carrier, PhoneSettings};
 
+pub(crate) use bridge::{Lead, LeadAsk};
+
 /// Escalations waiting for their time, kept across hub restarts.
 pub(crate) const PENDING_FILE: &str = "pending.json";
 
@@ -180,6 +182,8 @@ pub(crate) fn plan(
             },
             other: other.clone(),
             inbound,
+            lead: None,
+            brief: None,
         },
         reader: answer::Reader {
             base: settings.api_base.clone(),

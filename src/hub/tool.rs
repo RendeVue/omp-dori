@@ -107,7 +107,10 @@ pub(crate) fn definition(name: &str) -> Value {
     reason?, message?: only his own message asking for a call now): calls after escalate_after unless he answers \
     in room, within his hours; phone.call with number (someone else, only on his own request: message, question = \
     his instructions, zone? when abroad); the result comes as [event phone.ended], also after the owner \
-    called the 070 (inbound); phone.cancel (id?): drops a waiting escalation.",
+    called the 070 (inbound); phone.cancel (id?): drops a waiting escalation; phone.reply (id, text): answers \
+    [event phone.question] while he is still on the phone (within its wait), one or two short sentences Cataly says \
+    to him; phone.brief (text: a short spoken status summary, empty removes it): Cataly answers his status questions \
+    from it at once when he calls within 3 h.",
         "parameters": crate::params::parameters(crate::params::Tool::Lead),
     })
 }

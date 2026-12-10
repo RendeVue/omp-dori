@@ -310,7 +310,7 @@ params! {
     /// Include closed, retired and inactive ones.
     ALL: "all", Type::Flag, "include closed and inactive ones", [Lead], false;
     /// A message's idempotency key.
-    ID: "id", Type::Text, "work.send: a stable message ID; answer: only the occurrence ID a timer.fired event names for that message (each occurrence's follow-up posts once); phone.cancel: the escalation", [Lead], false;
+    ID: "id", Type::Text, "work.send: a stable message ID; answer: only the occurrence ID a timer.fired event names for that message (each occurrence's follow-up posts once); phone.cancel: the escalation; phone.reply: the question ID in [event phone.question]", [Lead], false;
     /// An inbox entry's number.
     INDEX: "index", Type::Int, "inbox.confirm: the entry's number as op inbox lists it", [Lead], false;
     /// A voice reply's subject.
@@ -318,7 +318,7 @@ params! {
     /// The work session's existing thread.
     THREAD: "thread", Type::Text, "the work session's thread", [Lead], false;
     /// The text of the operation.
-    TEXT: "text", Type::Text, "the report or answer text; timer.set: the note handed back when it fires", [Lead, Lane], false;
+    TEXT: "text", Type::Text, "the report or answer text; timer.set: the note handed back when it fires; phone.reply: what Cataly says to the owner on the call; phone.brief: the status summary Cataly reads when he calls", [Lead, Lane], false;
     /// Another room to answer in.
     ROOM: "room", Type::Text, "answer: another room to post the answer in; relay.recover: the held room as <relay>:<id>; phone.call: where you asked the question", [Lead], false;
     /// Files posted as Discord attachments.

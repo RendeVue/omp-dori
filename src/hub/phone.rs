@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, oneshot, watch};
 
 use super::Hub;
 use crate::config::Config;
@@ -28,6 +28,14 @@ use crate::sys::now_ms;
 const TICK: Duration = Duration::from_secs(15);
 /// Escalations kept at most.
 const PENDING_MAX: usize = 20;
+/// How long Cataly keeps the owner waiting on the phone for the lead's reply.
+const LEAD_WAIT: Duration = Duration::from_secs(60);
+/// The lead's status summary for calls (`phone.brief`), in the phone folder.
+const BRIEF_FILE: &str = "brief.md";
+/// An older summary is not read to him.
+const BRIEF_FRESH: Duration = Duration::from_hours(3);
+/// The summary's longest text, in characters.
+const BRIEF_MAX: usize = 2000;
 
 /// One escalation waiting for its time.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,6 +59,14 @@ struct Running {
     live: PathBuf,
 }
 
+/// A question from the phone waiting for the lead's `phone.reply`.
+#[derive(Debug)]
+struct Asked {
+    id: String,
+    call: String,
+    reply: oneshot::Sender<String>,
+}
+
 #[derive(Debug, Default)]
 struct State {
     running: Option<Running>,
@@ -59,6 +75,8 @@ struct State {
     today: Option<(jiff::civil::Date, u32)>,
     today_others: Option<(jiff::civil::Date, u32)>,
     last: Option<String>,
+    /// Questions from a running call, waiting for the lead.
+    asks: Vec<Asked>,
     /// 한국AI통신: the number's resident agent connection, when incoming calls are on.
     agent: Option<koreaaitel::Agent>,
     /// The resident connection's last problem, for `phone.status`.
@@ -462,6 +480,23 @@ impl Phone {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The lead's status summary and its age in minutes, when it is fresh enough to read out.
+    fn brief(&self) -> Option<(String, u64)> {
+        let file = self.dir.join(BRIEF_FILE);
+        let age = std::fs::metadata(&file)
+            .ok()?
+            .modified()
+            .ok()?
+            .elapsed()
+            .ok()?;
+        if age > BRIEF_FRESH {
+            return None;
+        }
+        let text = std::fs::read_to_string(&file).ok()?;
+        let text: String = text.trim().chars().take(BRIEF_MAX).collect();
+        (!text.is_empty()).then_some((text, age.as_secs() / 60))
+    }
+
     fn save(&self, pending: &[Pending]) {
         let file = self.dir.join(phone::PENDING_FILE);
         let written = crate::sys::fs::ensure_private_dir(&self.dir)
@@ -716,6 +751,9 @@ fn start(
         });
     }
     phone::record::prune(&hub.phone.dir, settings.keep_days.max(1), Some(id));
+    if ask.incoming.is_some() {
+        link_lead(hub, &mut plan, id);
+    }
     let (hub, keep_days) = (Arc::clone(hub), settings.keep_days);
     let stop = hub.shutdown.clone();
     tokio::spawn(async move {
@@ -738,6 +776,7 @@ fn start(
         {
             let mut s = hub.phone.state();
             s.running = None;
+            s.asks.retain(|a| a.call != outcome.id);
             s.last = Some(format!(
                 "{}: {}{}, {}",
                 outcome.id,
@@ -1266,9 +1305,112 @@ fn cancel(hub: &Hub, input: &Value) -> Result<String, String> {
     }
 }
 
+/// Links a call the owner placed to the lead: his questions become `phone.question` events, and
+/// the fresh status summary goes into the call's instructions.
+fn link_lead(hub: &Arc<Hub>, plan: &mut phone::call::Plan, id: &str) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    plan.talk.lead = Some(phone::Lead {
+        ask: tx,
+        wait: LEAD_WAIT,
+    });
+    plan.talk.brief = hub.phone.brief();
+    tokio::spawn(questions(Arc::clone(hub), id.to_string(), rx));
+}
+
+/// Passes the questions of one call to the lead as `phone.question` events until the call ends.
+async fn questions(hub: Arc<Hub>, call: String, mut asks: mpsc::UnboundedReceiver<phone::LeadAsk>) {
+    let mut n = 0u32;
+    while let Some(ask) = asks.recv().await {
+        n += 1;
+        let id = format!("{call}-q{n}");
+        let mut emit = Emit::new(EventKind::PhoneQuestion, Severity::Info, true, &id)
+            .with("id", &id)
+            .with("call", &call)
+            .with("question", &ask.question)
+            .with("wait", LEAD_WAIT.as_secs());
+        emit.body = Some(ask.context);
+        hub.phone.state().asks.push(Asked {
+            id: id.clone(),
+            call: call.clone(),
+            reply: ask.reply,
+        });
+        if let Err(e) = hub.jobs.hub_event(emit).await {
+            crate::log::warn(
+                "phone question not recorded",
+                &[("call", &call), ("error", &e)],
+            );
+            // Dropping its reply tells the call the lead could not be asked.
+            hub.phone.state().asks.retain(|a| a.id != id);
+        }
+    }
+}
+
+/// `phone.reply`: the lead's answer to a question from the phone, read to the owner at once.
+fn reply(phone: &Phone, input: &Value) -> Result<String, String> {
+    let text = p::TEXT
+        .text(input)
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .ok_or("text: the reply Cataly says to him on the phone")?;
+    let id = p::ID.text(input);
+    let asked = {
+        let mut s = phone.state();
+        let at = match id {
+            Some(id) => s.asks.iter().position(|a| a.id == id),
+            None if s.asks.len() == 1 => Some(0),
+            None => None,
+        };
+        at.map(|i| s.asks.remove(i))
+    };
+    let Some(asked) = asked else {
+        return Err(match id {
+            Some(id) => format!(
+                "no phone question {id} is waiting: its call ended; answer him in the room instead"
+            ),
+            None => "id: the question ID in [event phone.question] (none or several wait)".into(),
+        });
+    };
+    asked.reply.send(text.to_string()).map_err(|_| {
+        format!(
+            "call {} ended before the reply reached it; answer him in the room instead",
+            asked.call
+        )
+    })?;
+    Ok(format!("Cataly reads it to him now on call {}", asked.call))
+}
+
+/// `phone.brief`: the lead's status summary that Cataly reads out when the owner calls and asks
+/// for status; empty text removes it.
+fn brief(phone: &Phone, input: &Value) -> Result<String, String> {
+    let text = p::TEXT.text(input).map_or_default(str::trim);
+    let file = phone.dir.join(BRIEF_FILE);
+    if text.is_empty() {
+        return match std::fs::remove_file(&file) {
+            Ok(()) => Ok("status summary removed".into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Ok("no status summary was kept".into())
+            }
+            Err(e) => Err(format!("{}: {e}", file.display())),
+        };
+    }
+    let count = text.chars().count();
+    if count > BRIEF_MAX {
+        return Err(format!(
+            "text: {count} characters; keep the summary under {BRIEF_MAX}, short enough to say"
+        ));
+    }
+    write_secret(&file, text)?;
+    Ok(format!(
+        "status summary kept: when the owner calls within {} h and asks for status, Cataly answers from it",
+        BRIEF_FRESH.as_secs() / 3600
+    ))
+}
+
 /// Runs one `phone.*` op.
 pub(crate) async fn op(hub: &Arc<Hub>, op: &str, input: &Value) -> Result<String, String> {
     match op {
+        "phone.reply" => reply(&hub.phone, input),
+        "phone.brief" => brief(&hub.phone, input),
         "phone.status" => status(hub).await,
         "phone.setup" => setup(hub, input).await,
         "phone.call" => call(hub, input).await,
@@ -1454,5 +1596,70 @@ mod tests {
         phone.save(std::slice::from_ref(&p));
         let again = Phone::new(&dir);
         assert_eq!(again.state().pending, vec![p]);
+    }
+
+    /// `phone.reply` reaches the one question it names (or the only one waiting), once; a call
+    /// that ended is named so the lead answers in the room instead.
+    #[test]
+    fn a_reply_reaches_its_question_once_and_an_ended_call_is_named() {
+        let dir = crate::sys::fs::tests::scratch("phone-reply");
+        let phone = Phone::new(&dir);
+        let (a, mut a_rx) = oneshot::channel();
+        let (b, b_rx) = oneshot::channel();
+        phone.state().asks.extend([
+            Asked {
+                id: "c1-q1".into(),
+                call: "c1".into(),
+                reply: a,
+            },
+            Asked {
+                id: "c1-q2".into(),
+                call: "c1".into(),
+                reply: b,
+            },
+        ]);
+        let without_id = reply(&phone, &serde_json::json!({"text": "빌드 끝"})).unwrap_err();
+        assert!(without_id.starts_with("id:"), "{without_id}");
+        assert!(reply(&phone, &serde_json::json!({"id": "c1-q1", "text": " "})).is_err());
+        reply(
+            &phone,
+            &serde_json::json!({"id": "c1-q1", "text": "빌드 끝"}),
+        )
+        .unwrap();
+        assert_eq!(a_rx.try_recv().unwrap(), "빌드 끝");
+        let again = reply(&phone, &serde_json::json!({"id": "c1-q1", "text": "또"})).unwrap_err();
+        assert!(again.contains("answer him in the room"), "{again}");
+        drop(b_rx);
+        let ended = reply(&phone, &serde_json::json!({"text": "배포 대기"})).unwrap_err();
+        assert!(ended.contains("call c1 ended"), "{ended}");
+        assert!(phone.state().asks.is_empty());
+    }
+
+    /// The summary is read only while fresh, and empty text removes it.
+    #[test]
+    fn the_status_summary_is_kept_read_while_fresh_and_removed() {
+        let dir = crate::sys::fs::tests::scratch("phone-brief");
+        let phone = Phone::new(&dir);
+        assert_eq!(phone.brief(), None);
+        brief(
+            &phone,
+            &serde_json::json!({"text": " J10 빌드 끝, 배포 승인 대기 "}),
+        )
+        .unwrap();
+        assert_eq!(
+            phone.brief(),
+            Some(("J10 빌드 끝, 배포 승인 대기".into(), 0))
+        );
+        let long = "가".repeat(BRIEF_MAX + 1);
+        assert!(brief(&phone, &serde_json::json!({"text": long})).is_err());
+        let file = std::fs::File::options()
+            .append(true)
+            .open(phone.dir.join(BRIEF_FILE))
+            .unwrap();
+        file.set_modified(std::time::SystemTime::now() - BRIEF_FRESH - Duration::from_secs(60))
+            .unwrap();
+        assert_eq!(phone.brief(), None, "a stale summary is not read out");
+        brief(&phone, &serde_json::json!({"text": ""})).unwrap();
+        assert!(!phone.dir.join(BRIEF_FILE).exists());
     }
 }

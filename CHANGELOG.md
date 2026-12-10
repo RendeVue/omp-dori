@@ -43,9 +43,14 @@
   callee's quiet hours (`others_quiet_hours`), a short limit (`others_max_call`) and a daily cap
   (`others_daily_calls`), and keeps only the last four digits of the number. Records are kept in the state
   folder for `keep_days` (30), audio is not recorded, and Cataly never hangs up first. New
-  operations: `phone.status`, `phone.setup`, `phone.call` and `phone.cancel`.
+  operations: `phone.status`, `phone.setup`, `phone.call`, `phone.cancel`, `phone.reply` and `phone.brief`.
   Phone calls make the binary about 2.4 % larger with voice and 3.5 % without; CI's size limits
   follow (about 2 % above the new figures).
+  On a call you place to the 070, a question it cannot answer goes to Cataly in the chat
+  (`[event phone.question]`) and the `phone.reply` is said to you on the call; with no reply in
+  60 seconds you hear that it comes in the chat. `phone.brief` keeps a short status summary that
+  such a call answers from at once. A call's record names which side ended it, as 한국AI통신
+  reports it.
 
 - A new Cataly chat session without `[cataly] cwd` works in its own folder, `~/cataly-lead`
   (made owner-only the first time), instead of your home folder, so its files, and what keys on

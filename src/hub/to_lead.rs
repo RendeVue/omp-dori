@@ -16,7 +16,7 @@ use crate::store::lead::LeadWrite;
 /// Event kinds the lead hears (WS req. 3, A24, OJ req. 7, 52). A held room is told to the lead once
 /// (DESIGN 9.3, COORD-13), besides the reply the relay posts in the room; intake stops are the
 /// owner's to fix and stay with him.
-const TO_LEAD: [EventKind; 21] = [
+const TO_LEAD: [EventKind; 22] = [
     EventKind::ModelFallback,
     EventKind::ModelRestored,
     EventKind::ModelUnexpected,
@@ -27,6 +27,7 @@ const TO_LEAD: [EventKind; 21] = [
     EventKind::StreamEnded,
     EventKind::TimerFired,
     EventKind::PhoneEnded,
+    EventKind::PhoneQuestion,
     EventKind::PrFeedback,
     EventKind::PrCheckFailed,
     EventKind::PrMerged,

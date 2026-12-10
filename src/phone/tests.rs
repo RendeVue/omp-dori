@@ -16,7 +16,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::Role;
 
-use super::bridge::Setup;
+use super::bridge::{Lead, LeadAsk, Setup};
 use super::call::{self, Plan};
 use super::{Line, answer, koreaaitel, twilio, ulaw};
 use crate::config::Language;
@@ -50,6 +50,10 @@ enum Step {
     HangUp,
     /// The model stays silent until Cataly sends an instruction (it waits for the other side).
     AwaitInstruction,
+    /// The model hands the turn to the client (client delegation) with this ID.
+    Delegate(&'static str),
+    /// The model waits (at most 10 s) for a commentary that holds this text.
+    AwaitCommentary(&'static str),
 }
 
 #[derive(Default)]
@@ -59,6 +63,8 @@ struct Seen {
     status: String,
     /// Client events the model received, by type.
     model_events: Vec<String>,
+    /// The content of each `session.commentary.append` the model received.
+    commentary: Vec<String>,
     answer_reads: usize,
     /// Messages to the phone that carried a `streamSid`.
     with_stream_sid: usize,
@@ -70,6 +76,10 @@ struct Seen {
     rejected: Vec<String>,
     /// 한국AI통신: calls Cataly placed.
     creates: usize,
+    /// The owner's audio the fake phone plays (G.711 μ-law) once `play_at` comes, silence
+    /// otherwise.
+    play: std::collections::VecDeque<u8>,
+    play_at: Option<tokio::time::Instant>,
 }
 
 /// How Cataly holds the 한국AI통신 number in a test call.
@@ -228,7 +238,18 @@ async fn phone<S>(
                 return;
             }
             _ = frames.tick() => {
-                let media = json!({"event": "media", "media": {"payload": silence}});
+                let payload = {
+                    let mut s = seen.lock().unwrap();
+                    if s.play_at.is_some_and(|t| tokio::time::Instant::now() >= t) && !s.play.is_empty() {
+                        let n = s.play.len().min(160);
+                        let mut frame: Vec<u8> = s.play.drain(..n).collect();
+                        frame.resize(160, 0xff);
+                        crate::sys::base64::encode(&frame)
+                    } else {
+                        silence.clone()
+                    }
+                };
+                let media = json!({"event": "media", "media": {"payload": payload}});
                 if ws.send(Message::text(media.to_string())).await.is_err() {
                     return;
                 }
@@ -515,6 +536,10 @@ async fn live(
         while let Some(Ok(Message::Text(t))) = rx.next().await {
             let v: Value = serde_json::from_str(t.as_str()).unwrap();
             let kind = v["type"].as_str().unwrap_or_default().to_string();
+            if kind == "session.commentary.append" {
+                let content = v["content"].as_str().unwrap_or_default().to_string();
+                reader_seen.lock().unwrap().commentary.push(content);
+            }
             if kind != "session.input_audio.append" {
                 reader_seen.lock().unwrap().model_events.push(kind);
             }
@@ -554,6 +579,27 @@ async fn live(
             Step::HangUp => {
                 let _ = hang.send(true);
             }
+            Step::Delegate(id) => {
+                tx.send(send(
+                    json!({"type": "session.delegation.created", "offset_ms": ms,
+                    "delegation": {"id": id, "type": "delegation", "target": "client"}}),
+                ))
+                .await
+                .unwrap();
+            }
+            Step::AwaitCommentary(text) => {
+                let until = tokio::time::Instant::now() + Duration::from_secs(10);
+                while !seen
+                    .lock()
+                    .unwrap()
+                    .commentary
+                    .iter()
+                    .any(|c| c.contains(text))
+                    && tokio::time::Instant::now() < until
+                {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
             Step::AwaitInstruction => {
                 while !seen
                     .lock()
@@ -590,7 +636,6 @@ async fn place(script: Vec<Step>, idle: Duration, cancel_after: Option<Duration>
     .await
 }
 
-#[allow(clippy::too_many_lines)]
 async fn place_with(
     carrier: Carrier,
     kat: Kat,
@@ -599,8 +644,45 @@ async fn place_with(
     cancel_after: Option<Duration>,
     other: Option<&str>,
 ) -> Run {
+    place_full(
+        carrier,
+        kat,
+        script,
+        idle,
+        cancel_after,
+        other,
+        Extra::default(),
+    )
+    .await
+}
+
+/// What only some test calls set: the lead link, and a real GPT-Live in place of the fake one.
+#[derive(Default)]
+struct Extra {
+    lead: Option<Lead>,
+    /// The `OpenAI` API base and key.
+    live: Option<(Base, String)>,
+    /// The owner's audio and how long after the answer it plays.
+    play: Option<(Vec<u8>, Duration)>,
+}
+
+#[allow(clippy::too_many_lines)]
+async fn place_full(
+    carrier: Carrier,
+    kat: Kat,
+    script: Vec<Step>,
+    idle: Duration,
+    cancel_after: Option<Duration>,
+    other: Option<&str>,
+    extra: Extra,
+) -> Run {
     let dir = crate::sys::fs::tests::scratch("phone-call");
     let seen: Shared = Arc::default();
+    if let Some((audio, after)) = extra.play {
+        let mut s = seen.lock().unwrap();
+        s.play = audio.into();
+        s.play_at = Some(tokio::time::Instant::now() + after);
+    }
     let (hang, _) = watch::channel(false);
     let mut media_port = 0;
     let (line, to, from) = if carrier == Carrier::Twilio {
@@ -621,8 +703,17 @@ async fn place_with(
             "+827000000111",
         )
     };
-    let api_base = openai(Arc::clone(&seen), script, hang).await;
-    let key = "sk-test".to_string();
+    let (api_base, key) = match extra.live {
+        Some(real) => {
+            // The fake phone's hang-up stays unsent while the real model talks.
+            std::mem::forget(hang);
+            real
+        }
+        None => (
+            openai(Arc::clone(&seen), script, hang).await,
+            "sk-test".to_string(),
+        ),
+    };
     let plan = Plan {
         id: "test-call".into(),
         dir: dir.to_path_buf(),
@@ -647,6 +738,8 @@ async fn place_with(
             idle_end: idle,
             other: other.map(str::to_string),
             inbound: kat == Kat::Incoming,
+            lead: extra.lead,
+            brief: None,
         },
         reader: answer::Reader {
             base: api_base,
@@ -958,6 +1051,205 @@ async fn an_incoming_call_from_the_owner_is_answered_on_its_media_url() {
     assert_eq!(seen.creates, 0, "an incoming call places no call");
     assert!(seen.hung_up, "Cataly hangs up when he says so");
     assert!(seen.media_out >= 5, "{} frames", seen.media_out);
+}
+
+/// The questions the fake lead got: the owner's words and the conversation.
+type Questions = Arc<Mutex<Vec<(String, String)>>>;
+
+/// The lead as the hub stands for it in a call: each question is kept, then answered with
+/// `reply`, or held unanswered when it is `None`.
+fn fake_lead(reply: Option<&'static str>, wait: Duration) -> (Lead, Questions) {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<LeadAsk>();
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let keep = Arc::clone(&asked);
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Some(ask) = rx.recv().await {
+            keep.lock().unwrap().push((ask.question, ask.context));
+            match reply {
+                Some(r) => {
+                    let _ = ask.reply.send(r.into());
+                }
+                None => held.push(ask.reply),
+            }
+        }
+    });
+    (Lead { ask: tx, wait }, asked)
+}
+
+/// The owner calls and asks for status: the lead gets his words with the conversation, and its
+/// reply is handed to the model to say, after one "checking" line.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_on_the_owners_call_reaches_the_lead_and_its_reply_is_said() {
+    let (lead, asked) = fake_lead(
+        Some("빌드는 끝났고 배포는 주인님 승인을 기다립니다."),
+        Duration::from_secs(60),
+    );
+    let run = place_full(
+        Carrier::KoreaAiTel,
+        Kat::Incoming,
+        vec![
+            Step::Say("네, 주인님. Cataly입니다."),
+            Step::Wait(300),
+            Step::Hear("현황 보고해 줘"),
+            Step::Delegate("item_q1"),
+            Step::Say("잠시만요, 리드에게 확인하고 있습니다."),
+            Step::AwaitCommentary("리드의 답:"),
+            Step::Say("빌드는 끝났고 배포는 승인을 기다립니다."),
+            Step::Wait(300),
+            Step::Hear("끊어"),
+            Step::Wait(200),
+            Step::Say("네, 주인님. 끊겠습니다."),
+        ],
+        Duration::from_mins(2),
+        None,
+        None,
+        Extra {
+            lead: Some(lead),
+            ..Extra::default()
+        },
+    )
+    .await;
+    let v = &run.outcome.value;
+    assert_eq!(v["ended_by"], "owner-ended", "{v:#}");
+    {
+        let asked = asked.lock().unwrap();
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        assert_eq!(asked[0].0, "현황 보고해 줘");
+        assert!(
+            asked[0].1.contains("주인님: 현황 보고해 줘") && asked[0].1.contains("Cataly: 네"),
+            "{}",
+            asked[0].1
+        );
+    }
+    let seen = run.seen.lock().unwrap();
+    assert_eq!(
+        seen.commentary,
+        [
+            "잠시만요, 리드에게 확인하고 있습니다.",
+            "리드의 답: 빌드는 끝났고 배포는 주인님 승인을 기다립니다.",
+        ]
+    );
+    let journal = file(&run, "journal");
+    assert!(
+        journal.contains("asked the lead: 현황 보고해 줘") && journal.contains("the lead answered"),
+        "{journal}"
+    );
+}
+
+/// No reply within the wait: the owner hears once that it comes in the channel, and the idle
+/// rule does not count the wait as silence. A lead that cannot be asked is said at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lead_that_does_not_answer_in_time_or_cannot_be_asked_is_said_so() {
+    let (lead, asked) = fake_lead(None, Duration::from_secs(1));
+    let run = place_full(
+        Carrier::KoreaAiTel,
+        Kat::Incoming,
+        vec![
+            Step::Say("네, 주인님. Cataly입니다."),
+            Step::Hear("리드가 뭐래"),
+            Step::Delegate("item_q1"),
+            Step::AwaitCommentary("리드의 답이 아직 없습니다"),
+            Step::Hear("끊어"),
+            Step::Wait(200),
+            Step::Say("네, 주인님. 끊겠습니다."),
+        ],
+        // Shorter than the wait: only the wait keeps the idle question away.
+        Duration::from_millis(900),
+        None,
+        None,
+        Extra {
+            lead: Some(lead),
+            ..Extra::default()
+        },
+    )
+    .await;
+    assert_eq!(run.outcome.value["ended_by"], "owner-ended");
+    assert_eq!(asked.lock().unwrap().len(), 1);
+    assert_eq!(
+        run.seen.lock().unwrap().commentary,
+        [
+            "잠시만요, 리드에게 확인하고 있습니다.",
+            "리드의 답이 아직 없습니다. 통화를 마치면 리드가 채널로 알려 드릴 겁니다.",
+        ]
+    );
+    assert!(file(&run, "journal").contains("no reply from the lead in time"));
+
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<LeadAsk>();
+    drop(rx);
+    let gone = Lead {
+        ask: tx,
+        wait: Duration::from_secs(60),
+    };
+    let run = place_full(
+        Carrier::KoreaAiTel,
+        Kat::Incoming,
+        vec![
+            Step::Say("네, 주인님. Cataly입니다."),
+            Step::Hear("리드가 뭐래"),
+            Step::Delegate("item_q1"),
+            Step::AwaitCommentary("닿지 않습니다"),
+            Step::Hear("끊어"),
+            Step::Wait(200),
+            Step::Say("네, 주인님. 끊겠습니다."),
+        ],
+        Duration::from_mins(2),
+        None,
+        None,
+        Extra {
+            lead: Some(gone),
+            ..Extra::default()
+        },
+    )
+    .await;
+    assert_eq!(run.outcome.value["ended_by"], "owner-ended");
+    assert_eq!(
+        run.seen
+            .lock()
+            .unwrap()
+            .commentary
+            .last()
+            .map(String::as_str),
+        Some("지금은 리드에게 바로 닿지 않습니다. 통화를 마친 뒤 리드에게 전달하겠습니다.")
+    );
+}
+
+/// Owner-gated, never in CI: the same question spoken to the real GPT-Live (fake carrier, fake
+/// lead), to see the model delegate and say the lead's reply. About 35 s of GPT-Live.
+/// Run: `CATALY_PHONE_LIVE_KEY=<file with the OpenAI key> CATALY_PHONE_LIVE_AUDIO=<the question,
+/// raw μ-law 8 kHz> cargo test --lib phone::tests::live_ -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "owner-gated: real GPT-Live"]
+async fn live_question_reaches_the_lead_and_its_reply_is_said() {
+    let key = std::fs::read_to_string(std::env::var("CATALY_PHONE_LIVE_KEY").unwrap()).unwrap();
+    let audio = std::fs::read(std::env::var("CATALY_PHONE_LIVE_AUDIO").unwrap()).unwrap();
+    let (lead, asked) = fake_lead(
+        Some("J10 전화 목소리는 빌드와 테스트가 끝났고, 배포는 주인님 승인을 기다리고 있습니다."),
+        Duration::from_secs(60),
+    );
+    let run = place_full(
+        Carrier::KoreaAiTel,
+        Kat::Incoming,
+        Vec::new(),
+        Duration::from_mins(2),
+        Some(Duration::from_secs(35)),
+        None,
+        Extra {
+            lead: Some(lead),
+            live: Some((
+                Base::parse("https://api.openai.com").unwrap(),
+                key.trim().to_string(),
+            )),
+            play: Some((audio, Duration::from_secs(5))),
+        },
+    )
+    .await;
+    let journal = file(&run, "journal");
+    println!("{:#}\n{journal}", run.outcome.value["transcript"]);
+    let asked = asked.lock().unwrap();
+    println!("asked: {asked:?}");
+    assert_eq!(asked.len(), 1, "one question reaches the lead");
+    assert!(journal.contains("the lead answered"), "{journal}");
 }
 
 /// A call to someone else: Cataly's own goodbye ends it, and no record holds the full number.

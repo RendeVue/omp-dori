@@ -146,6 +146,9 @@ pub(crate) struct Account {
 pub(crate) struct CallState {
     pub(crate) status: String,
     pub(crate) duration_s: Option<u64>,
+    /// 한국AI통신: which side ended the call (`caller`, `callee`, `carrier`, `app`, `system`) and
+    /// why (`normal_clearing`, …).
+    pub(crate) ended_by: Option<(String, String)>,
 }
 
 impl CallState {
@@ -295,6 +298,7 @@ impl Twilio {
                 .and_then(Value::as_str)
                 .and_then(|d| d.parse().ok())
                 .or_else(|| v.get("duration").and_then(Value::as_u64)),
+            ended_by: None,
         })
     }
 
