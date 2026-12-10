@@ -136,6 +136,12 @@ impl Relay for DiscordRelay {
         }
     }
 
+    /// A thread started from a message takes the message's ID; one made beside a thread's message,
+    /// or as a forum post, does not (DISC-OUT req. 25, 53).
+    fn started_from(&self, thread: &str, source: &str) -> bool {
+        self.follow_threads && thread == source
+    }
+
     /// The pointer back to the thread where the answer began (DISC-OUT req. 25).
     fn moved_note(&self, from: &str) -> Option<String> {
         Some(format!("-# continued from <#{from}>"))
