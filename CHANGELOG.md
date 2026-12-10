@@ -162,6 +162,18 @@
   started with the variable now makes the link there by itself; `PI_CODING_AGENT_DIR` still wins,
   and a hub with neither is unchanged. The hub's own `cataly` children and a worker's
   `cataly update` get the variable too, so they resolve the same folder.
+- With `[cataly] work_threads = "cataly"`, Cataly's answer to the message a work session's thread
+  was started from (`work.open` with `thread_from`) goes into that thread, after the kickoff,
+  instead of into the channel as the reply. The thread is Cataly's in that mode, so its answer
+  there is no longer split from the rest of the conversation (an answer naming no room went to
+  the channel while everything after it went to the thread). The thread is known from the
+  creation journal, with no read of the message. An answer ready while `work.open` still runs,
+  also one Cataly gives in the same step as the open, waits until the thread is made and, with
+  a kickoff, until the open is done, so the kickoff stays first; Cataly's tool says it waits.
+  A launch queued for its worker posts its kickoff only when it starts, so there the answer
+  comes first. A thread made beside a message in another thread, or as a work-session forum
+  post, is not started from the message: the answer stays the reply where the owner wrote. With
+  the default `work_threads = "work"` nothing changes.
 - A cost cap set in OMP no longer silences Cataly unnoticed. `docs/config.md` told owners to put
   `--max-cost` or `--max-time` in `[sessions] extra_flags` as if they limited work sessions only;
   those flags, like OMP's `session.maxCost`, reach every session Cataly hosts, its own chat too,
@@ -180,6 +192,12 @@
 
 ### Internal
 
+- New tests, with `[cataly] work_threads = "cataly"` against the fake Discord: Cataly's answer to
+  the message a work session's thread was made from goes into that thread after the kickoff; an
+  answer given while Discord still makes the thread, or before the kickoff is out, posts nothing
+  until the open is done; a thread made beside a message in another thread leaves the answer the
+  reply there. The test bridge can send a tool call and read its answer later, as OMP runs tool
+  calls side by side.
 - The hosted contract test against the latest OMP passes on OMP 19.4.10, where the `task` tool
   always runs its subagent in the background and answers with a spawn receipt: the structured
   child's result is read from the completion notice that follows. 19.1.1 and 19.4.2 still answer

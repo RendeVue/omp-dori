@@ -194,6 +194,13 @@ impl Bridge {
     }
 
     fn call(&mut self, method: &str, params: Value) -> Value {
+        let id = self.send(method, params);
+        self.reply(id)
+    }
+
+    /// Sends a request and leaves its answer for [`Self::reply`], as OMP runs tool calls side by
+    /// side on one connection.
+    fn send(&mut self, method: &str, params: Value) -> u64 {
         let id = self.next;
         self.next += 1;
         let mut line = json!({ "v": 1, "id": id, "method": method });
@@ -201,6 +208,11 @@ impl Bridge {
         self.writer
             .write_all(format!("{line}\n").as_bytes())
             .unwrap();
+        id
+    }
+
+    /// The answer to request `id`; answers to other requests read meanwhile are dropped.
+    fn reply(&mut self, id: u64) -> Value {
         loop {
             let mut reply = String::new();
             self.reader.read_line(&mut reply).unwrap();
@@ -4689,6 +4701,181 @@ fn an_answer_while_its_lane_thread_is_made_stays_in_the_channel() {
         first["content"], "Working; done when the check true passes.",
         "the kickoff comes first in the lane's thread"
     );
+    hub.stop();
+}
+
+const KICKOFF: &str = "Working; done when the check true passes.";
+
+/// A hub where Cataly takes work threads (`work_threads = "cataly"`, plus `more` under `[lead]`)
+/// and the owner's `text` in `room` as `asked`, held in Cataly's turn: the hub, Cataly's bridge
+/// and its session.
+fn cataly_holds_a_request(
+    more: &str,
+    room: &str,
+    asked: u64,
+    text: &str,
+) -> (FakeDiscord, TestHub, PathBuf, Bridge, Value) {
+    let (fake, hub, work) = discord_lane_hub_with(|_| format!("work_threads = 'cataly'\n{more}"));
+    lane_says(&hub);
+    let (b, meta) = lead_bridge(&hub);
+    let lead_file = hub.json(&["chat", "status", "--json"])["session"]["session_file"].clone();
+    std::fs::write(data(&hub).join("hold"), text).unwrap();
+    fake.say(FakeDiscord::message(room, asked, OWNER, text));
+    hub.until(WAIT, || holds(&lead_file, text).then_some(()));
+    (fake, hub, work, b, meta["session"].clone())
+}
+
+/// `lane.open` of key `work-1` with a thread from `asked` in `room` and [`KICKOFF`].
+fn open_from(room: &str, asked: u64, work: &Path) -> Value {
+    json!({
+        "op": "lane.open", "key": "work-1", "title": "Work", "brief": "Do the work.",
+        "checks": [{ "kind": "command", "argv": ["true"] }],
+        "thread_from": format!("discord:{room}/{asked}"),
+        "kickoff": KICKOFF,
+        "cwd": work,
+    })
+}
+
+/// A Discord ID for a message said now, after the intake position of a thread followed at start.
+fn live_id() -> u64 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    ((u64::try_from(now.as_millis()).unwrap() - 1_420_070_400_000) << 22) + 1
+}
+
+/// With `work_threads = "cataly"` Cataly speaks in work threads: its answer to the message a work
+/// session's thread was made from, naming no room, goes into that thread after the kickoff as a
+/// plain post, not to the channel as the reply.
+#[test]
+fn in_catalys_work_threads_the_answer_to_the_request_goes_into_its_thread() {
+    let asked = 800_000_000_000_000_101u64;
+    let (fake, mut hub, work, mut b, s) =
+        cataly_holds_a_request("answers = 'tool'\n", CH, asked, "start the work");
+    let (text, err) = lead_tool(&mut b, &s, "l1", open_from(CH, asked, &work));
+    assert!(!err && text.contains("started"), "{text}");
+    let said = "On it: the work runs in this thread.";
+    let answer =
+        json!({ "op": "answer", "message": format!("discord:{CH}/{asked}"), "text": said });
+    let (posted, err) = lead_tool(&mut b, &s, "a1", answer);
+    assert!(!err, "{posted}");
+    let thread = asked.to_string();
+    let posts = hub.until(WAIT, || {
+        let p = hub_posts(&fake, &thread);
+        p.iter().any(|m| m["content"] == said).then_some(p)
+    });
+    assert_eq!(posts[0]["content"], KICKOFF, "the kickoff comes first");
+    let answer = posts.iter().find(|m| m["content"] == said).unwrap();
+    assert!(answer["message_reference"].is_null(), "{answer}");
+    assert!(
+        fake.bot_messages(CH).iter().all(|m| m["content"] != said),
+        "no reply in the channel"
+    );
+    std::fs::write(data(&hub).join("release"), "").unwrap();
+    hub.stop();
+}
+
+/// With `work_threads = "cataly"` an answer Cataly gives while `lane.open` still runs waits for
+/// the open: nothing is posted. `making`: Discord is still making the thread; else the thread is
+/// made and its kickoff not yet out. Once the open is done the answer goes into the thread after
+/// the kickoff, not to the channel.
+fn an_answer_during_the_open_waits_for_it(making: bool) {
+    let asked = 800_000_000_000_000_101u64;
+    let (fake, mut hub, work, mut b, s) =
+        cataly_holds_a_request("answers = 'tool'\n", CH, asked, "start the work");
+    let thread = asked.to_string();
+    // The thread start's answer, or the kickoff's, is held: the open is still running.
+    fake.hold_thread_starts(making);
+    let kickoff_held = fake.hold_create(&thread);
+    let mut params = json!({ "call": "l1", "tool": "cataly_lead", "session": s });
+    params["input"] = open_from(CH, asked, &work);
+    let opening = b.send("bridge.tool", params);
+    let held = if making {
+        format!("/channels/{CH}/messages/{asked}/threads")
+    } else {
+        format!("/channels/{thread}/messages")
+    };
+    fake.wait(WAIT, |f| (!f.calls("POST", &held).is_empty()).then_some(()));
+    let said = "On it: the work runs in this thread.";
+    let answers = |f: &FakeDiscord| {
+        let mut posted = f.bot_messages(CH);
+        posted.extend(f.bot_messages(&thread));
+        posted.into_iter().filter(|m| m["content"] == said).count()
+    };
+    // The answer op tries its first part at once: it waits for the open.
+    let answer =
+        json!({ "op": "answer", "message": format!("discord:{CH}/{asked}"), "text": said });
+    let (posted, err) = lead_tool(&mut b, &s, "a1", answer);
+    assert!(!err, "{posted}");
+    assert_eq!(answers(&fake), 0, "posted before the open finished");
+    fake.hold_thread_starts(false);
+    drop(kickoff_held);
+    let opened = b.reply(opening);
+    let text = opened["text"].as_str().unwrap_or_default();
+    assert!(
+        opened["error"] != true && text.contains("started"),
+        "{opened}"
+    );
+    let answer = fake.wait(WAIT, |f| {
+        f.bot_messages(&thread)
+            .into_iter()
+            .find(|m| m["content"] == said)
+    });
+    assert!(answer["message_reference"].is_null(), "{answer}");
+    assert_eq!(answers(&fake), 1, "one answer, in the thread");
+    assert_eq!(
+        hub_posts(&fake, &thread)[0]["content"],
+        KICKOFF,
+        "the kickoff comes first"
+    );
+    std::fs::write(data(&hub).join("release"), "").unwrap();
+    hub.stop();
+}
+
+#[test]
+fn in_catalys_work_threads_an_answer_while_its_thread_is_made_waits_for_the_open() {
+    an_answer_during_the_open_waits_for_it(true);
+}
+
+#[test]
+fn in_catalys_work_threads_an_answer_before_the_kickoff_waits_for_the_open() {
+    an_answer_during_the_open_waits_for_it(false);
+}
+
+/// With `work_threads = "cataly"` a work session made from a message in a thread gets a thread
+/// beside it, not started from the message: the answer stays the reply where the owner asked.
+#[test]
+fn in_catalys_work_threads_a_thread_made_beside_the_request_leaves_the_answer_with_it() {
+    let asked = live_id();
+    let (fake, mut hub, work, mut b, s) =
+        cataly_holds_a_request("answers = 'tool'\n", THREAD, asked, "split this off");
+    let (text, err) = lead_tool(&mut b, &s, "l1", open_from(THREAD, asked, &work));
+    assert!(!err && text.contains("started"), "{text}");
+    let beside = record(&hub, "work-1")["thread"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("discord:")
+        .unwrap()
+        .to_string();
+    assert_ne!(beside, asked.to_string());
+    let said = "Split off into its own thread.";
+    let answer =
+        json!({ "op": "answer", "message": format!("discord:{THREAD}/{asked}"), "text": said });
+    let (posted, err) = lead_tool(&mut b, &s, "a1", answer);
+    assert!(!err, "{posted}");
+    let reply = fake.wait(WAIT, |f| {
+        f.bot_messages(THREAD)
+            .into_iter()
+            .find(|m| m["content"] == said)
+    });
+    assert_eq!(reply["message_reference"]["message_id"], asked.to_string());
+    assert!(
+        fake.bot_messages(&beside)
+            .iter()
+            .all(|m| m["content"] != said),
+        "the answer stays out of the thread beside"
+    );
+    std::fs::write(data(&hub).join("release"), "").unwrap();
     hub.stop();
 }
 
