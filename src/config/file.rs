@@ -129,12 +129,12 @@ pub(crate) fn set_rendered(text: &str, section: &str, key: &str, rendered: &str)
     });
     if let Some(i) = existing {
         // A value may go on over several lines (an array, a multi-line string): all of them go,
-        // and a comment after a value that ends on a later line stays.
+        // and a comment after the value stays, even when it ends on the first line.
         let (last, tail) = value_lines(text, section, key)
             .filter(|v| v.first == i)
             .map_or((i, ""), |v| (v.last, v.tail));
-        let line = if last > i && tail.trim_start().starts_with('#') {
-            format!("{line} {}", tail.trim_start())
+        let line = if tail.trim_start().starts_with('#') {
+            format!("{line}{}", tail.trim_end_matches('\r'))
         } else {
             line
         };
@@ -498,7 +498,7 @@ mod tests {
         let out = set_key(text, "hub", "log_level", "debug");
         assert_eq!(
             out,
-            "# mine\n[hub]\nlog_level = \"debug\"\n\n[jobs.x]\nkind = \"once\"\n"
+            "# mine\n[hub]\nlog_level = \"debug\" # loud\n\n[jobs.x]\nkind = \"once\"\n"
         );
         let out = set_key(&out, "omp", "path", "/opt/omp \"x\"");
         assert!(
@@ -577,6 +577,19 @@ mod tests {
         assert_eq!(
             out,
             "[hub]\nnote = \"x\" # why\nt = { a = 3 }\nc = [2] # keep\nlog_level = \"warn\"\n"
+        );
+    }
+
+    #[test]
+    fn replace_single_line_value_keeps_only_its_trailing_comment() {
+        let before =
+            "[hub]\ncount = 1  # number\nnote = 'old#inside' # keep\nbare = 'only#value'\n";
+        let updated = set_rendered(before, "hub", "count", "2");
+        let updated = set_key(&updated, "hub", "note", "new");
+        let updated = set_key(&updated, "hub", "bare", "plain");
+        assert_eq!(
+            updated,
+            "[hub]\ncount = 2  # number\nnote = \"new\" # keep\nbare = \"plain\"\n"
         );
     }
 
