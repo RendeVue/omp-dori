@@ -21,6 +21,7 @@ use super::owner::{self, CHILD_ENV, Word};
 use crate::config::Language;
 use crate::sys::command::{self, Exit, KILL_GRACE, Output, PASS_ENV, Spec};
 use crate::sys::install::Layout;
+use crate::sys::release::RELEASE_KEY_ENV;
 use crate::sys::{lock, now_ms};
 
 /// The longest an update is waited for: a download, up to a minute for busy sessions, the switch
@@ -139,11 +140,7 @@ async fn run(word: &Word, log: &Path, service: bool) -> Ended {
     if let Err(e) = crate::sys::fs::write_atomic(log, head.as_bytes()) {
         return Ended::NotStarted(e.to_string());
     }
-    let env: Vec<(&str, OsString)> = PASS_ENV
-        .iter()
-        .chain(&CHILD_ENV)
-        .filter_map(|k| std::env::var_os(k).map(|v| (*k, v)))
-        .collect();
+    let env = update_env(|k| std::env::var_os(k));
     let ended = if service {
         systemd(&exe, log, &env).await
     } else {
@@ -153,6 +150,18 @@ async fn run(word: &Word, log: &Path, service: bool) -> Ended {
         Ok(code) => Ended::KeptRunning(code, last_line(log)),
         Err(e) => e,
     }
+}
+
+/// The environment the update runs with, read through `var`: the hub's pass-through lists, and
+/// the release key a build without one compiled in verifies the download with
+/// ([`crate::sys::release::release_key`]). Only the update gets the key; other children do not.
+fn update_env(var: impl Fn(&str) -> Option<OsString>) -> Vec<(&'static str, OsString)> {
+    PASS_ENV
+        .iter()
+        .chain(&CHILD_ENV)
+        .chain(&[RELEASE_KEY_ENV])
+        .filter_map(|k| var(k).map(|v| (*k, v)))
+        .collect()
 }
 
 /// `systemd-run` for a unit of its own that appends to the log; `--wait` ends with its status.
@@ -292,6 +301,36 @@ mod tests {
                 "update",
             ]
         );
+    }
+
+    #[test]
+    fn the_update_gets_the_hubs_release_key_and_nothing_else_new() {
+        fn with<'a>(set: &'a [(&str, &str)]) -> impl Fn(&str) -> Option<OsString> + 'a {
+            move |k| {
+                set.iter()
+                    .find(|(name, _)| *name == k)
+                    .map(|(_, v)| OsString::from(v))
+            }
+        }
+        let key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let env = update_env(with(&[
+            ("PATH", "/bin"),
+            ("XDG_STATE_HOME", "/s"),
+            ("OPENAI_API_KEY", "sk-unrelated"),
+            (RELEASE_KEY_ENV, key),
+        ]));
+        let names: Vec<&str> = env.iter().map(|(k, _)| *k).collect();
+        assert_eq!(names, ["PATH", "XDG_STATE_HOME", RELEASE_KEY_ENV]);
+        assert_eq!(env[2].1, key);
+        let argv = systemd_argv(Path::new("/opt/cataly"), Path::new("/s/u.log"), 7, &env);
+        let setenv = format!("--setenv={RELEASE_KEY_ENV}={key}");
+        assert_eq!(argv.iter().filter(|a| **a == setenv).count(), 1);
+        assert!(!argv.iter().any(|a| a.contains("OPENAI_API_KEY")));
+
+        let env = update_env(with(&[("PATH", "/bin")]));
+        assert_eq!(env, [("PATH", OsString::from("/bin"))]);
+        let argv = systemd_argv(Path::new("/opt/cataly"), Path::new("/s/u.log"), 7, &env);
+        assert!(!argv.iter().any(|a| a.contains(RELEASE_KEY_ENV)));
     }
 
     #[test]

@@ -520,7 +520,11 @@ rpc() {
             [ "$count" -gt 0 ] && settled=false
             data=$(printf '{%s}' "$current" | sed "s/\"isStreaming\":false/\"isStreaming\":$streaming/; s/\"isSettled\":true/\"isSettled\":$settled/; s/\"goal\":null/\"goal\":$goal/; s/\"queuedMessageCount\":0/\"queuedMessageCount\":$count/")
             data=$(printf '%s,"queuedMessages":{"steering":[%s],"followUp":[%s]}}' "${data%\}}" "$steering" "$followup")
-            [ -s "$dir/progress" ] && data="${data%\}},$(cat "$dir/progress")}" ;;
+            # The test can remove progress between ticks. Use the bytes from one read, not a
+            # file-size check followed by a read that could leave a dangling comma in the frame.
+            if progress=$(cat "$dir/progress" 2>/dev/null) && [ -n "$progress" ]; then
+                data="${data%\}},$progress}"
+            fi ;;
         set_model)
             model=$(printf '%s' "$line" | sed -n 's/.*"provider":"\([^"]*\)".*/\1/p')/$(printf '%s' "$line" | sed -n 's/.*"modelId":"\([^"]*\)".*/\1/p')
             data='{}' ;;

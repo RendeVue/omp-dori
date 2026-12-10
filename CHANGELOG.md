@@ -13,6 +13,19 @@
 
 ### Fixes
 
+- Discord voice waits one second between failed connection attempts. A ready call still gets an
+  immediate reconnect, and leaving the voice channel cancels any waiting retry (#697).
+- A health file listed twice, in one health job or across two, is one check: it takes one strike per
+  tick, so the default two strikes need two bad ticks before `health.problem`, and its shortest
+  `max_age` applies.
+- An update the owner asks Cataly for now gets the hub's `CATALY_RELEASE_KEY`, as `cataly update`
+  in a shell does. A build without a compiled-in release key no longer stops such an update before
+  it can check the release's signature. Only the update gets the key; other child processes do
+  not, and a published release still uses its compiled-in key.
+- A chat-requested hub restart checks existing work and replies to the original message even
+  without an explicit follow-up. A service restart that recovers work sessions also reports
+  the recovery counts and wakes the lead, without restarting paused work. An update that changes
+  the running version wakes the lead even when work was idle, without adding a second update notice.
 - Discord voice calls start again. Discord now sends the voice endpoint with a path after the port
   (`host:443/<channel id>`); Cataly dropped it and the voice server answered the handshake with
   404, so the call never started (#692).

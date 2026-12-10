@@ -908,15 +908,26 @@ model, a worker or a reset he names, are `cataly` ops bound to his message. `hub
 authenticated hand-off to Cataly in the owner's own words; the op then uses the same dispatcher method
 or CLI command with the owner's authority. A restart or reset runs once per owner message. A hub restart
 restarts the service that runs the hub (`systemctl --user restart`, `launchctl kickstart -k`; in place with
-no service), even while work sessions run, once Cataly's reply is posted. `hub.restart` can record one
-owner-requested check or report in `follow_up`. After verifying the acknowledgment as its own posted
-reply, the hub arms that follow-up; when it cannot (the acknowledgment was joined with a later reply,
-let go or in doubt), the hub restarts all the same and tells the owner the follow-up will not run.
+no service), even while work sessions run, once Cataly's reply is posted. `hub.restart` records one
+owner-requested check or report in `follow_up`, or a read-only check of existing work when it is omitted.
+After verifying the acknowledgment as its own posted reply, the hub arms that follow-up; when it cannot
+(the acknowledgment was joined with a later reply, let go or in doubt), the hub restarts all the same
+and tells the owner the follow-up will not run.
 Startup admits one lead inbox entry for it. The lead posts its result with `hub.restart.result`
 on the original message, using the acknowledgment's destination and one stable
 outbox key. Until that result is stored, the stop gate reminds the lead of it (three reminders, even
 after a final message, which never posts it). Startup does not repeat an owner operation or take work
 from the archived request list.
+
+On another hub restart with work sessions to recover, the existing `hub.resumed`
+event reports the recovery counts to the configured home room and wakes an auto-starting lead once
+to inspect current work without replaying it. Outstanding replies alone recover on their original
+routes without a separate home-room post. The first startup, an idle restart without a follow-up,
+the private handover of 0.2.10 requests, and ordinary relay reconnects do not start a lead turn this
+way. A dispatched `hub.restart` follow-up has its own original-message route and takes the place of
+this proactive notice. A verified version change also wakes the lead when there were no open
+work sessions or replies. The existing update or rollback notice reports that change to the owner,
+instead of a second home-room recovery notice.
 
 The bridge also supplies
 fingerprints and background-job completion facts from the live branch; hooks that exist only inside OMP

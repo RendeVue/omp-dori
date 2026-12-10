@@ -331,6 +331,39 @@ fn dropped_voice_reconnects_only_while_owner_remains() {
 }
 
 #[test]
+fn repeated_voice_connection_failures_are_paced_and_leaving_cancels_the_retry() {
+    let mut call = Call::start("websocket", Script::default(), 0, "");
+    assert!(call.until(WAIT, |c| c.status()["present"] == true));
+    call.voice.reject_connections(true);
+    call.voice.disconnect();
+    assert!(call.until(WAIT, |c| c.voice.rejected().len() >= 3));
+    let rejected = call.voice.rejected();
+    for pair in rejected.windows(2) {
+        assert!(
+            pair[1].duration_since(pair[0]) >= Duration::from_secs(1),
+            "failed handshakes must not run back-to-back: {rejected:?}"
+        );
+    }
+    call.voice.reject_connections(false);
+    assert!(call.until(WAIT, |c| c.voice.connections() == 2
+        && c.status()["present"] == true));
+
+    let before = call.voice.rejected().len();
+    call.voice.reject_connections(true);
+    call.voice.disconnect();
+    assert!(call.until(WAIT, |c| c.voice.rejected().len() > before));
+    call.owner_in(false);
+    assert!(call.until(WAIT, |c| c.status()["call"] == "waiting"
+        && c.status()["present"] == false));
+    let after = call.voice.rejected().len();
+    assert!(
+        !call.until(Duration::from_millis(1200), |c| c.voice.rejected().len()
+            != after)
+    );
+    assert!(call.hub.stop().success());
+}
+
+#[test]
 fn a_fresh_gateway_snapshot_replaces_presence_before_rejoining() {
     let mut call = Call::start("websocket", Script::default(), 0, "");
     assert!(call.until(WAIT, |c| c.sessions() == 1));

@@ -5,9 +5,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use super::Lanes;
 use super::life::goal_to;
 use super::record::{Record, State};
+use super::{Lanes, RestartNotice};
 use crate::host::dialogs::GoalStatus;
 use crate::host::lead::ownership;
 use crate::host::startup::{Cleanup, Recovery};
@@ -128,7 +128,7 @@ impl<R: Runtime> Lanes<R> {
     /// Hub start (LANE req. 70; decision 9): finish recorded intents, bring every lane that was
     /// running back on its exact file once the lease is free, resume goals that were active, leave
     /// held lanes held, then report the resumed-session and unanswered-message counts.
-    pub(crate) async fn recover(self: &Arc<Self>) {
+    pub(super) async fn recover(self: &Arc<Self>, restart_notice: RestartNotice) {
         let rows = match self.env.store.read(|r| r.lanes(true)).await {
             Ok(rows) => rows,
             Err(e) => {
@@ -136,7 +136,9 @@ impl<R: Runtime> Lanes<R> {
                 return;
             }
         };
+        let mut had_work = false;
         for row in rows {
+            had_work |= row.state == State::Running.name() || row.state == State::Starting.name();
             self.recover_one(&row.key).await;
             let (this, key) = (Arc::clone(self), row.key.clone());
             tokio::spawn(async move { this.unposted_progress(&key).await });
@@ -148,6 +150,10 @@ impl<R: Runtime> Lanes<R> {
             .map(|(key, _)| key.clone())
             .collect();
         resumed.sort();
+        let count = resumed.len();
+        // The lane supervisor may run again without a hub restart. Only the first recovery
+        // publishes the restart to the owner or wakes the lead.
+        let first = self.resumed.set(resumed).is_ok();
         match self
             .env
             .store
@@ -155,8 +161,18 @@ impl<R: Runtime> Lanes<R> {
             .await
         {
             Ok(owed) => {
-                let count = resumed.len();
-                let notice = match self.cfg().hub.language {
+                let config = self.cfg();
+                let handover = self.open_requests_once().await;
+                // The archived 0.2.10 request list is a private note for the next owner wake.
+                let proactive = first && handover.is_none();
+                // Relay replies recover on their own original routes. Only work-session
+                // recovery warrants a separate home-room post after a same-version restart.
+                let report = proactive
+                    && restart_notice == RestartNotice::Restart
+                    && (had_work || count > 0);
+                let wake = (report || proactive && restart_notice == RestartNotice::VersionChange)
+                    && config.lead.as_ref().is_some_and(|lead| lead.autostart);
+                let notice = match config.hub.language {
                     crate::config::Language::Korean => {
                         format!("재시작: 작업 세션 {count}개 재개, 답할 메시지 {owed}개")
                     }
@@ -166,20 +182,18 @@ impl<R: Runtime> Lanes<R> {
                         )
                     }
                 };
-                let handover = self.open_requests_once().await;
-                let mut emit = Emit::new(EventKind::HubResumed, Severity::Info, false, "hub")
+                let mut emit = Emit::new(EventKind::HubResumed, Severity::Info, wake, "hub")
                     .with("resumed", count)
                     .with("owed", owed)
                     .with("notice", notice);
                 emit.body.clone_from(&handover);
-                self.emit(emit);
+                self.emit(if report { emit.for_owner() } else { emit });
                 if handover.is_some() {
                     self.mark_requests_handed_over().await;
                 }
             }
             Err(error) => log::warn("restart counts unavailable", &[("error", &error)]),
         }
-        let _ = self.resumed.set(resumed);
         self.nudge.notify_one();
         self.prune_attempts().await;
     }
