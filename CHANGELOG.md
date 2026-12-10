@@ -135,6 +135,11 @@
 
 ### Fixes
 
+- A work session's report keeps its line breaks and blank lines in its thread post, so a list or
+  several paragraphs read as written instead of as one long line. Paths, links and secret-shaped
+  text are cleaned and masked as before; a report whose secret-shaped text spans a line break (a
+  `Bearer` at the end of one line and the credential on the next) still posts on one line, so it
+  is masked. Long reports are split across posts at line breaks as before.
 - A submitted work session no longer fails Cataly's close on checks it already passed.
   `work.close` ran every check again and counted an owner check as failing, so a work session
   waiting for your confirmation could never be closed that way, and one whose checks passed could

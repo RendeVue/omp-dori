@@ -60,9 +60,22 @@ pub(crate) fn check_report(r: &ReportInput) -> Result<(), String> {
 /// Display form of stored text: escapes and control characters dropped, line breaks folded into
 /// single spaces (EVR req. 6, COORD req. 65).
 pub(crate) fn display(text: &str) -> String {
+    shown(text, false)
+}
+
+/// [`display`] with the line breaks kept: one line break stays one, two or more become one blank
+/// line, and the spaces or tabs that indent a line stay as spaces. Every other blank run is one
+/// space, as in [`display`].
+fn display_lines(text: &str) -> String {
+    shown(text, true)
+}
+
+fn shown(text: &str, lines: bool) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
-    let mut space = false;
+    // The blank run since the last character shown: whether there is one, its line breaks, and the
+    // spaces after its last line break.
+    let (mut space, mut breaks, mut indent) = (false, 0usize, 0usize);
     while let Some(c) = chars.next() {
         if c == '\u{1b}' {
             skip_escape(&mut chars);
@@ -72,12 +85,28 @@ pub(crate) fn display(text: &str) -> String {
             || c.is_control()
             || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
         if blank {
-            space = !out.is_empty();
+            if out.is_empty() {
+                continue;
+            }
+            space = true;
+            if lines && c == '\n' {
+                breaks += 1;
+                indent = 0;
+            } else if matches!(c, ' ' | '\t') {
+                indent += 1;
+            }
             continue;
         }
         if space {
-            out.push(' ');
-            space = false;
+            match breaks {
+                0 => out.push(' '),
+                1 => out.push('\n'),
+                _ => out.push_str("\n\n"),
+            }
+            if breaks > 0 {
+                out.extend(std::iter::repeat_n(' ', indent));
+            }
+            (space, breaks, indent) = (false, 0, 0);
         }
         out.push(c);
     }
@@ -147,8 +176,25 @@ pub(crate) fn cut(text: &str, max: usize) -> String {
 /// name or password), backticks as plain quotes. Punctuation around a word is kept around its
 /// replacement, so "/etc/hosts," becomes "[path removed],".
 pub(crate) fn thread_text(text: &str) -> String {
-    let flat = display(text);
-    let flat = crate::sys::secrets::mask(&flat);
+    clean_words(&crate::sys::secrets::mask(&display(text)))
+}
+
+/// [`thread_text`] with the text's lines kept ([`display_lines`]), each line cleaned the same way.
+/// A secret that only shows its shape once the lines are folded (`Bearer` at the end of one line,
+/// the credential on the next) would go unmasked here, so when masking the kept lines hides other
+/// spans than masking the folded text, the text goes folded, as [`thread_text`].
+pub(crate) fn thread_lines(text: &str) -> String {
+    let kept = display_lines(text);
+    let masked = crate::sys::secrets::mask(&kept);
+    if display(&masked) != crate::sys::secrets::mask(&display(text)) {
+        return thread_text(text);
+    }
+    let lines: Vec<String> = masked.split('\n').map(clean_words).collect();
+    lines.join("\n")
+}
+
+/// One line of masked text as the thread shows it: see [`thread_text`].
+fn clean_words(flat: &str) -> String {
     let mut out = Vec::new();
     for word in flat.split(' ') {
         let word = word.replace('`', "'");
@@ -227,6 +273,27 @@ mod tests {
             "([path removed]), ~/a.txt. see https://h.io/p."
         );
         assert_eq!(cut("abcdef", 3), "abc (truncated)");
+    }
+
+    /// A report's thread post keeps its lines: a blank line stays one, a list stays a list, an
+    /// indent stays, and each line is masked and cleaned as the one-line form is. A secret whose
+    /// shape spans a line break posts folded, so it is masked as before.
+    #[test]
+    fn thread_lines_keep_paragraphs_and_still_mask() {
+        assert_eq!(
+            thread_lines("Done.\r\n\n\n- fmt: ok\n- see /etc/hosts\n\n  indented `x`\t\n"),
+            "Done.\n\n- fmt: ok\n- see [path removed]\n\n  indented 'x'"
+        );
+        let token = format!("ghp_{}", "a1".repeat(18));
+        assert_eq!(
+            thread_lines(&format!("key:\n{token}\nnext")),
+            "key:\n[masked]\nnext"
+        );
+        let bearer = "t0k".repeat(10);
+        assert_eq!(
+            thread_lines(&format!("auth: Bearer\n{bearer}\nnext")),
+            "auth: Bearer [masked] next"
+        );
     }
 
     /// An escape sequence goes whole: a CSI to its final byte, a control string such as a title
