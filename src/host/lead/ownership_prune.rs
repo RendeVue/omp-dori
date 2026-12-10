@@ -2,20 +2,10 @@
 //! attempt this hub process still owns is never settled.
 
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use super::{Evidence, owned_here, reconcile_attempt};
 use crate::store::Store;
-
-fn retry_interrupted<T>(mut run: impl FnMut() -> io::Result<T>) -> io::Result<T> {
-    for _ in 0..2 {
-        match run() {
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            result => return result,
-        }
-    }
-    run()
-}
 
 async fn referenced(store: &Store, handle: &str, evidence: &Evidence) -> Result<bool, String> {
     let handle = handle.to_string();
@@ -28,51 +18,26 @@ async fn referenced(store: &Store, handle: &str, evidence: &Evidence) -> Result<
 }
 
 pub(crate) async fn prune(state: &Path, store: &Store) -> Result<(), String> {
-    prune_with(
-        state,
-        store,
-        |dir| std::fs::read_dir(dir).map(|entries| entries.map(|entry| entry.map(|e| e.path()))),
-        |path| std::fs::remove_file(path),
-    )
-    .await
+    prune_with(state, store, |path| std::fs::remove_file(path)).await
 }
 
-async fn prune_with<I>(
+async fn prune_with(
     state: &Path,
     store: &Store,
-    mut entries: impl FnMut(&Path) -> io::Result<I>,
     mut remove: impl FnMut(&Path) -> io::Result<()>,
-) -> Result<(), String>
-where
-    I: IntoIterator<Item = io::Result<PathBuf>>,
-{
-    // A failed read can end a directory iterator. Restart a transiently interrupted scan before
-    // acting on any of its results, rather than trusting it to resume at the interrupted entry.
-    let paths = retry_interrupted(|| {
-        entries(&state.join("startup"))?
-            .into_iter()
-            .filter_map(|entry| match entry {
-                Err(error) if error.kind() != io::ErrorKind::Interrupted => {
-                    crate::log::warn("startup directory entry unreadable", &[("error", &error)]);
-                    None
-                }
-                entry => Some(entry),
-            })
-            .collect::<io::Result<Vec<_>>>()
-    });
-    let paths = match paths {
+) -> Result<(), String> {
+    let entries = match std::fs::read_dir(state.join("startup")) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e.to_string()),
     };
-    for path in paths {
-        let Some(handle) = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .and_then(|name| name.strip_suffix(".json"))
-        else {
+    for entry in entries {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let name = entry.file_name();
+        let Some(handle) = name.to_str().and_then(|name| name.strip_suffix(".json")) else {
             continue;
         };
+        let path = entry.path();
         if owned_here(&path) {
             continue;
         }
@@ -128,7 +93,7 @@ where
             }
         }
         // Handles are one-use; a superseded handle is never installed back into a lane record.
-        match retry_interrupted(|| remove(&path)) {
+        match remove(&path) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => crate::log::warn(
@@ -146,76 +111,22 @@ mod tests {
     use crate::host::lead::ownership::{Ownership, recorded};
     use crate::host::startup::Cleanup;
 
-    #[test]
-    fn persistent_interruptions_stop_after_three_attempts() {
-        let mut attempts = 0;
-        let result: io::Result<()> = retry_interrupted(|| {
-            attempts += 1;
-            Err(io::ErrorKind::Interrupted.into())
-        });
-        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
-        assert_eq!(attempts, 3);
-    }
-
     #[tokio::test]
-    async fn interrupted_scan_retries_and_retains_only_the_unreadable_entry() {
-        let state = crate::sys::fs::tests::scratch("attempt-scan-retry");
+    async fn a_receipt_that_cannot_be_removed_is_kept_and_cleanup_goes_on() {
+        let state = crate::sys::fs::tests::scratch("attempt-remove-failure");
         let (store, writer) = Store::open(&state.join("store.db"), &state.join("backup")).unwrap();
-        let owner = Ownership::prepare(&state, "settled").unwrap();
-        owner.finished(Cleanup::LocalReaped).unwrap();
-        drop(owner);
-        let mut scans = 0;
-        let outcome = prune_with(
-            &state,
-            &store,
-            |dir| {
-                scans += 1;
-                match scans {
-                    1 => Err(io::ErrorKind::Interrupted.into()),
-                    2 => Ok(vec![Err(io::ErrorKind::Interrupted.into())]),
-                    _ => Ok(vec![
-                        Err(io::ErrorKind::PermissionDenied.into()),
-                        Ok(dir.join("settled.json")),
-                    ]),
-                }
-            },
-            |path| std::fs::remove_file(path),
-        )
-        .await;
-        let still_recorded = recorded(&state, "settled").unwrap();
-        drop(store);
-        writer.join().unwrap().unwrap();
-        assert!(outcome.is_ok(), "{outcome:?}");
-        assert_eq!(scans, 3);
-        assert!(!still_recorded);
-    }
-
-    #[tokio::test]
-    async fn interrupted_removal_retries_without_stalling_other_receipts() {
-        let state = crate::sys::fs::tests::scratch("attempt-remove-retry");
-        let (store, writer) = Store::open(&state.join("store.db"), &state.join("backup")).unwrap();
-        for name in ["retry", "retained", "later"] {
+        for name in ["first", "retained", "later"] {
             let owner = Ownership::prepare(&state, name).unwrap();
             owner.finished(Cleanup::LocalReaped).unwrap();
         }
-        let mut retries = 0;
-        let outcome = prune_with(
-            &state,
-            &store,
-            |dir| {
-                Ok(["retry", "retained", "later"].map(|name| Ok(dir.join(format!("{name}.json")))))
-            },
-            |path| match path.file_stem().and_then(|s| s.to_str()) {
-                Some("retry") if retries == 0 => {
-                    retries += 1;
-                    Err(io::ErrorKind::Interrupted.into())
-                }
-                Some("retained") => Err(io::ErrorKind::PermissionDenied.into()),
-                _ => std::fs::remove_file(path),
-            },
-        )
+        let outcome = prune_with(&state, &store, |path| {
+            if path.file_stem().and_then(|s| s.to_str()) == Some("retained") {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            std::fs::remove_file(path)
+        })
         .await;
-        let present = ["retry", "retained", "later"].map(|h| recorded(&state, h).unwrap());
+        let present = ["first", "retained", "later"].map(|h| recorded(&state, h).unwrap());
         drop(store);
         writer.join().unwrap().unwrap();
         assert!(outcome.is_ok(), "{outcome:?}");
