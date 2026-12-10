@@ -670,13 +670,13 @@ operation and saves the keys into their files.
 With Twilio nothing runs between calls: each call opens a listener on `127.0.0.1` and a `cloudflared` quick
 tunnel, and closes both when it ends. With 한국AI통신 there is no listener and no tunnel: every
 connection goes out from your machine. With `inbound = true` the hub keeps the 070's agent connection open
-and answers your calls to it. When enabled, `to`, `from` and `call_hours` are required.
+for incoming message intake. When enabled, `to`, `from` and `call_hours` are required.
 
 | Key | Default | Meaning |
 |---|---|---|
 | `enabled` | `false` | Turns phone calls on. |
 | `provider` | `"twilio"` | The carrier: `"twilio"` or `"koreaaitel"` (한국AI통신, Korean 070 numbers). |
-| `inbound` | `false` | 한국AI통신 only: the hub keeps the 070's agent connection and answers your own calls to it; others are refused as busy. Cataly's own calls then use that connection. |
+| `inbound` | `false` | 한국AI통신 only: the hub keeps the 070's agent connection and takes unverified messages when caller ID matches `to`; others are refused as busy. Cataly's own calls use the same connection. |
 | `to` | none | Your phone number in E.164 form (`+15555550100`). Required when enabled. |
 | `from` | none | The carrier number that calls you (the Twilio number or the 070 number), E.164. Required when enabled. |
 | `call_hours` | none | Windows when Cataly may call, e.g. `["mon-fri 09:00-21:00", "sat,sun 10:00-20:00"]`. Required when enabled. |

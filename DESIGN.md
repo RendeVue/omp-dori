@@ -417,16 +417,19 @@ opens the one-time media WebSocket the control connection announces (`call.outbo
 call time limit, so Cataly ends the call at `max_call`. The call's state is polled every 3 seconds, so no webhook and no
 public address are kept. Phone audio (G.711 μ-law, 8 kHz) goes unchanged to GPT-Live, with `store: false`.
 
-Every call writes records in the state folder (an append-only line log, a live file replaced atomically and a
+Every outbound call writes records in the state folder (an append-only line log, a live file replaced atomically and a
 result), and any ending, including an error or a hub stop, still writes the result. The answer is re-read by a
 Responses model while the call runs and once at the end; an empty reading never replaces a known answer. The
 owner's hours (call, avoid, never), the one-call-at-a-time rule, the daily cap and the cancelling of a
 pending escalation by any owner message in its room are checked in code when a call is asked for, not left to
 the model. The result reaches Cataly as an `[event phone.ended]`.
 With 한국AI통신 and `inbound` on, one hub task keeps the number's agent connection (reconnecting with backoff, and
-waiting 5 minutes when another program took it), answers only calls from the owner's own phone while no call runs,
+waiting 5 minutes when another program took it), admits matching caller IDs only for unverified intake while no call runs,
 refuses the rest as busy, and lends the same connection to Cataly's own calls; the carrier allows one per number.
-A call to someone other than the owner needs the owner's own message and a confirmed number; the hub refuses the
+Inbound intake has no live Lead, private context, or call history. The caller's bounded message is sent only
+after the call, as data for review in trusted chat.
+A call to someone other than the owner needs the owner's own `APPROVE PHONE <number>: <exact purpose>`
+message. The hub checks both values and durably consumes the approval before any carrier request. It refuses the
 owner's and the carrier's numbers, enforces the callee's quiet hours, its own call limit and a separate daily
 cap, and writes only the last four digits of the number to records.
 

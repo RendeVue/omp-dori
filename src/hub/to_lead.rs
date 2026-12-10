@@ -27,7 +27,7 @@ const TO_LEAD: [EventKind; 22] = [
     EventKind::StreamEnded,
     EventKind::TimerFired,
     EventKind::PhoneEnded,
-    EventKind::PhoneQuestion,
+    EventKind::PhoneIntake,
     EventKind::PrFeedback,
     EventKind::PrCheckFailed,
     EventKind::PrMerged,

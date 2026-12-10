@@ -35,15 +35,7 @@ pub(crate) struct Reader {
     pub(crate) owner: String,
     /// The call went to someone other than the owner, on his request.
     pub(crate) other: bool,
-    /// The owner called Cataly.
-    pub(crate) inbound: bool,
 }
-
-const INSTRUCTIONS_INBOUND: &str = "You read a phone call the owner placed to Cataly, his AI \
-assistant. The transcript comes from phone audio, so words may be misheard: judge from context. \
-answer is what he asked Cataly to do or to pass on, in one or two sentences, with the last \
-version when he corrected himself, or an empty string when he asked nothing. choice is an empty \
-string. summary says what was said. Write answer and summary in the language he spoke.";
 
 const INSTRUCTIONS_OTHER: &str = "You read a phone call that Cataly, an AI assistant, placed to \
 another person at its owner's request; the question is the owner's instructions for the call. The \
@@ -76,9 +68,7 @@ impl Reader {
         };
         let body = json!({
             "model": self.model,
-            "instructions": if self.inbound {
-                INSTRUCTIONS_INBOUND
-            } else if self.other {
+            "instructions": if self.other {
                 INSTRUCTIONS_OTHER
             } else {
                 INSTRUCTIONS

@@ -2,8 +2,7 @@
 
 Cataly can phone you when it needs an answer from you and you have not given one. It calls through
 your own carrier account (Twilio, or 한국AI통신 in Korea) and talks with OpenAI's GPT-Live, then takes
-your answer back into its work. Calls go out only: you calling Cataly's number and Cataly answering
-is not supported yet.
+your answer back into its work. On 한국AI통신, you can also enable incoming message intake.
 
 Phone calls are off by default. They cost money on two providers (see [Costs](#costs)). The settings
 are in [configuration](config.md#phone).
@@ -33,9 +32,17 @@ Then it hands your answer back to itself as an `[event phone.ended]`.
 
 You can ask Cataly to call another person for an errand, for example to confirm a booking or pass on
 a short message. Cataly never does this on its own: it first confirms the number and the purpose with
-you in the chat, and the call goes out only with your confirming message. Say what the call is for
-and what to say or ask (at least 10 characters), and give the number in international form, such as
-`+821000000199` or `+442079460199`.
+you in trusted chat. Confirm by writing one short line, for example:
+
+```text
+APPROVE PHONE +821000000199: Ask whether a table for two is available at 7 pm.
+```
+
+Give the number in international form and the exact purpose in your own words (at least 10
+characters; the entire approval must fit in 498 UTF-16 units). Cataly can only call the normalized
+number for that purpose, not a different number or a changed purpose. Each approval is used once
+before contacting the carrier. If the attempt fails after the approval is used, write a new approval
+to try again. A quoted message, generic “yes,” or something said on a call does not authorize it.
 
 Rules:
 
@@ -71,25 +78,17 @@ person lives. This is not legal advice.
 
 ## Calling Cataly
 
-With 한국AI통신 and `inbound = true`, the hub keeps the 070's agent connection and answers when you
-call that number from your own phone (`to`). Cataly says "Yes, … This is Cataly." ("네, …. Cataly입니다."),
-listens, repeats your request back, and passes it to itself after the call as an `[event phone.ended]`
-whose `answer` is your request. It ends only when you say so or hang up, as on its own calls. A call
-from any other number, or while another call runs, is refused as busy. These calls do not count
-toward `daily_calls`. `phone.status` shows whether the line is held. Twilio does not answer calls yet.
+With 한국AI통신 and `inbound = true`, the hub keeps the 070's agent connection open. If caller ID
+matches the configured number (`to`) and no other call is running, Cataly answers with a neutral
+greeting and invites the caller to leave a message. Other calls are refused as busy. Incoming calls
+don't count toward `daily_calls`. `phone.status` shows whether the line is held. Twilio does not
+answer incoming calls.
 
-Ask a question on such a call ("현황 보고해 줘", "what did the build say?") and the phone side does not
-guess: it says once that it is checking, and Cataly (in the chat) gets it as an `[event phone.question]`
-with the conversation so far, answers with `phone.reply`, and the reply is said to you on the call.
-With no reply in 60 seconds you hear that the answer comes in the chat after the call; a reply that
-arrives later while you are still on the line is still said. For status there is a faster path: Cataly
-keeps a short spoken summary with `phone.brief`, and a call within 3 hours of it answers status
-questions from it at once, saying how old it is. An answer is said on its own, without "I'll pass it on":
-that is said only for a task you give, which goes to Cataly after the call.
-
-Cataly knows it is you only by the caller's number, and caller numbers can be forged. So what is said
-on an incoming call is never taken as a written instruction: Cataly confirms the request in the chat,
-in writing, before acting on anything irreversible.
+Caller ID can be forged and never proves that the caller is you. Cataly doesn't share private
+summaries or conversation history, consult Cataly in chat live, or answer private questions on the
+call. It doesn't keep a live or full call record. When the call ends, Cataly receives only a short
+message as unverified data (`[event phone.intake]`). Review it in your existing trusted chat. Cataly
+requires a new written instruction there before acting, and any answers stay in that chat.
 
 Only one program can hold the 070's agent connection: turn `inbound` on only when no other
 voice-agent program uses that number.

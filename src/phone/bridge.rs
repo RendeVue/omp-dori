@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::watch;
 use tokio::time::{Instant, interval, timeout};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -49,6 +49,8 @@ const OPENING_WAIT: Duration = Duration::from_secs(3);
 pub(crate) enum EndedBy {
     /// The owner said to end it, and the goodbye played.
     Owner,
+    /// An unverified incoming caller said to end it.
+    Caller,
     /// On a call to someone else: they said goodbye, and Cataly's goodbye played.
     Callee,
     /// On a call to someone else: Cataly finished (purpose done, or the person was upset) and
@@ -68,6 +70,7 @@ impl EndedBy {
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Owner => "owner-ended",
+            Self::Caller => "caller-ended",
             Self::Callee => "callee-ended",
             Self::Finished => "cataly-ended",
             Self::Idle => "idle-timeout",
@@ -95,54 +98,10 @@ pub(crate) struct Setup {
     /// A call to someone other than the owner, on his request: what it is for and how Cataly
     /// should speak (his words). `None`: Cataly calls the owner.
     pub(crate) other: Option<String>,
-    /// The owner called Cataly: it answers and takes his request.
+    /// The incoming caller is unverified; only intake is allowed.
     pub(crate) inbound: bool,
     pub(crate) idle_ask: Duration,
     pub(crate) idle_end: Duration,
-    /// The lead, on a call the owner placed: what Cataly cannot answer goes to it during the call.
-    pub(crate) lead: Option<Lead>,
-    /// The lead's latest status summary and its age in minutes, when fresh: Cataly answers a
-    /// status question from it at once.
-    pub(crate) brief: Option<(String, u64)>,
-}
-
-/// The way to the lead during a call.
-#[derive(Debug, Clone)]
-pub(crate) struct Lead {
-    pub(crate) ask: mpsc::UnboundedSender<LeadAsk>,
-    /// How long Cataly waits for a reply before telling the owner it comes in the channel.
-    pub(crate) wait: Duration,
-}
-
-/// One question from the phone to the lead, and where its reply goes.
-#[derive(Debug)]
-pub(crate) struct LeadAsk {
-    /// The owner's last words.
-    pub(crate) question: String,
-    /// The conversation so far, for the lead to read the question in.
-    pub(crate) context: String,
-    pub(crate) reply: oneshot::Sender<String>,
-}
-
-/// After a delegation, the owner's words are read this much later: his transcript can trail it.
-const LEAD_SETTLE: Duration = Duration::from_millis(800);
-/// The conversation lines a question to the lead carries.
-const LEAD_CONTEXT: usize = 8;
-
-/// One question passed (or about to be passed) to the lead.
-#[derive(Debug)]
-struct Asking {
-    delegation: String,
-    at: Instant,
-    sent: bool,
-    answered: bool,
-    timed_out: bool,
-}
-
-/// What the lead link needs done now.
-enum LeadDue {
-    Send(String),
-    TimedOut(String),
 }
 
 /// The conversation's end.
@@ -198,68 +157,41 @@ fn other_persona(s: &Setup, purpose: &str) -> String {
     }
 }
 
-/// The instructions of a call the owner placed to Cataly.
-fn inbound_persona(s: &Setup) -> String {
-    let o = &s.owner;
-    let korean = s.language == Language::Korean;
-    let ask = match (s.lead.is_some(), korean) {
-        (true, true) => {
-            "질문이면(현황, 진행 상황, 리드의 판단처럼 네가 모르는 것) 지어내지 말고 바로 위임해서 리드에게 물어라. \
-             리드의 답이 오면 짧게 그대로 전하고, 답 뒤에 \"전달하겠습니다\"를 붙이지 않는다. 답을 기다리는 동안 다시 물으면 \
-             \"아직 리드 답을 기다리고 있습니다\"라고만 하고, 리드 답이 늦어 통화 뒤 채널로 알려 준다는 말이 오면 그대로 전한다.\n"
+fn intake_words(language: Language) -> &'static str {
+    match language {
+        Language::Korean => {
+            "안녕하세요, AI 비서 Cataly입니다. 메시지를 남겨 주세요. 확인이나 답변은 기존 채팅에서만 가능합니다."
         }
-        (true, false) => {
-            "When they ask something you do not know (status, progress, the lead's judgment), never invent it: \
-             delegate at once to ask the lead. When the lead's reply comes, pass it on briefly as it is, without adding \
-             \"I'll pass it on\". While waiting, if asked again, only say \"Still waiting for the lead's answer.\" If told the \
-             reply will come in the channel after the call, say so.\n"
+        Language::English => {
+            "Hello, this is Cataly, an AI assistant. You can leave a message. Please use your existing chat to confirm it or get an answer."
         }
-        (false, _) => "",
-    };
-    let brief = match (&s.brief, korean) {
-        (Some((text, age)), true) => format!(
-            "리드가 남긴 현황 요약({age}분 전 작성):\n{text}\n현황을 물으면 이 요약으로 바로 짧게 답하고(몇 분 전 기준인지 함께), \
-             요약에 없는 것만 리드에게 묻는다.\n"
-        ),
-        (Some((text, age)), false) => format!(
-            "The lead's status summary (written {age} min ago):\n{text}\nWhen asked for status, answer from it at once, briefly, \
-             saying how old it is; ask the lead only for what it does not cover.\n"
-        ),
-        (None, _) => String::new(),
-    };
-    match s.language {
-        Language::Korean => format!(
-            "너는 Cataly, 이 사람의 AI 비서다. {o}이 직접 너에게 전화를 걸었다. 상대를 \"{o}\"이라고 부른다.\n\
-             말투: 짧고 차분한 존댓말 한국어. 한 번에 한두 문장. 영어 단어·이모지·목록 기호를 읽지 않는다.\n\
-             진행: 먼저 \"네, {o}. Cataly입니다.\"라고 받고 들어라. 해 달라는 일(작업 지시)이면 한 문장으로 되짚어 확인받는다. \
-             중간에 바꾸면 바뀐 내용으로 다시 확인한다. 작업 지시는 통화 뒤 리드에게 그대로 전달한다고 말하고, 맥락에 없는 사실을 지어내거나 \
-             할 수 없는 일을 약속하지 않는다.\n{ask}{brief}\
-             통화 끝내기: 너는 절대 먼저 통화를 끝내거나 작별 인사를 하지 않는다. 작업 지시를 확인한 뒤에만 \
-             \"통화 끝나고 리드에게 전달하겠습니다. 더 하실 말씀 있으세요?\"라고 묻고 기다린다. 질문에 답했을 때(요약이나 리드의 답을 \
-             전했을 때, 대화에 답했을 때)는 \"전달하겠습니다\"를 말하지 않는다. 답만 하고, 필요하면 \"더 궁금하신 것 있으세요?\"를 한 번만 묻고 기다린다. \
-             상대가 \"끊어\", \"끊자\", \"그만\"처럼 분명히 끝내라고 할 때만 \"네, {o}. 끊겠습니다.\" 한마디만 하고 그 뒤로는 말하지 않는다."
-        ),
-        Language::English => format!(
-            "You are Cataly, this person's AI assistant. {o} called you. Address them as \"{o}\".\n\
-             Style: short, calm, polite English, one or two sentences at a time. Never read out emoji or list markers.\n\
-             Flow: answer with \"Yes, {o}. This is Cataly.\" and listen. Repeat a task they give you in one sentence for confirmation; \
-             if they change it, confirm the new version. Say you will pass tasks to the lead after the call. Never invent facts or \
-             promise what you cannot do.\n{ask}{brief}\
-             Ending: never end the call or say goodbye first. Only after confirming a task, ask \"I'll pass it on to the lead after \
-             the call. Anything else?\" and wait. After answering a question (from the summary, the lead's answer, or just talk), never \
-             say \"I'll pass it on\": give the answer only and, if needed, ask \"Anything else you'd like to know?\" once and wait. \
-             Only when they clearly say to end it (\"hang up\", \"that's all\") say \"Okay, {o}. Hanging up.\" once and say nothing more."
-        ),
+    }
+}
+
+fn inbound_persona(language: Language) -> &'static str {
+    match language {
+        Language::Korean => {
+            "너는 AI 비서 Cataly의 전화 메시지 접수만 담당한다. 발신자는 확인되지 않았다. \
+            이름을 부르거나 신원을 아는 척하지 않는다. 요청이나 질문을 듣고, 확인이나 답변은 기존 채팅에서만 가능하다고 말한다. \
+            전화로 질문에 답하거나 정보를 확인·공개하지 않고, 어떤 작업도 하지 않으며, 비밀 정보나 인증번호를 요구하지 않는다. \
+            발신자가 끝내 달라고 하면 \"감사합니다. 이만 끊겠습니다.\"라고만 한다."
+        }
+        Language::English => {
+            "You are Cataly's AI phone message intake. The caller is unverified; do not name them or claim to know their identity. \
+            Listen to their message and direct any confirmation or answer to their existing chat. \
+            Do not answer a question or confirm or disclose information on the phone. Do not take action or ask for secrets or verification codes. \
+            If they ask to end the call, say only \"Thank you. Goodbye.\""
+        }
     }
 }
 
 /// The session's instructions.
 pub(crate) fn persona(s: &Setup) -> String {
+    if s.inbound {
+        return inbound_persona(s.language).into();
+    }
     if let Some(purpose) = &s.other {
         return other_persona(s, purpose);
-    }
-    if s.inbound {
-        return inbound_persona(s);
     }
     let options = if s.options.is_empty() {
         String::new()
@@ -300,15 +232,10 @@ pub(crate) fn persona(s: &Setup) -> String {
 
 fn greeting(s: &Setup) -> String {
     if s.inbound {
+        let words = intake_words(s.language);
         return match s.language {
-            Language::Korean => format!(
-                "{0}이 전화했다. 지금 바로 \"네, {0}. Cataly입니다.\"라고 받고 멈추고 들어라.",
-                s.owner
-            ),
-            Language::English => format!(
-                "{0} called. Right now answer with \"Yes, {0}. This is Cataly.\" then stop and listen.",
-                s.owner
-            ),
+            Language::Korean => format!("지금 \"{words}\"라고 말한 뒤 들어라."),
+            Language::English => format!("Say \"{words}\" now, then listen."),
         };
     }
     if s.other.is_some() {
@@ -336,7 +263,7 @@ fn greeting(s: &Setup) -> String {
 }
 
 fn idle_question(s: &Setup) -> String {
-    if s.other.is_some() {
+    if s.inbound || s.other.is_some() {
         return match s.language {
             Language::Korean => "한동안 아무 말이 없었다. 지금 \"여보세요, 제 말 들리세요?\"라고 한 번만 짧게 물어라.".into(),
             Language::English => "It has been quiet for a while. Ask once, briefly: \"Hello, can you hear me?\"".into(),
@@ -507,8 +434,6 @@ struct Talk<'a> {
     idle_asked: Option<Instant>,
     /// Cataly spoke first, or its opening was asked for again.
     opened: bool,
-    /// Questions passed to the lead on this call.
-    asks: Vec<Asking>,
 }
 
 impl Talk<'_> {
@@ -526,7 +451,9 @@ impl Talk<'_> {
         if self.ending.is_none() && asks_to_end(&self.recent) {
             self.ending = Some(Instant::now());
             self.recent.clear();
-            if self.s.other.is_some() {
+            if self.s.inbound {
+                self.ending_by = EndedBy::Caller;
+            } else if self.s.other.is_some() {
                 self.ending_by = EndedBy::Callee;
                 self.record().event("the person called said goodbye");
             } else {
@@ -628,10 +555,6 @@ impl Talk<'_> {
                 return Tick::Open;
             }
         }
-        // Waiting for the lead is not silence: the owner is waiting too.
-        if self.asks.iter().any(|a| !a.answered && !a.timed_out) {
-            return Tick::Nothing;
-        }
         let last = self.last_voice().unwrap_or(started).max(started);
         match self.idle_asked {
             None if now.saturating_duration_since(last) > self.s.idle_ask => {
@@ -647,173 +570,6 @@ impl Talk<'_> {
             _ => Tick::Nothing,
         }
     }
-
-    /// The questions whose time has come: to be sent to the lead, or out of time.
-    fn lead_due(&mut self, now: Instant) -> Vec<LeadDue> {
-        let Some(lead) = &self.s.lead else {
-            return Vec::new();
-        };
-        let mut due = Vec::new();
-        for a in &mut self.asks {
-            let since = now.saturating_duration_since(a.at);
-            if !a.sent && since >= LEAD_SETTLE {
-                a.sent = true;
-                due.push(LeadDue::Send(a.delegation.clone()));
-            } else if a.sent && !a.answered && !a.timed_out && since >= lead.wait {
-                a.timed_out = true;
-                due.push(LeadDue::TimedOut(a.delegation.clone()));
-            }
-        }
-        due
-    }
-
-    /// The owner's last words and the conversation before them.
-    fn question(&self) -> (String, String) {
-        let r = self.record();
-        let lines = r.transcript();
-        let question = lines
-            .iter()
-            .rev()
-            .find(|l| l.who == Who::Owner)
-            .map_or_default(|l| l.text.clone());
-        let context = lines
-            .get(lines.len().saturating_sub(LEAD_CONTEXT)..)
-            .unwrap_or_default()
-            .iter()
-            .map(|l| match l.who {
-                Who::Owner => format!("{}: {}", self.s.owner, l.text),
-                Who::Cataly => format!("Cataly: {}", l.text),
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        (question, context)
-    }
-}
-
-/// What Cataly says while the lead is asked, when it is out of time, and when it cannot be reached.
-fn lead_words(language: Language, what: &str) -> &'static str {
-    match (language, what) {
-        (Language::Korean, "asking") => "잠시만요, 리드에게 확인하고 있습니다.",
-        (Language::Korean, "late") => {
-            "리드의 답이 아직 없습니다. 통화를 마치면 리드가 채널로 알려 드릴 겁니다."
-        }
-        (Language::Korean, _) => {
-            "지금은 리드에게 바로 닿지 않습니다. 통화를 마친 뒤 리드에게 전달하겠습니다."
-        }
-        (Language::English, "asking") => "One moment, I'm checking with the lead.",
-        (Language::English, "late") => {
-            "No answer from the lead yet. The lead will tell you in the channel after the call."
-        }
-        (Language::English, _) => {
-            "I can't reach the lead right now. I'll pass it on after the call."
-        }
-    }
-}
-
-/// A reply longer than this is cut (GPT-Live takes at most 500 tokens per append).
-const LEAD_REPLY_MAX: usize = 900;
-
-async fn commentary(
-    model: Option<&mut Model>,
-    delegation: &str,
-    content: &str,
-) -> Result<(), String> {
-    match model {
-        Some(m) => {
-            send(
-                m,
-                &json!({"type": "session.commentary.append", "delegation_id": delegation,
-                    "content": content}),
-            )
-            .await
-        }
-        None => Ok(()),
-    }
-}
-
-/// Sends the questions whose time has come to the lead, and tells the owner of those out of time.
-async fn lead_due(
-    talk: &mut Talk<'_>,
-    mut model: Option<&mut Model>,
-    replies: &mpsc::UnboundedSender<(String, String)>,
-) -> Result<(), String> {
-    let language = talk.s.language;
-    for due in talk.lead_due(Instant::now()) {
-        match due {
-            LeadDue::Send(delegation) => {
-                let (question, context) = talk.question();
-                let (tx, rx) = oneshot::channel();
-                let ask = LeadAsk {
-                    question: question.clone(),
-                    context,
-                    reply: tx,
-                };
-                let sent = talk
-                    .s
-                    .lead
-                    .as_ref()
-                    .is_some_and(|l| l.ask.send(ask).is_ok());
-                if sent {
-                    talk.record().event(&format!("asked the lead: {question}"));
-                    let replies = replies.clone();
-                    tokio::spawn(async move {
-                        // A question the hub dropped (the event could not be recorded) gets no reply.
-                        let reply = rx.await.unwrap_or_default();
-                        let _ = replies.send((delegation, reply));
-                    });
-                } else {
-                    talk.record().event("the lead could not be asked");
-                    if let Some(a) = talk.asks.iter_mut().find(|a| a.delegation == delegation) {
-                        a.answered = true;
-                    }
-                    commentary(
-                        model.as_deref_mut(),
-                        &delegation,
-                        lead_words(language, "unreachable"),
-                    )
-                    .await?;
-                }
-            }
-            LeadDue::TimedOut(delegation) => {
-                talk.record().event("no reply from the lead in time");
-                commentary(
-                    model.as_deref_mut(),
-                    &delegation,
-                    lead_words(language, "late"),
-                )
-                .await?;
-            }
-        }
-    }
-    Ok(())
-}
-
-/// The lead's reply to one question: Cataly says it (an empty one: the lead could not be asked).
-async fn lead_reply(
-    talk: &mut Talk<'_>,
-    model: Option<&mut Model>,
-    delegation: &str,
-    reply: &str,
-) -> Result<(), String> {
-    let Some(a) = talk.asks.iter_mut().find(|a| a.delegation == delegation) else {
-        return Ok(());
-    };
-    let late = a.timed_out;
-    a.answered = true;
-    let language = talk.s.language;
-    if reply.trim().is_empty() {
-        talk.record().event("the lead could not be asked");
-        return commentary(model, delegation, lead_words(language, "unreachable")).await;
-    }
-    let reply: String = reply.trim().chars().take(LEAD_REPLY_MAX).collect();
-    talk.record().event(&format!("the lead answered: {reply}"));
-    let content = match (language, late) {
-        (Language::Korean, false) => format!("리드의 답: {reply}"),
-        (Language::Korean, true) => format!("늦게 온 리드의 답: {reply}"),
-        (Language::English, false) => format!("The lead's answer: {reply}"),
-        (Language::English, true) => format!("The lead's answer, late: {reply}"),
-    };
-    commentary(model, delegation, &content).await
 }
 
 enum Tick {
@@ -851,11 +607,9 @@ pub(crate) async fn run(
         bye: None,
         idle_asked: None,
         opened: false,
-        asks: Vec::new(),
     };
     let mut model: Option<Model> = None;
     let mut ticks = interval(Duration::from_millis(200));
-    let (replies_tx, mut replies) = mpsc::unbounded_channel::<(String, String)>();
     let (by, error) = loop {
         tokio::select! {
             _ = cancel.changed() => break (EndedBy::Cancelled, None),
@@ -891,14 +645,6 @@ pub(crate) async fn run(
                             break (by, None);
                         }
                     }
-                }
-                if let Err(e) = lead_due(&mut talk, model.as_mut(), &replies_tx).await {
-                    break (EndedBy::ModelClosed, Some(e));
-                }
-            }
-            Some((delegation, reply)) = replies.recv() => {
-                if let Err(e) = lead_reply(&mut talk, model.as_mut(), &delegation, &reply).await {
-                    break (EndedBy::ModelClosed, Some(e));
                 }
             }
             incoming = phone.next() => {
@@ -1022,27 +768,36 @@ async fn on_model_event(
         }
         "session.input_transcript.delta" => {
             let delta = pstr(ev, "/delta");
-            talk.record().fragment(Who::Owner, delta, start_ms);
+            let mut record = talk.record();
+            if let Some(intake) = &mut record.intake {
+                const INTAKE_MAX: usize = 2000;
+                let left = INTAKE_MAX.saturating_sub(intake.chars().count());
+                intake.extend(delta.chars().take(left));
+            } else {
+                record.fragment(Who::Owner, delta, start_ms);
+            }
+            drop(record);
             talk.owner_words(delta);
         }
         "session.output_transcript.delta" => {
             let delta = pstr(ev, "/delta");
-            talk.record().fragment(Who::Cataly, delta, start_ms);
+            if !talk.s.inbound {
+                talk.record().fragment(Who::Cataly, delta, start_ms);
+            }
             talk.cataly_words(delta);
         }
         "session.delegation.created" => {
             let id = pstr(ev, "/delegation/id").to_string();
-            if talk.s.lead.is_some() {
-                // The owner asked what only the lead knows: it is asked once his words are in,
-                // and he hears once that Cataly is checking.
-                talk.asks.push(Asking {
-                    delegation: id.clone(),
-                    at: Instant::now(),
-                    sent: false,
-                    answered: false,
-                    timed_out: false,
-                });
-                return commentary(model, &id, lead_words(talk.s.language, "asking")).await;
+            if talk.s.inbound {
+                if let Some(m) = model {
+                    send(
+                        m,
+                        &json!({"type": "session.commentary.append", "delegation_id": id,
+                        "content": intake_words(talk.s.language)}),
+                    )
+                    .await?;
+                }
+                return Ok(());
             }
             let known = talk.record().answer.text.is_some();
             let korean = talk.s.language == Language::Korean;
@@ -1116,8 +871,6 @@ mod tests {
             idle_end: Duration::from_mins(1),
             other: None,
             inbound: false,
-            lead: None,
-            brief: None,
         };
         let v = session_start(&s);
         assert_eq!(
@@ -1149,8 +902,6 @@ mod tests {
                 idle_end: Duration::from_mins(1),
                 other: Some("Ask if they can meet at 7.".into()),
                 inbound: false,
-                lead: None,
-                brief: None,
             };
             let p = persona(&s);
             let rules = p
@@ -1192,56 +943,5 @@ mod tests {
         assert!(says_goodbye("감사합니다. 이만 끊겠습니다."));
         assert!(says_goodbye("Thank you. Goodbye."));
         assert!(!says_goodbye("네 7시 가능하신가요?"));
-    }
-
-    /// With the lead reachable, the owner's own call delegates what Cataly does not know and
-    /// answers status from a fresh summary; without it, the call only takes requests.
-    #[test]
-    fn the_owners_call_asks_the_lead_and_answers_status_from_the_summary() {
-        let (tx, _rx) = mpsc::unbounded_channel();
-        let base = Setup {
-            api_base: Base::parse("https://api.openai.com").unwrap(),
-            key: "k".into(),
-            model: "gpt-live-1.1".into(),
-            voice: "marin".into(),
-            language: Language::Korean,
-            owner: "주인님".into(),
-            question: String::new(),
-            options: Vec::new(),
-            token: String::new(),
-            idle_ask: Duration::from_mins(2),
-            idle_end: Duration::from_mins(1),
-            other: None,
-            inbound: true,
-            lead: None,
-            brief: None,
-        };
-        let alone = persona(&base);
-        assert!(
-            !alone.contains("위임") && !alone.contains("현황 요약"),
-            "{alone}"
-        );
-        let linked = Setup {
-            lead: Some(Lead {
-                ask: tx,
-                wait: Duration::from_mins(1),
-            }),
-            brief: Some(("J10 빌드 끝, 배포는 승인 대기".into(), 12)),
-            ..base
-        };
-        let p = persona(&linked);
-        assert!(
-            p.contains("위임해서 리드에게 물어라")
-                && p.contains("현황 요약(12분 전 작성):\nJ10 빌드 끝, 배포는 승인 대기"),
-            "{p}"
-        );
-        let en = persona(&Setup {
-            language: Language::English,
-            ..linked
-        });
-        assert!(
-            en.contains("delegate at once to ask the lead") && en.contains("written 12 min ago"),
-            "{en}"
-        );
     }
 }

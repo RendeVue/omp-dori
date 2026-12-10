@@ -36,21 +36,21 @@
   keys into owner-only files, and offers a test call. It can also set up the accounts in your
   browser, asking before every step that costs money. It is off by default (`[phone]`,
   `enabled = false`); see `docs/phone.md`. With 한국AI통신 and `inbound = true` it also answers
-  when you call the 070 from your own phone, takes your request and refuses other callers. Otherwise nothing runs between calls: with Twilio each call starts a
+  when caller ID matches your configured phone, but only to take an unverified message for review
+  in trusted chat. Otherwise nothing runs between calls: with Twilio each call starts a
   local listener and a `cloudflared` quick tunnel and stops both at the end; with 한국AI통신 every
   connection goes out from your machine, with no tunnel and no `cloudflared`. On your request it can also call someone else for an errand (`phone.call` with a number): it
-  confirms the number and purpose with you first, says it is your AI assistant, keeps to the
+  needs a single-use `APPROVE PHONE` message in trusted chat naming the exact number and purpose.
+  Cataly says it is your AI assistant, keeps to the
   callee's quiet hours (`others_quiet_hours`), a short limit (`others_max_call`) and a daily cap
   (`others_daily_calls`), and keeps only the last four digits of the number. Records are kept in the state
   folder for `keep_days` (30), audio is not recorded, and Cataly never hangs up first. New
-  operations: `phone.status`, `phone.setup`, `phone.call`, `phone.cancel`, `phone.reply` and `phone.brief`.
+  operations: `phone.status`, `phone.setup`, `phone.call` and `phone.cancel`.
   Phone calls make the binary about 2.4 % larger with voice and 3.5 % without; CI's size limits
   follow (about 2 % above the new figures).
-  On a call you place to the 070, a question it cannot answer goes to Cataly in the chat
-  (`[event phone.question]`) and the `phone.reply` is said to you on the call; with no reply in
-  60 seconds you hear that it comes in the chat. `phone.brief` keeps a short status summary that
-  such a call answers from at once. An answer is said on its own; only a task you give is said to
-  be passed on after the call. A call's record names which side ended it, as 한국AI통신 reports it.
+  Incoming calls don't disclose status or history or connect to Cataly in chat live. The caller's
+  message goes to Cataly after the call as unverified data (`[event phone.intake]`). A call record
+  for an outbound call names which side ended it, as 한국AI통신 reports it.
 
 - A new Cataly chat session without `[cataly] cwd` works in its own folder, `~/cataly-lead`
   (made owner-only the first time), instead of your home folder, so its files, and what keys on

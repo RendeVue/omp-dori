@@ -190,11 +190,15 @@ async fn connect(plan: &Plan, token: &str, log: &std::path::Path) -> Result<(Str
 /// Runs the call to its end. `cancel` ends it early (hub shutdown).
 #[allow(clippy::too_many_lines)]
 pub(crate) async fn run(plan: Plan, cancel: watch::Receiver<bool>) -> Outcome {
-    let record = match Record::create(&plan.dir, &plan.id, &plan.talk.question, &plan.talk.options)
-    {
-        Ok(r) => Arc::new(Mutex::new(r)),
-        Err(e) => return refused(&plan, &e),
+    let record = if plan.incoming.is_some() {
+        Record::intake(&plan.dir, &plan.id, &plan.talk.question)
+    } else {
+        match Record::create(&plan.dir, &plan.id, &plan.talk.question, &plan.talk.options) {
+            Ok(r) => r,
+            Err(e) => return refused(&plan, &e),
+        }
     };
+    let record = Arc::new(Mutex::new(record));
     let rec = || record.lock().unwrap_or_else(PoisonError::into_inner);
     let token = random_token();
     let mut talk = plan.talk.clone();
@@ -217,7 +221,10 @@ pub(crate) async fn run(plan: Plan, cancel: watch::Receiver<bool>) -> Outcome {
         let talk = talk.clone();
         async move { bridge::prepare(&talk).await }
     }));
-    let live = Live::start(Arc::new(plan.reader.clone()), Arc::clone(&record));
+    let live = plan
+        .incoming
+        .is_none()
+        .then(|| Live::start(Arc::new(plan.reader.clone()), Arc::clone(&record)));
     let deadline = Instant::now() + plan.ring + plan.max_call + GRACE;
     let mut cancel_wait = cancel.clone();
     let mut conversation = None;
@@ -340,7 +347,9 @@ pub(crate) async fn run(plan: Plan, cancel: watch::Receiver<bool>) -> Outcome {
             rec().event(&format!("the carrier says {who} ended the call ({cause})"));
         }
     }
-    let _ = tokio::time::timeout(FINAL_ANSWER, live.finish(&plan.reader, &record)).await;
+    if let Some(live) = live {
+        let _ = tokio::time::timeout(FINAL_ANSWER, live.finish(&plan.reader, &record)).await;
+    }
     let ended_by = by
         .map(EndedBy::name)
         .map(str::to_string)
@@ -396,11 +405,20 @@ fn finish(
     }
     let status = r.status.clone();
     let ended_by = ended_by.unwrap_or_default();
+    if let Some(intake) = &r.intake {
+        let message = intake.trim();
+        return Outcome {
+            id: plan.id.clone(),
+            status,
+            ended_by,
+            answer: (!message.is_empty()).then(|| message.to_string()),
+            choice: None,
+            value: json!({"id": plan.id, "call_sid": r.call_sid, "error": error}),
+        };
+    }
     let value = json!({
         "id": plan.id,
-        // An incoming call asks nothing: it went well when it was answered without an error.
-        "ok": r.answer.text.is_some()
-            || (plan.talk.inbound && error.is_none() && r.call_sid.is_some()),
+        "ok": r.answer.text.is_some(),
         "why": plan.why,
         "callee": plan.talk.other.is_some().then(|| super::mask(&plan.to)),
         "call_sid": r.call_sid,

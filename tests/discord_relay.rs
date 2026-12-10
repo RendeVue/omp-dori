@@ -12,6 +12,8 @@
 
 #[path = "discord_relay/migration.rs"]
 mod migration;
+#[path = "discord_relay/phone.rs"]
+mod phone;
 #[path = "discord_relay/proof.rs"]
 mod proof;
 mod support;

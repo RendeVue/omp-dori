@@ -29,8 +29,6 @@ use std::path::{Path, PathBuf};
 use crate::config::Language;
 use crate::config::phone::{Carrier, PhoneSettings};
 
-pub(crate) use bridge::{Lead, LeadAsk};
-
 /// Escalations waiting for their time, kept across hub restarts.
 pub(crate) const PENDING_FILE: &str = "pending.json";
 
@@ -48,7 +46,7 @@ pub(crate) struct Ask {
     /// A call to someone other than the owner; then `question` is the owner's instructions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) callee: Option<String>,
-    /// An incoming call from the owner the hub accepted; never saved.
+    /// An unverified incoming call the hub accepted for intake; never saved.
     #[serde(skip)]
     pub(crate) incoming: Option<call::Incoming>,
 }
@@ -144,7 +142,11 @@ pub(crate) fn plan(
     let other = ask.callee.is_some().then(|| ask.question.clone());
     let inbound = ask.incoming.is_some();
     let language = settings.language.unwrap_or(hub_language);
-    let owner = owner_name(settings, language);
+    let owner = if inbound {
+        String::new()
+    } else {
+        owner_name(settings, language)
+    };
     Ok(call::Plan {
         id: id.to_string(),
         dir: dir.to_path_buf(),
@@ -182,8 +184,6 @@ pub(crate) fn plan(
             },
             other: other.clone(),
             inbound,
-            lead: None,
-            brief: None,
         },
         reader: answer::Reader {
             base: settings.api_base.clone(),
@@ -191,7 +191,6 @@ pub(crate) fn plan(
             model: settings.answer_model.clone(),
             owner,
             other: other.is_some(),
-            inbound,
         },
         why: why.to_string(),
         agent: None,

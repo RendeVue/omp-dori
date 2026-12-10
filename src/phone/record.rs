@@ -74,6 +74,8 @@ impl Files {
 pub(crate) struct Record {
     pub(crate) id: String,
     pub(crate) files: Files,
+    /// Unverified callers can leave a bounded message, never a persisted conversation.
+    pub(crate) intake: Option<String>,
     journal: Option<File>,
     started: Instant,
     started_at: String,
@@ -106,10 +108,27 @@ impl Record {
         let files = Files::new(dir, id);
         let journal = open_append_private(&files.journal)
             .map_err(|e| format!("call record {}: {e}", files.journal.display()))?;
-        let mut record = Self {
+        let mut record = Self::new(files, id, question, options, Some(journal));
+        record.write_live();
+        Ok(record)
+    }
+
+    pub(crate) fn intake(dir: &Path, id: &str, question: &str) -> Self {
+        Self::new(Files::new(dir, id), id, question, &[], None)
+    }
+
+    fn new(
+        files: Files,
+        id: &str,
+        question: &str,
+        options: &[String],
+        journal: Option<File>,
+    ) -> Self {
+        Self {
             id: id.to_string(),
             files,
-            journal: Some(journal),
+            intake: journal.is_none().then(String::new),
+            journal,
             started: Instant::now(),
             started_at: now_text(),
             question: question.to_string(),
@@ -123,9 +142,7 @@ impl Record {
             closed: false,
             changed: watch::channel(0).0,
             file_error: None,
-        };
-        record.write_live();
-        Ok(record)
+        }
     }
 
     /// Changes of the conversation, for the answer updater.
@@ -263,6 +280,9 @@ impl Record {
 
     /// Replaces `live.json` as a whole, so a reader always sees one complete version.
     pub(crate) fn write_live(&mut self) {
+        if self.intake.is_some() {
+            return;
+        }
         let bytes = match serde_json::to_vec_pretty(&self.live_value()) {
             Ok(b) => b,
             Err(e) => {
