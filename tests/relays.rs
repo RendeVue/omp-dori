@@ -126,6 +126,139 @@ fn slack_posts_in(slack: &FakeSlack, channel: &str, thread: &str) -> Vec<fake_sl
         .collect()
 }
 
+fn superkit_setting(hub: &TestHub) -> String {
+    let db = rusqlite::Connection::open_with_flags(
+        hub.state().join("cataly.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    db.query_row(
+        "SELECT value FROM meta WHERE key = 'superkit.enabled'",
+        [],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+#[test]
+fn telegram_superkit_commands_use_the_owner_gate_and_original_messages() {
+    let tg = FakeTelegram::start();
+    let mut hub = relay_hub(Some(&tg), None, "\n[hub]\nlanguage = \"en\"\n");
+    hub.start();
+    ready(&hub, &["telegram"]);
+
+    let send = |id, from, text| {
+        tg.push(
+            "message",
+            FakeTelegram::message(id, FakeTelegram::dm(), from, text),
+        )
+    };
+    let topic = |id, from, text| {
+        let mut msg = FakeTelegram::message(id, FakeTelegram::forum(), from, text);
+        msg["is_topic_message"] = json!(true);
+        msg["message_thread_id"] = json!(5);
+        tg.push("message", msg)
+    };
+    let reply = |id| tg.wait(WAIT, |f| tg_replies_to(f, id).pop()).body;
+    send(101, 7, "/superkit off");
+    assert!(
+        reply(101)["text"]
+            .as_str()
+            .unwrap()
+            .contains("Superkit is off")
+    );
+    assert_eq!(superkit_setting(&hub), "off");
+
+    topic(102, 8, "/superkit@cataly_bot on");
+    send(103, 7, "/superkit on extra");
+    assert_eq!(reply(103)["text"], "Usage: /superkit on|off");
+    assert!(tg_replies_to(&tg, 102).is_empty(), "stranger was dropped");
+    assert_eq!(superkit_setting(&hub), "off");
+
+    let mut edit = FakeTelegram::message(104, FakeTelegram::dm(), 7, "/superkit on");
+    edit["edit_date"] = edit["date"].clone();
+    tg.push("edited_message", edit);
+    assert_eq!(reply(104)["text"], "the answer");
+    send(105, 7, "/superkit@some_other_bot on");
+    assert_eq!(reply(105)["text"], "the answer");
+    assert_eq!(superkit_setting(&hub), "off");
+
+    topic(106, 7, "/superkit@Cataly_Bot on");
+    let result = reply(106);
+    assert!(result["text"].as_str().unwrap().contains("Superkit is on"));
+    assert_eq!(result["chat_id"], -100);
+    assert_eq!(result["message_thread_id"], 5);
+    assert_eq!(superkit_setting(&hub), "on");
+    for tag in ["7/101", "-100:5/102", "7/103", "-100:5/106"] {
+        assert_eq!(
+            requests(&hub, &format!("[telegram {tag}]")),
+            Vec::<String>::new()
+        );
+    }
+    assert!(hub.stop().success());
+}
+
+#[test]
+fn slack_superkit_supports_socket_commands_and_mentioned_text_for_the_owner() {
+    let slack = FakeSlack::start();
+    let mut hub = relay_hub(
+        None,
+        Some(&slack),
+        "allow = [\"U0OTHER\"]\n\n[hub]\nlanguage = \"en\"\n",
+    );
+    hub.start();
+    ready(&hub, &["slack"]);
+
+    let native = |team, user, trigger, text| slack.slash(team, user, trigger, text);
+    let native_reply = |envelope: &str| {
+        let body = slack.wait(WAIT, |f| f.slash_reply(envelope));
+        assert_eq!(body["response_type"], "ephemeral");
+        body["text"].as_str().unwrap().to_string()
+    };
+    let off = native(fake_slack::TEAM, fake_slack::OWNER, "101.1.hash", "off");
+    assert!(native_reply(&off).contains("Superkit is off"));
+    assert_eq!(superkit_setting(&hub), "off");
+    let other = native(fake_slack::TEAM, "U0OTHER", "102.1.hash", "on");
+    assert!(native_reply(&other).contains("Only the owner"));
+    let foreign = native("T0FOREIGN", fake_slack::OWNER, "103.1.hash", "on");
+    let help = native(fake_slack::TEAM, fake_slack::OWNER, "104.1.hash", "");
+    assert_eq!(native_reply(&help), "Usage: /superkit on|off");
+    assert!(slack.acks().iter().any(|(id, _)| id == &foreign));
+    assert!(slack.slash_reply(&foreign).is_none());
+    assert_eq!(superkit_setting(&hub), "off");
+
+    let mention = format!("<@{}> /superkit on", fake_slack::ACCOUNT);
+    let member = slack.say(GEN, "U0OTHER", &mention, None);
+    let reply = |ts: &str| slack.wait(WAIT, |f| slack_posts_in(f, GEN, ts).pop()).body;
+    assert!(
+        reply(&member)["text"]
+            .as_str()
+            .unwrap()
+            .contains("Only the owner")
+    );
+    assert_eq!(superkit_setting(&hub), "off");
+    let on = slack.say(GEN, fake_slack::OWNER, &mention, None);
+    assert!(
+        reply(&on)["text"]
+            .as_str()
+            .unwrap()
+            .contains("Superkit is on")
+    );
+    assert_eq!(superkit_setting(&hub), "on");
+
+    // A new envelope carrying the same Slack admission cannot spend that command again.
+    let repeated = native(fake_slack::TEAM, fake_slack::OWNER, "101.1.hash", "off");
+    native_reply(&repeated);
+    assert_eq!(superkit_setting(&hub), "on");
+    let ordinary = slack.say(DM, fake_slack::OWNER, "hello, Cataly", None);
+    let answer = slack.wait(WAIT, |f| slack_posts_in(f, DM, &ordinary).pop());
+    assert_eq!(answer.body["text"], "the answer");
+    let received = requests(&hub, "[slack ");
+    assert_eq!(received.len(), 1, "controls must not wake the model");
+    assert!(received[0].contains(&format!("[slack {DM}/{ordinary}]")));
+    assert!(hub.stop().success());
+}
+
 /// Waits until the done mark replaced the seen mark on each of `messages`. Both follow the answer
 /// in the background, and taking the seen mark off is the last request for a request.
 fn slack_done(slack: &FakeSlack, messages: &[&str]) {

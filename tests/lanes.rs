@@ -3402,6 +3402,81 @@ fn model_setting_requires_owner_authority_and_preserves_the_live_model() {
 }
 
 #[test]
+fn superkit_set_requires_matching_owner_words_and_cannot_replay() {
+    let (fake, mut hub, _) = discord_lane_hub();
+    let (mut bridge, meta) = lead_bridge(&hub);
+    let session = &meta["session"];
+    let pid = hub.json(&["chat", "status", "--json"])["session"]["pid"]
+        .as_u64()
+        .unwrap();
+    let base = 800_000_000_000_000_801;
+    let said = owner_says(&fake, &hub, base, "Please turn Superkit off for Cataly.");
+    let off = json!({ "op": "superkit.set", "enabled": false, "message": said.own });
+    for (index, (input, reason)) in [
+        (json!({ "op": "superkit.set", "enabled": false }), "message"),
+        (
+            json!({ "op": "superkit.set", "enabled": false, "message": said.stranger }),
+            "not an owner message",
+        ),
+        (
+            json!({ "op": "superkit.set", "enabled": false, "message": said.forward }),
+            "no words of the owner's own",
+        ),
+        (
+            json!({ "op": "superkit.set", "enabled": false, "message": said.quoted }),
+            "not an owner message",
+        ),
+        (
+            json!({ "op": "superkit.set", "enabled": false, "message": format!("discord:{CH}/{}", base + 2) }),
+            "must directly ask",
+        ),
+        (
+            json!({ "op": "superkit.set", "enabled": true, "message": said.own }),
+            "must directly ask",
+        ),
+        (
+            json!({ "op": "superkit.set", "message": said.own }),
+            "enabled",
+        ),
+        (
+            json!({ "op": "superkit.set", "enabled": "false", "message": said.own }),
+            "expected a boolean",
+        ),
+        (
+            json!({ "op": "superkit.set", "enabled": false, "target": "standalone", "message": said.own }),
+            "unknown field `target`",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (why, error) = lead_tool(&mut bridge, session, &format!("denied-{index}"), input);
+        assert!(error && why.contains(reason), "{reason}: {why}");
+    }
+    let (saved, error) = lead_tool(&mut bridge, session, "off", off.clone());
+    assert!(!error, "{saved}");
+
+    let next = base + 4;
+    fake.say(FakeDiscord::message(CH, next, OWNER, "카탈리 슈퍼킷 켜 줘"));
+    hub.until(WAIT, || handed(&hub, next).then_some(()));
+    let (saved, error) = lead_tool(
+        &mut bridge,
+        session,
+        "on",
+        json!({ "op": "superkit.set", "enabled": true, "message": format!("discord:{CH}/{next}") }),
+    );
+    assert!(!error, "{saved}");
+    let (why, error) = lead_tool(&mut bridge, session, "off-replay", off);
+    assert!(error && why.contains("already used"), "{why}");
+    assert_eq!(
+        hub.json(&["chat", "status", "--json"])["session"]["pid"].as_u64(),
+        Some(pid),
+        "changing the setting must not restart the live process"
+    );
+    hub.stop();
+}
+
+#[test]
 fn work_stop_requires_the_owners_word_and_cannot_repeat_on_a_reopened_run() {
     let (fake, mut hub, _) = discord_lane_hub();
     open(&hub, "owner-stop", &json!({}));

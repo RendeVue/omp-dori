@@ -68,6 +68,10 @@ files are fetched from its own repository at the pinned commit when Cataly insta
 repository or in a release, and none links into the binary. The pull request that adds one adds its row
 here: name, pinned commit, licence, source, and what it gives the hosted sessions.
 
+| Extension | Initial pin | Licence | Source and purpose |
+|---|---|---|---|
+| Superkit | [`v0.5.4` / `c02ee5f`](https://github.com/dbc-hbin/omp-superkit/tree/c02ee5fdb324fd66aa8265f102cd9f8eb655341c) | [MIT grant at `24b58d4`](https://github.com/dbc-hbin/omp-superkit/blob/24b58d4ed1b97102287efde584636d4c5c210220/LICENSE); no runtime source changed between these commits | [Official release ZIP](https://github.com/dbc-hbin/omp-superkit/releases/tag/v0.5.4). Supplies OMP model guidance and optional workflows. Cataly pins later compatible releases by commit and SHA-256. |
+
 ## Notices shipped with a release
 
 `scripts/third-party-notices.sh [target-triple] [output-file]` writes `THIRD-PARTY-NOTICES.txt` from

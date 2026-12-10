@@ -21,8 +21,9 @@ use tokio::sync::{Notify, RwLock, watch};
 use super::context::{self, Context};
 use super::intake::{AnswerLatency, LeadAnswer, Shared};
 use super::stop::{self, Aim, Refusal};
+use super::superkit::Command;
 use super::{Inbound, PartOutcome, Relay};
-use crate::config::Config;
+use crate::config::{Config, Language};
 use crate::host::inbox::{self, Message, Receipt, ReceiptState};
 use crate::host::lead::{Events, Lead};
 use crate::host::{Runtime, SessionEvent, Snapshot, Status};
@@ -31,6 +32,7 @@ use crate::lanes::MadeThread;
 use crate::log;
 use crate::omp::transcript::{self, Reply};
 use crate::store::Store;
+use crate::store::lead::OwnerAdmission;
 use crate::store::relay::{
     Arrived, HandoffRow, OWED_WINDOW_MS, PartRow, QueueKey, QueueRow, RESTART_RESULT_SUFFIX,
     RelayDone, RelayWrite, STOP_TARGET, done_mark,
@@ -45,6 +47,7 @@ const OWED_UNITS: usize = 500;
 /// Lookups of an answer room that may fail per request before its answer stays in the request's
 /// room (DISC-OUT req. 25).
 const LOOKUP_TRIES: usize = 3;
+const SUPERKIT_TARGET: &str = "#superkit";
 
 /// Where a hand-off stands after a step.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -378,6 +381,23 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
             relay,
             core: Arc::new(core),
         }
+    }
+
+    /// Local controls precede question answers, lane routing and lead wakes. The source message
+    /// has already gone through the relay's owner gate (Slack also admits allowlisted senders).
+    pub(super) async fn superkit(
+        &self,
+        row: &QueueRow,
+        inbound: &Inbound,
+    ) -> Result<Option<Step>, String> {
+        if inbound.edited || !inbound.attachments.is_empty() {
+            return Ok(None);
+        }
+        let Some(command) = self.relay.superkit_command(row, inbound) else {
+            return Ok(None);
+        };
+        self.core.superkit_message(row, inbound, command).await?;
+        Ok(Some(Step::Done))
     }
 
     /// Reads finished answers from the lead's session file and posts them (DISC-OUT req. 21-28),
@@ -1064,12 +1084,12 @@ impl<T: Runtime> Core<T> {
     ) -> Result<Option<Step>, String> {
         let found = self.handoff(&row.room, &row.message).await?;
         Ok(Some(match found {
-            Some(h) if h.state == "handed" => self.recheck(row, &h, inbound).await?,
-            Some(h) if h.state == "delivered" => {
+            Some(h) if h.target == SUPERKIT_TARGET || h.state == "delivered" => {
                 self.finish(&row.room, &row.message, Some("delivered"))
                     .await?;
                 Step::Done
             }
+            Some(h) if h.state == "handed" => self.recheck(row, &h, inbound).await?,
             Some(h) => self.hand_off(row, inbound, read_at, Some(&h)).await?,
             None => return Ok(None),
         }))
@@ -1399,6 +1419,69 @@ impl<T: Runtime> Core<T> {
                 .is_some_and(|l| l.is_stop_word(&inbound.text))
     }
 
+    /// Uses the same owner admission for text and native commands. An interaction uses an ID
+    /// assigned by its platform, never an identity taken from the text of the command.
+    pub(super) async fn superkit_reply(
+        &self,
+        command: Command,
+        room: &str,
+        message: &str,
+        admitted_ms: i64,
+    ) -> String {
+        let language = self.config.borrow().hub.language;
+        let english = language == Language::English;
+        match command {
+            Command::Set(enabled) => {
+                let admission = OwnerAdmission {
+                    identity: format!("superkit:{}:{room}/{message}", self.name),
+                    admitted_ms,
+                };
+                crate::omp::superkit::set(&self.store, enabled, admission, language)
+                    .await
+                    .unwrap_or_else(|why| secrets::mask(&why).into_owned())
+            }
+            Command::Help if english => "Usage: /superkit on|off".into(),
+            Command::Help => "사용법: /superkit on|off".into(),
+            Command::OwnerOnly if english => "Only the owner can change Superkit.".into(),
+            Command::OwnerOnly => "소유자만 Superkit 설정을 변경할 수 있습니다.".into(),
+            Command::OutsideWatch if english => "Use /superkit in a watched Discord room.".into(),
+            Command::OutsideWatch => "감시 중인 Discord 채널에서 /superkit을 사용하세요.".into(),
+        }
+    }
+
+    async fn superkit_message(
+        self: &Arc<Self>,
+        row: &QueueRow,
+        inbound: &Inbound,
+        command: Command,
+    ) -> Result<(), String> {
+        // Record the local route before finishing so redelivery (including Slack's out-of-order
+        // replay) cannot re-queue it. The owner admission also deduplicates a crash before this
+        // hand-off record is written.
+        let text = self
+            .superkit_reply(command, &row.room, &row.message, row.created_ms)
+            .await;
+        let taken = RelayWrite::Handed {
+            relay: self.name.into(),
+            room: row.room.clone(),
+            message: row.message.clone(),
+            seq: row.seq,
+            target: SUPERKIT_TARGET.into(),
+            request_id: self.request_id(&row.room, &row.message),
+            digest: inbox::digest("relay", &inbound.stable),
+            owed: None,
+        };
+        self.store.relay(taken).await.map_err(|e| e.to_string())?;
+        self.finish(&row.room, &row.message, Some("delivered"))
+            .await?;
+        let me = Arc::clone(self);
+        let (room, message) = (row.room.clone(), row.message.clone());
+        tokio::spawn(async move {
+            me.control_reply(&room, &message, "superkit", &text).await;
+        });
+        Ok(())
+    }
+
     /// A stop word stops the current turn of the room's session (the work session whose thread it
     /// is, else Cataly) instead of reaching it, and the reply says what came of it. Its record goes
     /// first, so it is taken once however often it is delivered, and a restart never applies it
@@ -1479,27 +1562,40 @@ impl<T: Runtime> Core<T> {
                 ],
             );
             let text = stop::reply(what.as_deref(), &outcome, english);
-            let parts = match me.relay.parts(&text) {
-                Ok(parts) => parts,
-                Err(why) => {
-                    log::warn(
-                        "stop reply refused",
-                        &[("relay", &me.name), ("error", &why)],
-                    );
-                    return;
-                }
-            };
-            let Some(first) = parts.first() else { return };
-            let nonce = me.relay.nonce(&room, &format!("{message}~stop"), 0);
-            match me.relay.post(&room, Some(&message), first, &nonce).await {
-                PartOutcome::Posted { .. } | PartOutcome::SourceGone => {}
-                outcome => log::warn(
-                    "stop reply not posted",
-                    &[("relay", &me.name), ("outcome", &format!("{outcome:?}"))],
-                ),
-            }
+            me.control_reply(&room, &message, "stop", &text).await;
         });
         Ok(Step::Done)
+    }
+
+    /// A short local command reply, independent of the lead's outbox and the current turn.
+    async fn control_reply(&self, room: &str, message: &str, command: &str, text: &str) {
+        let parts = match self.relay.parts(text) {
+            Ok(parts) => parts,
+            Err(why) => {
+                log::warn(
+                    "control reply refused",
+                    &[
+                        ("relay", &self.name),
+                        ("command", &command),
+                        ("error", &why),
+                    ],
+                );
+                return;
+            }
+        };
+        let Some(first) = parts.first() else { return };
+        let nonce = self.relay.nonce(room, &format!("{message}~{command}"), 0);
+        match self.relay.post(room, Some(message), first, &nonce).await {
+            PartOutcome::Posted { .. } | PartOutcome::SourceGone => {}
+            outcome => log::warn(
+                "control reply not posted",
+                &[
+                    ("relay", &self.name),
+                    ("command", &command),
+                    ("outcome", &format!("{outcome:?}")),
+                ],
+            ),
+        }
     }
 
     /// A queued message whose hand-off is in doubt is never handed again. It is still queued after

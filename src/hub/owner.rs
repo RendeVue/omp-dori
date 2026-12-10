@@ -4,11 +4,10 @@
 //! a non-owner's message, a replied-to or `[data]` message, a lane's thread message, a forward or an
 //! attachment alone is not the owner's word. Without it the op does nothing.
 //!
-//! The ops ([`OPS`]) are the owner's CLI verbs, run through the same dispatcher method or CLI
-//! command with the owner's authority, so there is no second implementation. An op that ends the
-//! hub or the lead (an update, a restart) waits for the lead's reply to that message to be posted
-//! and the lead to be idle, so nothing is left in doubt; only one hub-ending op waits at a time,
-//! and a restart or a reset runs once per owner message.
+//! The ops ([`OPS`]) use the same owner action as the other control surfaces, so there is no
+//! second implementation. An op that ends the hub or the lead (an update, a restart) waits for the
+//! lead's reply to that message to be posted and the lead to be idle, so nothing is left in doubt;
+//! only one hub-ending op waits at a time, and a restart or a reset runs once per owner message.
 
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -22,6 +21,7 @@ use crate::config::Language;
 use crate::jobs::event::{Emit, EventKind, Severity};
 use crate::log;
 use crate::params as p;
+use crate::params::SuperkitInput;
 use crate::proto::{Incoming, method};
 use crate::store::Store;
 use crate::store::lead::{LeadDone, LeadWrite};
@@ -47,9 +47,9 @@ const CHILD_WAIT: Duration = Duration::from_mins(3);
 /// Output of such a child kept for the result.
 const CHILD_OUTPUT: u64 = 8 * 1024;
 
-/// The owner-bound ops besides `update.install` (`hub::updater`), each the owner's CLI verb.
+/// The owner-bound ops besides `update.install` (`hub::updater`).
 /// `pr.follow` and `pr.unfollow` are not among them ([`follow`]).
-pub(crate) const OPS: [&str; 12] = [
+pub(crate) const OPS: [&str; 13] = [
     "hub.restart",
     "chat.restart",
     "config.reload",
@@ -62,6 +62,7 @@ pub(crate) const OPS: [&str; 12] = [
     "avatar.set",
     "worker.add",
     "omp.reset",
+    "superkit.set",
 ];
 /// How a refused op says what to send instead.
 const CITE: &str = "message: the owner's message that asked for this, as you received it \
@@ -203,8 +204,10 @@ pub(crate) async fn preflight(store: &Store, word: &Word, what: &str) -> Result<
 
 /// Runs one owner-bound op of [`OPS`] on the owner's word.
 pub(crate) async fn act(hub: &Arc<Hub>, op: &str, input: &Value) -> Result<String, String> {
-    if op == "voice.reply" {
-        return voice_reply(hub, input).await;
+    match op {
+        "voice.reply" => return voice_reply(hub, input).await,
+        "superkit.set" => return superkit(hub, input).await,
+        _ => {}
     }
     let word = word(&hub.store, input).await?;
     let done = match op {
@@ -236,6 +239,93 @@ pub(crate) async fn act(hub: &Arc<Hub>, op: &str, input: &Value) -> Result<Strin
     };
     record(hub, op, &word, &done, false).await;
     Ok(done)
+}
+
+/// Change the global setting only when the authenticated message itself requests that value.
+async fn superkit(hub: &Hub, input: &Value) -> Result<String, String> {
+    let args = p::parse::<SuperkitInput>(input).map_err(|e| format!("superkit.set: {e}"))?;
+    let word = word_at(&hub.store, args.message.trim(), CITE).await?;
+    if superkit_intent(&word.text) != Some(args.enabled) {
+        return Err(
+            "the cited owner message must directly ask for that Superkit setting for Cataly. \
+             Use a standalone request such as “Turn off Superkit for Cataly” or “카탈리 슈퍼킷 켜 줘”."
+                .into(),
+        );
+    }
+    let done = crate::omp::superkit::set(
+        &hub.store,
+        args.enabled,
+        word.admission("superkit"),
+        hub.config().hub.language,
+    )
+    .await?;
+    record(hub, "superkit.set", &word, &done, false).await;
+    Ok(done)
+}
+
+/// Match a short, standalone request, not an instruction embedded in a quote, negation, or
+/// longer message. The bound also keeps a truncated owner word from becoming a valid request.
+fn superkit_intent(text: &str) -> Option<bool> {
+    let trimmed = text.trim();
+    if trimmed.contains(['\n', '\r']) || text.chars().count() > 120 {
+        return None;
+    }
+    let text = trimmed
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    let text = text.trim_end_matches(['.', '!', '。', '！']);
+    let text = ["can you ", "could you ", "would you "]
+        .into_iter()
+        .find_map(|prefix| text.strip_prefix(prefix))
+        .map_or(text, |request| request.trim_end_matches('?'));
+    let text = text.strip_prefix("please ").unwrap_or(text);
+    let text = text.strip_suffix(" please").unwrap_or(text);
+    let request = [
+        " for all cataly-hosted omp launches",
+        " for cataly-hosted omp",
+        " for cataly",
+        " in cataly",
+    ]
+    .into_iter()
+    .find_map(|scope| text.strip_suffix(scope))
+    .unwrap_or(text);
+    match request {
+        "enable superkit" | "turn on superkit" | "turn superkit on" => Some(true),
+        "disable superkit" | "turn off superkit" | "turn superkit off" => Some(false),
+        _ => superkit_korean(text),
+    }
+}
+
+fn superkit_korean(text: &str) -> Option<bool> {
+    let text = text.replace(' ', "");
+    let text = [
+        "카탈리에서",
+        "cataly에서",
+        "카탈리의",
+        "cataly의",
+        "카탈리",
+        "cataly",
+    ]
+    .into_iter()
+    .find_map(|scope| text.strip_prefix(scope))
+    .unwrap_or(&text);
+    let request = ["슈퍼키트", "슈퍼킷", "superkit"]
+        .into_iter()
+        .find_map(|name| text.strip_prefix(name))?;
+    match request
+        .strip_prefix(['을', '를', '은', '는'])
+        .unwrap_or(request)
+    {
+        "켜" | "켜줘" | "켜주세요" | "활성화해줘" | "활성화해주세요" => {
+            Some(true)
+        }
+        "꺼" | "꺼줘" | "꺼주세요" | "비활성화해줘" | "비활성화해주세요" => {
+            Some(false)
+        }
+        _ => None,
+    }
 }
 
 /// `pr.follow` and `pr.unfollow` without the owner's word (owner decision of 2026-12-07): following
@@ -704,6 +794,41 @@ mod tests {
         ] {
             assert_eq!(cited(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn superkit_intent_requires_a_standalone_request_for_cataly() {
+        for (text, enabled) in [
+            ("Please turn Superkit off for Cataly.", false),
+            (
+                "Could you please enable Superkit for Cataly-hosted OMP?",
+                true,
+            ),
+            ("Disable Superkit", false),
+            ("슈퍼킷 꺼 줘", false),
+            ("카탈리에서 슈퍼킷을 켜 주세요!", true),
+            ("Cataly Superkit 비활성화해 주세요", false),
+        ] {
+            assert_eq!(superkit_intent(text), Some(enabled), "{text}");
+        }
+        for text in [
+            "Do not turn off Superkit",
+            "Turn off Superkit for my standalone OMP",
+            "Turn off Superkit for Cataly, only on this lane",
+            "Does Cataly turn off Superkit?",
+            "Turn off Superkit for Cataly?",
+            "> Please turn off Superkit for Cataly",
+            "\"Turn off Superkit for Cataly\"",
+            "Enable Superkit\nDon't apply this yet.",
+            "슈퍼킷 끄지 마",
+            "다른 OMP에서 슈퍼킷 꺼 줘",
+        ] {
+            assert_eq!(superkit_intent(text), None, "{text}");
+        }
+        // The stored owner word holds only the first 500 UTF-16 units. An otherwise
+        // valid prefix padded out to that boundary must not authorize anything.
+        let truncated = format!("{:500}", "Enable Superkit");
+        assert_eq!(superkit_intent(&truncated), None);
     }
 
     /// Plan §7: the owner's own message works; a forward, a lane's message, an unknown (a

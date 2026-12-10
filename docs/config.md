@@ -329,6 +329,7 @@ usable by hosted code. See [the safety limits](../DESIGN.md#92-accidental-spend-
 | Key | Type | Default | Allowed | What it does |
 |---|---|---|---|---|
 | `cap` | integer | `8` | 1–32 | Live OMP sessions at most, all roles together. |
+| `superkit_auto_update` | boolean | `true` | | Fetch and install verified stable Superkit releases. `false` keeps the existing managed installation without making release requests. |
 | `credentials` | list of strings | `[]` | environment variable names: upper-case letters, digits, `_`, not starting with a digit, not starting with `CATALY_` | Variables passed from the hub's environment to OMP (provider keys). Nothing else is passed. A name the hosted policy pins (`PI_PY`, `PI_JS`) gets the overlay's value instead. |
 | `extra_flags` | list of strings | `[]` | `--name` or `--name=value` only | Extra OMP command-line flags. Refused: flags the hub sets itself (`--mode`, `--session-dir`, `--resume`/`-r`, `--continue`/`-c`, `--restore`, `--fork`, `--print`/`-p`, `--goal`, `--plan`, `--approval-mode`, `--auto-approve`, `--yolo`, `--cwd`, `--config`, `--model`, `--thinking`, `--append-system-prompt`, `--system-prompt`, `--tools`, `--no-session`), `--extension`, and anything starting with `approval` or containing `approve`. |
 | `spend_phrases` | list of strings | `[]` | any; matched case-insensitively, blanks dropped | Extra phrases that mark an OMP dialog as an offer to spend money, beside the built-in ones. Such dialogs are never accepted for you. |
@@ -342,6 +343,29 @@ cap = 6
 credentials = ["ANTHROPIC_API_KEY"]
 extra_flags = ["--no-skills"]
 ```
+
+### Managed Superkit
+
+The gateway checks the [official Superkit releases](https://github.com/dbc-hbin/omp-superkit/releases)
+at startup and every ten minutes while managed Superkit and `superkit_auto_update` are on. Install
+`unzip` on the gateway and on workers that load Superkit. Cataly verifies the release and tests
+loading it in stock OMP without a model request before switching versions. The hub log records
+the installed version or why a candidate was refused. If no compatible release has been
+installed, Cataly starts sessions without managed Superkit.
+
+Send `/superkit on` or `/superkit off` in a watched Discord room or an admitted Telegram
+conversation. Discord offers the command in its command picker when the app takes interactions on
+the Gateway. Telegram also accepts `/superkit@your_bot on`. In Slack, mention the bot with
+`/superkit on` or `/superkit off` in an admitted conversation. For a native Slack slash command,
+configure `/superkit` on the Slack app, grant the `commands` bot scope, and reinstall the app in
+the workspace. You can also ask the lead directly, for example, “Turn off Superkit for Cataly” or
+“카탈리 슈퍼킷 꺼 줘.” Only the configured owner can change the setting, even on a relay that
+admits messages from other members.
+
+The setting starts on and survives a hub restart. Changes take effect the next time Cataly starts
+an OMP process, including a resumed session. Existing sessions keep their loaded revision.
+The switch does not change independently installed OMP extensions, and look-only work sessions do
+not load managed Superkit. Loading the package does not activate `/super` or `/superstack`.
 
 ## `[cataly]`
 

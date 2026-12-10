@@ -9,15 +9,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::sync::{Notify, broadcast, watch};
 
 use super::gateway::{self, Gateway, Handler, WsUrl};
 use super::questions::Cards;
 use super::tap::{DISPATCHES, Seen, Tap};
 use super::threadless::Threadless;
-use super::types::{self, Gate};
-use super::{DONE, Rest, RestError, SEEN, Snowflake, nonce};
+use super::types::{self, Gate, SuperkitInteraction};
+use super::{CALLBACK_BUDGET, DONE, Rest, RestError, SEEN, Snowflake, nonce};
 use crate::config::{Config, DiscordSettings, Language};
 use crate::host::lead::{Events, Lead};
 use crate::host::{Runtime, SessionEvent, Status};
@@ -27,6 +27,7 @@ use crate::log;
 pub(crate) use crate::relay::intake::Shared;
 use crate::relay::intake::{Stop, supervise};
 use crate::relay::pipeline::{Arrival, Pipeline, Step};
+use crate::relay::superkit::Command;
 use crate::relay::text::{self, Checks, DISCORD_LIMIT};
 use crate::relay::{Facts, Inbound, PartOutcome, Relay};
 use crate::store::Store;
@@ -568,6 +569,9 @@ impl<T: Runtime> Intake<T> {
             intake.unlist(*channel, e);
         }
         intake.recover().await?;
+        if buttons {
+            tokio::spawn(register_superkit(Arc::clone(&intake.rest), application));
+        }
         Ok(intake)
     }
 
@@ -1475,6 +1479,83 @@ impl<T: Runtime> Intake<T> {
         listed(&row.room) || row.parent.as_deref().is_some_and(listed)
     }
 
+    async fn superkit_interaction(
+        &self,
+        interaction: SuperkitInteraction,
+        read_at: Instant,
+        admitted_ms: i64,
+    ) {
+        if !self.buttons || interaction.application != self.application {
+            return;
+        }
+        let room = self.scope().room(interaction.channel);
+        let watched = match room {
+            InScope::Listed => Some(interaction.channel),
+            InScope::Thread(parent) => Some(parent),
+            InScope::No => None,
+        }
+        .is_some_and(|channel| {
+            self.jobs
+                .ctx()
+                .config
+                .borrow()
+                .discord
+                .channels
+                .contains(&channel)
+        });
+        let command = if interaction.user != Some(self.owner) || interaction.user_is_bot {
+            Command::OwnerOnly
+        } else if !watched {
+            Command::OutsideWatch
+        } else {
+            interaction.command
+        };
+        let message = interaction.id.to_string();
+        let room = interaction.channel.to_string();
+        let deadline = tokio::time::Instant::from_std(read_at) + CALLBACK_BUDGET;
+        let reply = self
+            .pipeline
+            .core
+            .superkit_reply(command, &room, &message, admitted_ms);
+        let outcome = if matches!(command, Command::Set(_)) {
+            // Acknowledge before changing state. Finishing the deferred private reply no longer
+            // has to fit within the Gateway interaction's three-second window.
+            match self
+                .rest
+                .callback_until(
+                    &message,
+                    &interaction.token,
+                    json!({"type": 5, "data": {"flags": 64}}),
+                    deadline,
+                )
+                .await
+            {
+                Ok(()) => {
+                    self.rest
+                        .edit_original(
+                            self.application,
+                            &interaction.token,
+                            json!({"content": reply.await}),
+                        )
+                        .await
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            self.rest
+                .callback_until(
+                    &message,
+                    &interaction.token,
+                    json!({"type": 4, "data": {"content": reply.await, "flags": 64}}),
+                    deadline,
+                )
+                .await
+        };
+        if let Err(e) = outcome {
+            log::warn("Discord /superkit response failed", &[("error", &e)]);
+        }
+    }
+
     async fn handle(self: &Arc<Self>, row: &QueueRow) -> Result<Step, String> {
         // A live arrival still committing: the next round hands it off with its read time.
         let Ok(read_at) = self.pipeline.core.read_at(&row.room, &row.message) else {
@@ -1495,6 +1576,9 @@ impl<T: Runtime> Intake<T> {
             }
         };
         if let Some(step) = self.pipeline.core.resume(row, &inbound, read_at).await? {
+            return Ok(step);
+        }
+        if let Some(step) = self.pipeline.superkit(row, &inbound).await? {
             return Ok(step);
         }
         // An answer to an open question goes there first (DISC-IN req. 40; DISC-OUT req. 71).
@@ -1524,6 +1608,15 @@ impl<T: Runtime> Intake<T> {
             self.digest(previous);
         }
         step
+    }
+}
+
+/// Registration must not hold up ordinary Gateway intake.
+async fn register_superkit(rest: Arc<Rest>, application: Snowflake) {
+    match tokio::time::timeout(Duration::from_secs(5), rest.register_superkit(application)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => log::warn("Discord /superkit not registered", &[("error", &e)]),
+        Err(_) => log::warn("Discord /superkit registration timed out", &[]),
     }
 }
 
@@ -1624,6 +1717,13 @@ impl<T: Runtime> Handler for Arc<Intake<T>> {
                 if let Some(press) = types::Press::parse(&data) {
                     let me = Arc::clone(self);
                     tokio::spawn(async move { me.press(press).await });
+                } else if let Some(interaction) = SuperkitInteraction::parse(&data) {
+                    let me = Arc::clone(self);
+                    let admitted_ms = now_ms();
+                    tokio::spawn(async move {
+                        me.superkit_interaction(interaction, read_at, admitted_ms)
+                            .await;
+                    });
                 }
             }
             kind if DISPATCHES.contains(&kind) => {

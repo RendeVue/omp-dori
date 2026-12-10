@@ -48,6 +48,7 @@ struct State {
     socket: Option<mpsc::UnboundedSender<Value>>,
     sent: HashMap<String, Instant>,
     acks: Vec<(String, Duration)>,
+    slash_replies: HashMap<String, Value>,
     next_envelope: u64,
 }
 
@@ -177,6 +178,15 @@ impl FakeSlack {
         self.state.lock().unwrap().acks.clone()
     }
 
+    pub fn slash_reply(&self, envelope: &str) -> Option<Value> {
+        self.state
+            .lock()
+            .unwrap()
+            .slash_replies
+            .get(envelope)
+            .cloned()
+    }
+
     /// A new message timestamp.
     pub fn ts(&self) -> String {
         let mut s = self.state.lock().unwrap();
@@ -229,13 +239,27 @@ impl FakeSlack {
 
     /// Pushes one event in an envelope.
     pub fn push(&self, event: Value) -> String {
+        let payload = serde_json::Map::from_iter([
+            ("type".into(), Value::String("event_callback".into())),
+            ("event".into(), event),
+        ]);
+        self.envelope(json!({"type": "events_api", "payload": payload}))
+    }
+
+    pub fn slash(&self, team: &str, user: &str, trigger: &str, text: &str) -> String {
+        self.envelope(
+            json!({"type": "slash_commands", "accepts_response_payload": true,
+            "payload": {"team_id": team, "channel_id": "C0GEN", "user_id": user,
+                "command": "/superkit", "trigger_id": trigger, "text": text}}),
+        )
+    }
+
+    fn envelope(&self, mut envelope: Value) -> String {
         let mut s = self.state.lock().unwrap();
         s.next_envelope += 1;
         let id = format!("env-{}", s.next_envelope);
         s.sent.insert(id.clone(), Instant::now());
-        let mut envelope = json!({"envelope_id": id, "type": "events_api",
-            "payload": {"type": "event_callback"}});
-        envelope["payload"]["event"] = event;
+        envelope["envelope_id"] = json!(id);
         if let Some(tx) = &s.socket {
             let _ = tx.send(envelope);
         }
@@ -454,6 +478,9 @@ async fn socket(stream: tokio::net::TcpStream, state: Arc<Mutex<State>>) {
                     let mut s = state.lock().unwrap();
                     if let Some(at) = s.sent.remove(id) {
                         s.acks.push((id.to_string(), at.elapsed()));
+                        if let Some(reply) = v.get("payload") {
+                            s.slash_replies.insert(id.to_string(), reply.clone());
+                        }
                     }
                 }
             }

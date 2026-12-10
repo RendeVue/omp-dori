@@ -160,7 +160,20 @@ impl TestHub {
             .mode(0o600)
             .open(&path)
             .unwrap();
-        f.write_all(text.as_bytes()).unwrap();
+        // Keep release calls out of the loopback suites, including stock OMP tests in release builds.
+        if text.contains("superkit_auto_update") {
+            f.write_all(text.as_bytes()).unwrap();
+        } else if let Some((before, after)) = text.split_once("[sessions]")
+            && let Some((header_tail, settings)) = after.split_once('\n')
+        {
+            write!(
+                f,
+                "{before}[sessions]{header_tail}\nsuperkit_auto_update = false\n{settings}"
+            )
+            .unwrap();
+        } else {
+            write!(f, "{text}\n[sessions]\nsuperkit_auto_update = false\n").unwrap();
+        }
         if !text.contains("kind = \"pressure\"") {
             f.write_all(ADMISSION.as_bytes()).unwrap();
         }

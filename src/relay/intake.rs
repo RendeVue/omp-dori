@@ -538,6 +538,9 @@ impl<R: Relay, T: Runtime> Round<R, T> {
         if let Some(step) = self.pipeline.core.resume(row, &inbound, read_at).await? {
             return Ok(step);
         }
+        if let Some(step) = self.pipeline.superkit(row, &inbound).await? {
+            return Ok(step);
+        }
         self.pipeline
             .core
             .hand_off(row, &inbound, read_at, None)

@@ -36,6 +36,8 @@ use super::{
 use crate::log;
 use crate::omp::launch::{Launch, Target, session_env};
 use crate::omp::rpc::{self, RESPONSE_TIMEOUT, Rpc, RpcError};
+use crate::omp::superkit;
+use crate::store::Store;
 use crate::sys::command::{self, Attached, Exit, KILL_GRACE, Step};
 use crate::sys::latency::Latency;
 use crate::sys::now_ms;
@@ -88,11 +90,12 @@ const SPEND_LIMIT: usize = 3;
 const CANCELLED_KEEP: usize = 64;
 
 /// How the hub launches headless sessions.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct Headless {
     pub(crate) exe: PathBuf,
     /// The state directory, which holds the overlay of each session kind.
     pub(crate) state: PathBuf,
+    pub(crate) store: Store,
     pub(crate) socket: PathBuf,
     /// Directory of the per-session stderr logs.
     pub(crate) logs: PathBuf,
@@ -165,7 +168,18 @@ impl Headless {
         deadline: tokio::time::Instant,
         mut cancel: watch::Receiver<bool>,
     ) -> Result<(Arc<Session>, Started), StartError> {
-        let overlay = crate::omp::launch::overlay_path(&self.state, spec.tool_role());
+        let role = spec.tool_role();
+        let overlay = crate::omp::launch::overlay_path(&self.state, role);
+        let pins = crate::omp::launch::policy_env(&overlay).map_err(StartError::Refused)?;
+        let package = superkit::selected_for_omp(
+            &self.store,
+            &self.state,
+            role,
+            &self.exe,
+            deadline,
+            &mut cancel,
+        )
+        .await?;
         let argv = Launch {
             exe: &self.exe,
             model: &spec.model,
@@ -173,11 +187,11 @@ impl Headless {
             target: &spec.target,
             overlay: &overlay,
             instructions: spec.instructions.as_deref(),
+            superkit: package.as_ref().map(|p| p.path.as_path()),
             extra: &self.extra_flags,
-            role: spec.tool_role(),
+            role,
         }
         .argv();
-        let pins = crate::omp::launch::policy_env(&overlay).map_err(StartError::Refused)?;
         let env = session_env(&self.credentials, &self.socket, token, pins);
         let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         crate::sys::fs::ensure_private_dir(&self.logs)
@@ -296,14 +310,14 @@ impl Headless {
             cleanup: Cleanup::NotSpawned,
             detail,
         };
-        // Nothing runs on the worker before `spawn`, so either ends the preparation outright.
+        // No session OMP runs on the worker before `spawn`, so either ends preparation outright.
         let prepared = tokio::select! {
             biased;
             () = super::startup::cancelled(&mut cancel) => Err(not_spawned(
                 StartupOutcome::Cancelled,
                 "startup cancelled before spawn".into(),
             )),
-            prepared = tokio::time::timeout_at(deadline, self.prepare_remote(&spec, worker, token)) => {
+            prepared = tokio::time::timeout_at(deadline, self.prepare_remote(&spec, worker, token, deadline)) => {
                 prepared.unwrap_or_else(|_| Err(not_spawned(
                     StartupOutcome::Timeout,
                     format!("{worker}: the startup deadline passed before spawn"),
@@ -365,12 +379,13 @@ impl Headless {
         Session::bind(rpc, rx, Proc::Remote(Box::new(remote)), spec, settings).await
     }
 
-    /// What a start on `worker` runs. Nothing runs on the worker yet, so a failure is a refusal.
+    /// What a start on `worker` runs. No session OMP runs yet, so a failure is a refusal.
     async fn prepare_remote(
         &self,
         spec: &StartSpec,
         worker: &str,
         token: &str,
+        deadline: tokio::time::Instant,
     ) -> Result<PreparedRemote, StartError> {
         let refused = |e: String| StartError::Refused(format!("{worker}: {e}"));
         let link = crate::worker::link::connect(worker)
@@ -387,7 +402,8 @@ impl Headless {
             root.join("settings")
                 .join(local.file_name().unwrap_or_default())
         };
-        let overlay = crate::omp::launch::overlay_path(&self.state, spec.tool_role());
+        let role = spec.tool_role();
+        let overlay = crate::omp::launch::overlay_path(&self.state, role);
         let (overlay_there, instructions_there) =
             (there(&overlay), spec.instructions.as_deref().map(there));
         let read = |local: &Path| {
@@ -433,6 +449,26 @@ impl Headless {
                 _ => return Err(refused("the session file is not on this worker".into())),
             },
         };
+        let package = superkit::selected(&self.store, &self.state, role).await;
+        let superkit_there = if let Some(package) = package {
+            // Preparation is optional; leave time in the shared deadline to spawn and bind.
+            let budget = deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .saturating_sub(Duration::from_secs(10))
+                .min(Duration::from_secs(20));
+            tokio::time::timeout(budget, link.prepare_superkit(&package))
+                .await
+                .unwrap_or_else(|_| Err("the worker preparation deadline passed".into()))
+                .inspect_err(|reason| {
+                    log::warn(
+                        "starting worker OMP without managed Superkit",
+                        &[("worker", &worker), ("reason", reason)],
+                    );
+                })
+                .ok()
+        } else {
+            None
+        };
         let argv = Launch {
             exe: Path::new("omp"),
             model: &spec.model,
@@ -440,8 +476,9 @@ impl Headless {
             target: &target,
             overlay: &overlay_there,
             instructions: instructions_there.as_deref(),
+            superkit: superkit_there.as_deref(),
             extra: &self.extra_flags,
-            role: spec.tool_role(),
+            role,
         }
         .argv();
         // The worker's own OMP profile and logins: nothing of this machine's environment goes along,

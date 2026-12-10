@@ -13,6 +13,7 @@ pub(crate) mod intake;
 pub(crate) mod pipeline;
 pub(crate) mod slack;
 pub(crate) mod stop;
+pub(crate) mod superkit;
 pub(crate) mod telegram;
 pub(crate) mod text;
 
@@ -99,6 +100,15 @@ pub(crate) trait Relay: Send + Sync + 'static {
 
     /// The queued raw message as the normalised owner message (MSG-01).
     fn normalise(&self, row: &crate::store::relay::QueueRow) -> Result<Inbound, String>;
+
+    /// Recognizes local control text after the transport admitted and normalized a message.
+    fn superkit_command(
+        &self,
+        _row: &crate::store::relay::QueueRow,
+        inbound: &Inbound,
+    ) -> Option<superkit::Command> {
+        superkit::Command::message(&inbound.text, None)
+    }
 
     /// When the platform says the queued message was first sent, in epoch milliseconds (an edit
     /// keeps the time of the message it edits); `None` when it does not say.

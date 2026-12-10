@@ -30,6 +30,7 @@ use tokio::sync::watch;
 use super::http::{self, Base, Kind, Outcome, Policy, Request};
 use super::intake::{self, Env, Round, Shared, Stop};
 use super::pipeline::Pipeline;
+use super::superkit::Command;
 use super::text::{self, Checks};
 use super::{Facts, Inbound, PartOutcome, Relay};
 use crate::config::Config;
@@ -353,6 +354,7 @@ pub(crate) struct TelegramRelay {
     pub(crate) api: Arc<Api>,
     pub(crate) scope: Scope,
     pub(crate) checks: Checks,
+    username: Option<String>,
 }
 
 /// The message ID of a queue key: `<id>` for a new message, `<id>.<edit date>` for an edit.
@@ -398,6 +400,10 @@ impl Relay for TelegramRelay {
     fn normalise(&self, row: &QueueRow) -> Result<Inbound, String> {
         let raw: Value = serde_json::from_str(&row.raw).map_err(|e| e.to_string())?;
         normalise(&raw, row)
+    }
+
+    fn superkit_command(&self, _row: &QueueRow, inbound: &Inbound) -> Option<Command> {
+        Command::message(&inbound.text, self.username.as_deref())
     }
 
     /// The message's `date` (an edit keeps it; its `edit_date` is the edit's).
@@ -694,8 +700,8 @@ async fn start<T: Runtime>(
         Ok(api) => Arc::new(api),
         Err(e) => return Stop::Fatal(e),
     };
-    let bot = match identity(&api).await {
-        Ok(bot) => bot,
+    let (bot, username) = match identity(&api).await {
+        Ok(identity) => identity,
         Err(stop) => return stop,
     };
     if let Err(stop) =
@@ -719,6 +725,7 @@ async fn start<T: Runtime>(
         api: Arc::clone(&api),
         scope,
         checks: config.outgoing.clone(),
+        username,
     });
     let pipeline = Arc::new(Pipeline::new(relay, env.parts(&shutdown), &shared));
     let round = Arc::new(Round::new(
@@ -746,7 +753,7 @@ async fn start<T: Runtime>(
 }
 
 /// The start-up checks (TELE req. 16): a bot with a positive ID and no webhook.
-async fn identity(api: &Api) -> Result<i64, Stop> {
+async fn identity(api: &Api) -> Result<(i64, Option<String>), Stop> {
     let stop = |what: &str, e: &ApiError| match e.status {
         Some(401 | 404) => Stop::Fatal(format!("{what}: the bot token was refused")),
         Some(s) if (400..500).contains(&s) && s != 429 => Stop::Fatal(format!("{what}: {e}")),
@@ -774,7 +781,7 @@ async fn identity(api: &Api) -> Result<i64, Stop> {
                 .into(),
         ));
     }
-    Ok(id)
+    Ok((id, str_of(&me, "username").map(str::to_string)))
 }
 
 /// The saved poll state; an unreadable one is left out once, another bot's refused (TELE req. 17).

@@ -247,6 +247,11 @@ time with immediate "busy" refusal; delivery receipts keyed by request ID (HOST-
   may not touch any of these.
 - The bridge is found through OMP's global extension folder (11.2), not passed with `-e`. Passing `-e` as
   well would load it twice. Health fails, and starts are refused, if the extension link is missing or stale.
+- Managed Superkit is independent of the bridge. Headless and Tern pass the verified package root with `-e`
+  for new or resumed chat and ordinary work sessions, not look-only sessions. Compatible workers cache and
+  probe the same archive using their own OMP before passing it to their child. A missing or incompatible
+  package never stops a session from starting. Cataly's role skills accompany the hosted session even
+  when the managed extension is off.
 - Overlay file (written once per hub run, mode 0600): `ask.timeout: 0`; `goal.continuationModes` including
   `rpc`; all five saved-reset keys `no`; `retry.modelFallback: true` and `retry.fallbackRevertPolicy:
   cooldown-expiry` (both OMP's defaults, pinned so an owner config cannot silently differ); `retry.fallbackOn`
@@ -975,6 +980,12 @@ rest on the registry's own integrity check, not on the release signature (11.4).
 
 ### 11.3 Update check and rollback
 
+- The gateway follows stable Superkit releases at startup and every ten minutes while enabled. It resolves
+  the release tag to a commit, checks ancestry from the installed pin, verifies the official ZIP digest and
+  licence, and admits the staged package only if an isolated stock OMP loads it without extension errors.
+  Installation makes no model request. The owner-only `/superkit on|off` and the lead's owner-bound
+  `superkit.set` share a durable launch policy. The gateway leaves running OMP processes and old package
+  directories untouched; the next process start observes the new policy and active revision.
 - The hub checks GitHub's newest stable Cataly release once per 24 h (first check 10 min after start, 15 s,
   1 MiB) and posts one owner notice per new version, never for a version the owner rolled back from. The
   release repository also holds prereleases and releases of other software: the check reads the list of the

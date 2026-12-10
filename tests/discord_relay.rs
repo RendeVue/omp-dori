@@ -5820,6 +5820,93 @@ fn bot_reply(fake: &FakeDiscord, id: u64) -> String {
     reply.body["content"].as_str().unwrap().to_string()
 }
 
+#[test]
+fn discord_superkit_supports_watched_text_and_native_owner_interactions() {
+    let fake = FakeDiscord::start();
+    let mut hub = relay_hub(&fake, &[], "\n[hub]\nlanguage = \"en\"\n");
+    hub.start();
+    ready(&hub);
+
+    let registration = fake.wait(WAIT, |f| f.calls("POST", "/commands").pop());
+    assert_eq!(registration.body["name"], "superkit");
+    assert_eq!(
+        registration.body["options"][0]["choices"],
+        json!([{"name": "on", "value": "on"}, {"name": "off", "value": "off"}])
+    );
+
+    let db = rusqlite::Connection::open_with_flags(
+        hub.state().join("cataly.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let setting = || -> String {
+        db.query_row(
+            "SELECT value FROM meta WHERE key = 'superkit.enabled'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    let timestamp = id_now(0);
+    let say = |n: u64, user, text| {
+        let id = timestamp + n;
+        fake.say(FakeDiscord::message(CH, id, user, text));
+        id
+    };
+    let off = say(0, OWNER, "/superkit off");
+    assert!(bot_reply(&fake, off).contains("Superkit is off"));
+    assert_eq!(setting(), "off");
+    let stranger = say(1, OTHER, "/superkit on");
+    let invalid = say(2, OWNER, "/superkit invalid");
+    assert_eq!(bot_reply(&fake, invalid), "Usage: /superkit on|off");
+    assert_eq!(setting(), "off");
+    assert!(
+        fake.creates()
+            .iter()
+            .all(|m| reference(m) != Some(stranger.to_string()))
+    );
+
+    let invoke = |n: u64, token, room, user, options| {
+        fake.gw(Gw::Dispatch(
+            "INTERACTION_CREATE",
+            json!({
+                "id": (timestamp + n).to_string(),
+                "application_id": support::discord::APP, "type": 2,
+                "channel_id": room, "guild_id": GUILD, "token": token,
+                "member": {"user": {"id": user}},
+                "data": {"name": "superkit", "type": 1, "options": options}
+            }),
+        ));
+    };
+    let original = |token: &str| {
+        let msg = fake.wait(WAIT, |f| {
+            f.original(token).filter(|m| m["content"].is_string())
+        });
+        assert_eq!(msg["flags"], 64);
+        msg["content"].as_str().unwrap().to_string()
+    };
+    let on = json!([{"name": "setting", "type": 3, "value": "on"}]);
+    invoke(3, "superkit-foreign", CH, OTHER, on.clone());
+    assert!(original("superkit-foreign").contains("Only the owner"));
+    invoke(
+        4,
+        "superkit-unwatched",
+        "600000000000000099",
+        OWNER,
+        on.clone(),
+    );
+    assert!(original("superkit-unwatched").contains("watched Discord room"));
+    invoke(5, "superkit-help", CH, OWNER, json!([]));
+    assert_eq!(original("superkit-help"), "Usage: /superkit on|off");
+    assert_eq!(setting(), "off");
+    invoke(6, "superkit-on", CH, OWNER, on);
+    assert!(original("superkit-on").contains("Superkit is on"));
+    assert_eq!(setting(), "on");
+    assert_eq!(prompts_with(&hub, &["/superkit"]), 0);
+    assert_eq!(aborts(&hub), 0);
+    assert!(hub.stop().success());
+}
+
 /// A stop word read live stops Cataly's running turn instead of reaching it: OMP gets an abort,
 /// the message is never handed to Cataly, and a reply to it says what was stopped. A stop word
 /// with nothing running says so and aborts nothing.

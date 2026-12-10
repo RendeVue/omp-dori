@@ -40,7 +40,9 @@ use super::{
 };
 use crate::log;
 use crate::omp::launch::{Launch, Target};
+use crate::omp::superkit;
 use crate::proto::Response;
+use crate::store::Store;
 use crate::sys::command::{self, KILL_GRACE, Output, Spec};
 use crate::sys::latency::Latency;
 use crate::sys::now_ms;
@@ -73,7 +75,7 @@ const EVENT_KEEP: usize = 256;
 const MESSAGE_CUT: usize = 1536;
 
 /// How the hub opens terminal sessions.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct Tern {
     /// The resolved Tern executable; `None` refuses every start with [`INSTALL_HINT`].
     pub(crate) program: Option<PathBuf>,
@@ -81,6 +83,7 @@ pub(crate) struct Tern {
     pub(crate) block_session: Option<String>,
     pub(crate) omp: PathBuf,
     pub(crate) state: PathBuf,
+    pub(crate) store: Store,
     pub(crate) socket: PathBuf,
     /// Where deliveries over 64 KiB are written for the agent to read.
     pub(crate) spill: PathBuf,
@@ -93,7 +96,13 @@ pub(crate) struct Tern {
 impl Tern {
     /// `tern new tab [SESSION] --cwd DIR -- /usr/bin/env CATALY_LAUNCH=.. CATALY_SOCKET=.. omp ..`;
     /// refused when the role's overlay cannot give its pins.
-    fn argv(&self, tern: &Path, spec: &StartSpec, token: &str) -> Result<Vec<String>, String> {
+    fn argv(
+        &self,
+        tern: &Path,
+        spec: &StartSpec,
+        token: &str,
+        package: Option<&Path>,
+    ) -> Result<Vec<String>, String> {
         let overlay = crate::omp::launch::overlay_path(&self.state, spec.tool_role());
         let pins = crate::omp::launch::policy_env(&overlay)?;
         let omp = Launch {
@@ -103,6 +112,7 @@ impl Tern {
             target: &spec.target,
             overlay: &overlay,
             instructions: spec.instructions.as_deref(),
+            superkit: package,
             extra: &self.extra_flags,
             role: spec.tool_role(),
         }
@@ -131,11 +141,29 @@ impl Tern {
         Ok(argv)
     }
 
+    fn register_port(&self, handle: &str, port: &Arc<Port>) {
+        self.links.add_port(handle, Arc::clone(port));
+        let links = Arc::clone(&self.links);
+        let handle = handle.to_string();
+        let mut events = port.events.subscribe();
+        tokio::spawn(async move {
+            loop {
+                match events.recv().await {
+                    Ok((_, SessionEvent::Stopped { .. }))
+                    | Err(broadcast::error::RecvError::Closed) => break,
+                    _ => {}
+                }
+            }
+            links.remove_port(&handle);
+        });
+    }
+
     async fn open_block(
         &self,
         tern: &Path,
         spec: &StartSpec,
         token: &str,
+        package: Option<&Path>,
     ) -> Result<Option<String>, StartError> {
         // The command may have opened a block before failing to acknowledge it.
         let failed = |detail| StartError::Startup {
@@ -144,7 +172,9 @@ impl Tern {
             cleanup: super::startup::Cleanup::Unknown,
             detail,
         };
-        let argv = self.argv(tern, spec, token).map_err(StartError::Refused)?;
+        let argv = self
+            .argv(tern, spec, token, package)
+            .map_err(StartError::Refused)?;
         let done = command::run(&tern_spec(&argv, Some(&spec.cwd)))
             .await
             .map_err(|error| failed(format!("tern: {error}")))?;
@@ -202,6 +232,16 @@ impl Runtime for Tern {
         let Some(tern) = self.program.clone() else {
             return Err(StartError::Refused(INSTALL_HINT.into()));
         };
+        let role = spec.tool_role();
+        let package = superkit::selected_for_omp(
+            &self.store,
+            &self.state,
+            role,
+            &self.omp,
+            deadline,
+            &mut cancel,
+        )
+        .await?;
         crate::sys::fs::ensure_private_dir(&self.spill)
             .map_err(|e| StartError::Refused(e.to_string()))?;
         let ownership = Arc::new(
@@ -223,26 +263,9 @@ impl Runtime for Tern {
             .ownership
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&ownership));
-        self.links.add_port(&spec.handle, Arc::clone(&port));
-        {
-            // The port leaves the registry with the session.
-            let (links, handle, mut events) = (
-                Arc::clone(&self.links),
-                spec.handle.clone(),
-                port.events.subscribe(),
-            );
-            tokio::spawn(async move {
-                loop {
-                    match events.recv().await {
-                        Ok((_, SessionEvent::Stopped { .. }))
-                        | Err(broadcast::error::RecvError::Closed) => break,
-                        _ => {}
-                    }
-                }
-                links.remove_port(&handle);
-            });
-        }
-        let block = match self.open_block(&tern, &spec, &token).await {
+        self.register_port(&spec.handle, &port);
+        let package = package.as_ref().map(|p| p.path.as_path());
+        let block = match self.open_block(&tern, &spec, &token, package).await {
             Ok(block) => block,
             Err(error) => {
                 self.links.remove_port(&spec.handle);

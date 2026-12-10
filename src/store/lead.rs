@@ -76,6 +76,11 @@ pub(crate) enum LeadWrite {
     /// Spends one owner message on one owner-bound op (plan §7): `Done` the first time, refused
     /// after that or when the message is older than once-only identities are remembered.
     OwnerOnce(OwnerAdmission),
+    /// Commits both the owner's one-use identity and the requested launch policy.
+    Superkit {
+        owner: OwnerAdmission,
+        enabled: bool,
+    },
     ArmRestartFollowUp {
         relay: String,
         room: String,
@@ -145,6 +150,17 @@ pub(crate) fn write(tx: &Transaction<'_>, w: &LeadWrite, now: i64) -> rusqlite::
             params![key, value],
         )?),
         LeadWrite::OwnerOnce(owner) => spend_once(tx, owner, now)?,
+        LeadWrite::Superkit { owner, enabled } => {
+            let result = spend_once(tx, owner, now)?;
+            if result == LeadDone::Done {
+                tx.execute(
+                    "INSERT INTO meta (key, value) VALUES ('superkit.enabled', ?1) \
+                     ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                    [if *enabled { "on" } else { "off" }],
+                )?;
+            }
+            result
+        }
         LeadWrite::ArmRestartFollowUp {
             relay,
             room,

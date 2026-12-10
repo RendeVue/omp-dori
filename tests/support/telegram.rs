@@ -267,7 +267,9 @@ async fn answer(
     Ok(match method.as_str() {
         "getMe" => {
             let not_bot = state.lock().unwrap().not_bot;
-            ok(json!({"id": BOT, "is_bot": !not_bot, "first_name": "bot"}))
+            ok(
+                json!({"id": BOT, "is_bot": !not_bot, "first_name": "bot", "username": "cataly_bot"}),
+            )
         }
         "getWebhookInfo" => ok(json!({"url": state.lock().unwrap().webhook})),
         "getMyName" => ok(json!({"name": ""})),

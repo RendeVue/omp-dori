@@ -156,10 +156,11 @@ async fn repeated_identity_mismatch_holds_without_retry_permission() {
 
 #[tokio::test]
 async fn hosted_forwards_cancellation_for_lead_and_lane_before_spawn() {
-    let dir = crate::sys::fs::tests::scratch("hosted-cancel");
+    let (store, writer, dir) = crate::store::tests::open_temp("hosted-cancel");
     let runtime = crate::host::hosted::Hosted::Headless(Headless {
         exe: dir.join("missing-omp"),
         state: dir.join("state"),
+        store,
         socket: dir.join("socket"),
         logs: dir.join("logs"),
         credentials: Vec::new(),
@@ -189,4 +190,6 @@ async fn hosted_forwards_cancellation_for_lead_and_lane_before_spawn() {
         );
     }
     assert!(!dir.join("logs").exists());
+    drop(runtime);
+    writer.join().unwrap().unwrap();
 }

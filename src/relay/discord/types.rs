@@ -5,7 +5,7 @@
 use serde_json::Value;
 
 use super::Snowflake;
-use crate::relay::Inbound;
+use crate::relay::{Inbound, superkit::Command};
 
 /// Discord's voice-message flag (bit 13).
 const VOICE_FLAG: u64 = 1 << 13;
@@ -18,6 +18,28 @@ fn id_of(v: Option<&Value>) -> Option<Snowflake> {
 
 fn text_of<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key).and_then(Value::as_str)
+}
+
+fn interaction_token(raw: &Value) -> Option<&str> {
+    let token = text_of(raw, "token")?;
+    (!token.is_empty()
+        && token.len() <= TOKEN_MAX
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)))
+    .then_some(token)
+}
+
+fn interaction_user(raw: &Value) -> (Option<Snowflake>, bool) {
+    let user = raw
+        .get("member")
+        .and_then(|m| m.get("user"))
+        .or_else(|| raw.get("user"));
+    let flag = |k: &str| user.and_then(|u| u.get(k)).and_then(Value::as_bool) == Some(true);
+    (
+        id_of(user.and_then(|u| u.get("id"))),
+        flag("bot") || flag("system"),
+    )
 }
 
 /// What the owner gate decides for one message in scope.
@@ -281,30 +303,17 @@ impl Press {
         } else {
             Vec::new()
         };
-        let token = text_of(raw, "token")?;
-        let token_ok = !token.is_empty()
-            && token.len() <= TOKEN_MAX
-            && token
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
-        if !token_ok {
-            return None;
-        }
-        let user = raw
-            .get("member")
-            .and_then(|m| m.get("user"))
-            .or_else(|| raw.get("user"));
-        let flag = |k: &str| user.and_then(|u| u.get(k)).and_then(Value::as_bool) == Some(true);
+        let (user, user_is_bot) = interaction_user(raw);
         Some(Self {
             id: id_of(raw.get("id"))?.to_string(),
-            token: token.to_string(),
+            token: interaction_token(raw)?.to_string(),
             application: id_of(raw.get("application_id"))?,
             channel: id_of(raw.get("channel_id"))?,
             guild: id_of(raw.get("guild_id")),
             message: id_of(raw.get("message").and_then(|m| m.get("id")))?,
             custom_id: text_of(data, "custom_id")?.chars().take(100).collect(),
-            user: id_of(user.and_then(|u| u.get("id"))),
-            user_is_bot: flag("bot") || flag("system"),
+            user,
+            user_is_bot,
             values,
             inputs,
         })
@@ -313,6 +322,49 @@ impl Press {
     /// The owner-only check (DISC-OUT req. 69): this application, the owner, not a bot.
     pub(crate) fn by_owner(&self, application: Snowflake, owner: Snowflake) -> bool {
         self.application == application && self.user == Some(owner) && !self.user_is_bot
+    }
+}
+
+/// A native `/superkit` invocation delivered by the Gateway, not a channel message.
+pub(super) struct SuperkitInteraction {
+    pub(super) id: Snowflake,
+    pub(super) token: String,
+    pub(super) application: Snowflake,
+    pub(super) channel: Snowflake,
+    pub(super) command: Command,
+    pub(super) user: Option<Snowflake>,
+    pub(super) user_is_bot: bool,
+}
+
+impl SuperkitInteraction {
+    pub(super) fn parse(raw: &Value) -> Option<Self> {
+        let data = raw.get("data")?;
+        if raw.get("type")?.as_u64()? != 2
+            || data.get("type")?.as_u64()? != 1
+            || text_of(data, "name")? != "superkit"
+        {
+            return None;
+        }
+        let argument = data
+            .get("options")
+            .and_then(Value::as_array)
+            .and_then(|options| match options.as_slice() {
+                [option] if text_of(option, "name") == Some("setting") && option["type"] == 3 => {
+                    text_of(option, "value")
+                }
+                _ => None,
+            });
+        let (user, user_is_bot) = interaction_user(raw);
+        Some(Self {
+            id: id_of(raw.get("id"))?,
+            token: interaction_token(raw)?.to_string(),
+            application: id_of(raw.get("application_id"))?,
+            channel: id_of(raw.get("channel_id"))
+                .or_else(|| id_of(raw.get("channel").and_then(|ch| ch.get("id"))))?,
+            command: Command::arguments(argument.unwrap_or("")),
+            user,
+            user_is_bot,
+        })
     }
 }
 

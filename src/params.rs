@@ -216,6 +216,14 @@ pub(crate) fn parse<T: DeserializeOwned>(input: &Value) -> Result<T, String> {
     serde_json::from_value(value).map_err(|e| e.to_string())
 }
 
+/// `superkit.set` has one global scope: a call naming any other field is refused.
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SuperkitInput {
+    pub(crate) enabled: bool,
+    pub(crate) message: String,
+}
+
 /// The `checks` item: one completion signal; `kind` fixes which fields apply.
 pub(crate) const CHECK_FIELDS: &[Prop] = &[
     Prop {
@@ -416,6 +424,8 @@ params! {
     TAILSCALE: "tailscale", Type::Flag, "worker.add: resolve the host with tailscale ip", [Lead], false;
     /// A saved reset.
     RESET: "reset", Type::Text, "omp.reset: the saved reset to spend, <provider>/<credential id> as listed", [Lead], false;
+    /// The explicit requested setting for Superkit.
+    ENABLED: "enabled", Type::Flag, "superkit.set: true to load managed Superkit, false to omit it from future Cataly-hosted OMP starts", [Lead], false;
 }
 
 /// The `parameters` object of one tool's schema.
@@ -925,6 +935,13 @@ mod tests {
                         .map(|f| (f.clone(), param_for(tool, f).ty()))
                         .collect()
                 }
+                "SuperkitInput" => serde_fields::<SuperkitInput>("SuperkitInput")
+                    .into_iter()
+                    .map(|field| {
+                        let ty = param_for(tool, &field).ty();
+                        (field, ty)
+                    })
+                    .collect(),
                 other => panic!(
                     "{other} is parsed from a tool input but the test does not know its fields; \
                      add it to parsed_types()"
@@ -1130,6 +1147,10 @@ mod tests {
         let report = serde_fields::<crate::lanes::evidence::ReportInput>("ReportInput");
         check_struct::<crate::lanes::evidence::ReportInput>("ReportInput", &report, &|f| {
             param_for(Tool::Lane, f).ty()
+        });
+        let superkit = serde_fields::<SuperkitInput>("SuperkitInput");
+        check_struct::<SuperkitInput>("SuperkitInput", &superkit, &|f| {
+            param_for(Tool::Lead, f).ty()
         });
         let worktree = serde_fields::<crate::lanes::record::Worktree>("Worktree");
         check_props("Worktree", &worktree, WORKTREE_FIELDS);
