@@ -223,8 +223,8 @@ fn a_lead_started_in_the_home_folder_resumes_there_and_only_a_fresh_one_moves() 
         "a resume makes no folder"
     );
 
-    assert_eq!(hub.json(&["lead", "stop", "--json"])["phase"], "stopped");
-    let started = hub.cli(&["lead", "start", "--fresh"]);
+    assert_eq!(hub.json(&["chat", "stop", "--json"])["phase"], "stopped");
+    let started = hub.cli(&["chat", "start", "--fresh"]);
     assert!(started.status.success(), "{started:?}");
     let fresh = live(&hub, &Value::Null);
     assert_ne!(
