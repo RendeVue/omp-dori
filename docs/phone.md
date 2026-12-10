@@ -84,7 +84,8 @@ with the conversation so far, answers with `phone.reply`, and the reply is said 
 With no reply in 60 seconds you hear that the answer comes in the chat after the call; a reply that
 arrives later while you are still on the line is still said. For status there is a faster path: Cataly
 keeps a short spoken summary with `phone.brief`, and a call within 3 hours of it answers status
-questions from it at once, saying how old it is.
+questions from it at once, saying how old it is. An answer is said on its own, without "I'll pass it on":
+that is said only for a task you give, which goes to Cataly after the call.
 
 Cataly knows it is you only by the caller's number, and caller numbers can be forged. So what is said
 on an incoming call is never taken as a written instruction: Cataly confirms the request in the chat,

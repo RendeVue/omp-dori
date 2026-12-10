@@ -1032,7 +1032,9 @@ async fn an_incoming_call_from_the_owner_is_answered_on_its_media_url() {
             Step::Say("네, 주인님. Cataly입니다."),
             Step::Wait(300),
             Step::Hear("내일 저녁은 한식으로 예약해 줘"),
-            Step::Say("내일 저녁 한식 예약, 리드에게 전달하겠습니다. 더 하실 말씀 있으세요?"),
+            Step::Say(
+                "내일 저녁 한식 예약, 통화 끝나고 리드에게 전달하겠습니다. 더 하실 말씀 있으세요?",
+            ),
             Step::Wait(300),
             Step::Hear("끊어"),
             Step::Wait(200),
@@ -1250,6 +1252,11 @@ async fn live_question_reaches_the_lead_and_its_reply_is_said() {
     println!("asked: {asked:?}");
     assert_eq!(asked.len(), 1, "one question reaches the lead");
     assert!(journal.contains("the lead answered"), "{journal}");
+    let said = run.outcome.value["transcript"].to_string();
+    assert!(
+        !said.contains("전달하겠습니다"),
+        "an answer read out is not promised to be passed on: {said}"
+    );
 }
 
 /// A call to someone else: Cataly's own goodbye ends it, and no record holds the full number.

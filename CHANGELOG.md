@@ -49,8 +49,8 @@
   On a call you place to the 070, a question it cannot answer goes to Cataly in the chat
   (`[event phone.question]`) and the `phone.reply` is said to you on the call; with no reply in
   60 seconds you hear that it comes in the chat. `phone.brief` keeps a short status summary that
-  such a call answers from at once. A call's record names which side ended it, as 한국AI통신
-  reports it.
+  such a call answers from at once. An answer is said on its own; only a task you give is said to
+  be passed on after the call. A call's record names which side ended it, as 한국AI통신 reports it.
 
 - A new Cataly chat session without `[cataly] cwd` works in its own folder, `~/cataly-lead`
   (made owner-only the first time), instead of your home folder, so its files, and what keys on
