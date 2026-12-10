@@ -4,6 +4,8 @@
 
 ### Fixes
 
+- Discord voice waits one second between failed connection attempts. A ready call still gets an
+  immediate reconnect, and leaving the voice channel cancels any waiting retry (#697).
 - A health file listed twice, in one health job or across two, is one check: it takes one strike per
   tick, so the default two strikes need two bad ticks before `health.problem`, and its shortest
   `max_age` applies.
