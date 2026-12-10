@@ -592,7 +592,8 @@ pub(crate) fn secret_path(
 }
 
 /// Reads an owner-only token file (SLACK req. 35): missing, empty, foreign-owned, too open or not a
-/// regular file is refused, and the error names only the path.
+/// regular file is refused, and the error names only the path. The secret read is masked from then
+/// on wherever the hub shows text.
 pub(crate) fn read_secret(path: &std::path::Path) -> Result<String, String> {
     match crate::sys::fs::read_private(path, 64 * 1024) {
         Ok(Some(bytes)) => {
@@ -602,10 +603,36 @@ pub(crate) fn read_secret(path: &std::path::Path) -> Result<String, String> {
             if text.is_empty() {
                 Err(format!("{} is empty", path.display()))
             } else {
+                crate::sys::secrets::learn(&text);
                 Ok(text)
             }
         }
         Ok(None) => Err(format!("no token file at {}", path.display())),
         Err(e) => Err(format!("token file {}: {e}", path.display())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::sys::fs::{create_atomic, tests::scratch};
+    use crate::sys::secrets::mask_known;
+
+    /// A token file's secret is masked once read, a short one is not; what is read or refused
+    /// stays as it was.
+    #[test]
+    fn a_token_read_is_masked_from_then_on() {
+        let dir = scratch("intake-secret");
+        let token = dir.join("token");
+        create_atomic(&token, b"  Tk7-river-sage-91\n").unwrap();
+        assert_eq!(super::read_secret(&token).unwrap(), "Tk7-river-sage-91");
+        assert_eq!(mask_known("a Tk7-river-sage-91 b"), "a [masked] b");
+        let short = dir.join("short");
+        create_atomic(&short, b"Tk7-sh\n").unwrap();
+        assert_eq!(super::read_secret(&short).unwrap(), "Tk7-sh");
+        assert_eq!(mask_known("a Tk7-sh b"), "a Tk7-sh b");
+        let empty = dir.join("empty");
+        create_atomic(&empty, b"\n").unwrap();
+        let refused = super::read_secret(&empty).unwrap_err();
+        assert_eq!(refused, format!("{} is empty", empty.display()));
     }
 }

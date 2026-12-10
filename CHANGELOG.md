@@ -1,9 +1,26 @@
 # Changelog
 
-## Unreleased
+## 0.2.14 (2026-12-11)
+
+### Added
+
+- `cataly work subagents <key>` shows the owner which subagents OMP is running in a live headless
+  work session.
+- Headless work sessions forward OMP's cost warning through the existing work-alert route without
+  stopping work.
+- The Ops panel and its work-session list show the TODO counts and context use reported by OMP.
+
+### Internal
+
+- The headless session's OMP event filter no longer lists completion, approval and command output
+  frames that OMP always sends outside the filter. Cataly still handles all of them.
+
+## 0.2.13 (2026-12-10)
 
 ### Upgrade notes
 
+- OMP 19.4.8 is still the newest tested release; 19.1.1 is still the minimum. The contract
+  suite also passes on OMP 19.4.10.
 - The 0.2.10 command spellings, kept with a warning in 0.2.11 and 0.2.12, are gone. `cataly lead …`,
   `cataly lane …`, `slot`, `limits`, `stats`, `pr follow|unfollow`, `job enable|disable|list`,
   `voice restart|status`, `worker list`, `lane list|board|status`, `discord|telegram|slack status`,
@@ -148,6 +165,11 @@
   (`progress` in `--json` and in `work.status`; absent while OMP reports none, and for a session
   in the terminal runtime). `cataly status chat` shows the same for Cataly's own session. It
   costs no model call and no Discord post or edit, and nothing new is stored.
+- Posts, cards, thread text, log lines and the recall store mask the secret values the hub holds
+  wherever they appear as written, whatever their shape: its relay tokens and voice key once
+  read, and the environment variables it started with whose name ends like a secret's
+  ([Tokens and keys](docs/config.md#tokens-and-keys)). A token replaced in its file stays masked
+  until the hub restarts.
 
 ### Fixes
 
@@ -224,6 +246,9 @@
 
 ### Internal
 
+- `DESIGN.md` 9.1 states that another OMP extension can replace a bash call's input after
+  Cataly's shell veto judged it, and that Cataly cannot refuse or detect that through OMP's public
+  surfaces: extensions are trusted code, outside the veto's accidental-command boundary.
 - New tests: a new lead without `[cataly] cwd` works in `~/cataly-lead` (owner-only); a lead
   started in the home folder resumes there without making that folder, and only a fresh one
   moves; stream jobs run in the set folder, else the anchored session's, else the new default.

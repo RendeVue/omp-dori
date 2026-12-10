@@ -483,6 +483,10 @@ impl Panel {
                 r.at_ms = 0;
             }
         }
+        // Context use moves between turns. TODO counts and metric availability remain meaningful.
+        for work in &mut p.people.work {
+            work.context_percent = work.context_percent.map(|_| 0);
+        }
         p
     }
 
@@ -2538,6 +2542,8 @@ pub(crate) mod tests {
             run: "r".into(),
             title: "t".into(),
             status: ThreadStatus::Done,
+            todo_counts: None,
+            context_percent: None,
         });
         assert!(!open.resting());
         let mut unread = down(LeadState::Asleep);

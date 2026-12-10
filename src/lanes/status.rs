@@ -8,6 +8,15 @@ use crate::host::{Control, Runtime};
 use crate::jobs::ops::render::work;
 
 impl<R: Runtime> Lanes<R> {
+    /// Asks the live session for its current OMP roster.
+    pub(super) async fn subagents(&self, key: &str) -> Result<Value, String> {
+        let session = self
+            .session(key)
+            .ok_or_else(|| format!("no live session for work session '{key}'"))?;
+        let roster = session.subagents().await?;
+        serde_json::to_value(roster).map_err(|e| e.to_string())
+    }
+
     /// Stored and live status together, for an open list, all lanes, or an exact key.
     pub(crate) async fn status(&self, key: Option<&str>, all: bool) -> Result<Value, String> {
         let rows = match key {

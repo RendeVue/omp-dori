@@ -4433,6 +4433,27 @@ fn answers_and_later_turns_mask_secrets_in_the_outbox_and_retries() {
     assert_eq!(parts, [(0, answer.into()), (1, later.into())]);
 }
 
+/// A secret the hub's environment holds is masked in its answers, whatever its shape.
+#[test]
+fn a_secret_of_the_hub_environment_is_masked_in_answers() {
+    let fake = FakeDiscord::start();
+    let secret = "Rk5-harbor-env-12";
+    let mut hub = background_hub(&fake, &format!("the key is {secret} now"), None);
+    hub.env
+        .push(("SERVICE_API_KEY".into(), PathBuf::from(secret)));
+    hub.start();
+    ready(&hub);
+    fake.say(FakeDiscord::message(
+        CH,
+        800_000_000_000_000_471,
+        OWNER,
+        "which key?",
+    ));
+    let creates = fake.wait_creates(1, WAIT);
+    assert_eq!(creates[0].body["content"], "the key is [masked] now");
+    assert!(hub.stop().success());
+}
+
 /// A turn a background job's result starts after the answer never replaces it: the answer is the
 /// linked reply, and that turn's text follows as its own message in the same room, a reply to
 /// nothing, with its own enforced nonce; each is posted once (DISC-OUT req. 21, 25).

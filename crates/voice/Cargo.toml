@@ -1,6 +1,6 @@
 [package]
 name = "cataly-voice"
-version = "0.2.12"
+version = "0.2.14"
 description = "Cataly voice calls: Discord voice, DAVE, Opus and the realtime model link"
 edition.workspace = true
 rust-version.workspace = true

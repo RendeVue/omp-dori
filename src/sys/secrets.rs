@@ -1,8 +1,12 @@
 //! Secret-shape masking: the one place that recognises token-shaped strings (DESIGN 10.1) and hides
 //! the owner's home directory. Built-in shapes, used to mask text and, through [`find_rule`], by the
-//! backup scan beside owner patterns.
+//! backup scan beside owner patterns; and the secret values the hub holds ([`known`]).
+
+mod known;
 
 use std::borrow::Cow;
+
+pub(crate) use known::{learn, learn_env, mask_known};
 
 /// Replacement text for a masked secret.
 pub(crate) const MASK: &str = "[masked]";
@@ -66,9 +70,17 @@ static HOME: std::sync::LazyLock<Option<String>> = std::sync::LazyLock::new(|| {
     (home.starts_with('/') && home.len() > 1).then(|| home.to_string())
 });
 
-/// Replaces every secret-shaped span with [`MASK`] and shows the owner's home directory as `~`;
-/// borrows when nothing matched.
+/// Replaces every secret-shaped span and every known secret value with [`MASK`] and shows the
+/// owner's home directory as `~`; borrows when nothing matched.
 pub(crate) fn mask(text: &str) -> Cow<'_, str> {
+    match mask_shapes(text) {
+        Cow::Borrowed(text) => mask_known(text),
+        Cow::Owned(text) => Cow::Owned(mask_known(&text).into_owned()),
+    }
+}
+
+/// [`mask`] without the known values, for text cleaned further before [`mask_known`].
+pub(crate) fn mask_shapes(text: &str) -> Cow<'_, str> {
     masked(text, HOME.as_deref())
 }
 
@@ -128,8 +140,8 @@ pub(crate) fn mask_all(text: &str) -> String {
         )
         .ok()
     });
-    let masked = mask(text);
-    match PAIRS.as_ref() {
+    let masked = mask_shapes(text);
+    let out = match PAIRS.as_ref() {
         Some(re) => re
             .replace_all(&masked, |c: &regex::Captures<'_>| {
                 let name = c.get(1).map_or("", |m| m.as_str());
@@ -148,7 +160,8 @@ pub(crate) fn mask_all(text: &str) -> String {
             })
             .into_owned(),
         None => masked.into_owned(),
-    }
+    };
+    mask_known(&out).into_owned()
 }
 
 /// The name of the first built-in shape found in `bytes`, never the matched text.
@@ -298,6 +311,20 @@ mod tests {
             "QUJD".repeat(64)
         );
         assert_eq!(mask(&cut), "see\n[masked]");
+    }
+
+    /// A known value is masked in posts and in the stored conversation, after every other rule.
+    #[test]
+    fn masks_known_values_after_the_other_rules() {
+        learn("Kx9-velvet-77");
+        let shown = mask("a Kx9-velvet-77 b");
+        assert!(
+            !shown.contains("velvet") && shown.contains("a [masked] b"),
+            "{shown}"
+        );
+        assert!(!mask_all("my password: Kx9-velvet-77 and Kx9-velvet-77").contains("velvet"));
+        let beside = format!("ghp_{} Kx9-velvet-77", "a1".repeat(18));
+        assert_eq!(mask(&beside), "[masked] [masked]");
     }
 
     #[test]
