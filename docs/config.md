@@ -874,7 +874,10 @@ ignore = ["bridge"]
 
 Each newer stable release is announced once, never one you rolled back from. The notice only
 tells you; say "update" to Cataly, or run `cataly update`, and it installs (it restarts a running
-hub on the new version; see the README).
+hub on the new version; see the README). A build without a compiled-in release key checks the
+release's signature with the public key in `CATALY_RELEASE_KEY` (64 hex digits). An update you ask
+Cataly for gets the hub's own value, so set it where the hub runs (for a service, in
+`secrets/service.env`).
 After the hub first runs a different version than its previous run, it says once that it was
 updated (or rolled back) and which sessions it resumed; an ordinary restart says nothing. Both go
 out like any job post (no mentions) and are not sent to Cataly as work. Without `destinations`
@@ -1327,7 +1330,7 @@ as `host.low` and `host.cleared`; every other check as `health.problem` and `hea
 | Key | Type | Default | Allowed | What it does |
 |---|---|---|---|---|
 | `strikes` | integer | `2` | 1–5 | Consecutive bad ticks before a problem is reported. |
-| `files` | list of tables | `[]` | each `{ path = "<absolute>", max_age = "12h" }`; `max_age` 1m–8760h, default 12h | Files that must have changed within `max_age` (check `file.<path>`). |
+| `files` | list of tables | `[]` | each `{ path = "<absolute>", max_age = "12h" }`; `max_age` 1m–8760h, default 12h | Files that must have changed within `max_age` (check `file.<path>`). A path listed more than once, here or in another health job, is one check against its shortest `max_age`. |
 
 Events: `health.problem` (`check`, `detail`), `health.cleared` (`check`), `host.low` (`cause`:
 `disk`, `memory` or both; `detail`), `host.cleared`.
