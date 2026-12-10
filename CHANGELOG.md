@@ -4,6 +4,9 @@
 
 ### Fixes
 
+- Discord voice calls start again. Discord now sends the voice endpoint with a path after the port
+  (`host:443/<channel id>`); Cataly dropped it and the voice server answered the handshake with
+  404, so the call never started (#692).
 - A form question shows the label wrapped around a textarea, just as it does for an input or a
   choice list. Prefilled text remains the field's value.
 - Discord intake stops and reports an out-of-order history page instead of retrying the same
