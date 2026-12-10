@@ -15,6 +15,8 @@ mod phone;
 pub(crate) mod setup_completion;
 pub(crate) mod shell_rule;
 pub(crate) mod socket;
+#[cfg(test)]
+mod stream_cwd_tests;
 mod streams;
 pub(crate) mod supervisor;
 mod timers;
@@ -487,13 +489,24 @@ fn open(paths: &Paths) -> Result<(Signals, Arc<tokio::net::UnixListener>), u8> {
     }
 }
 
-/// Where the lead's stream jobs run: the lead's working directory, else home, else `/`.
-fn stream_cwd(config: &Config) -> std::path::PathBuf {
-    config
-        .lead
-        .as_ref()
-        .and_then(|l| l.cwd.clone())
-        .or_else(|| std::env::var_os("HOME").map(std::path::PathBuf::from))
+/// Where the lead's stream jobs run (WS req. 71, the lead's working directory): `[cataly] cwd`, else
+/// the folder the lead's anchored session recorded (where it resumes), else the one a new session
+/// gets, else `/`.
+async fn stream_cwd(config: &Config, store: &Store) -> std::path::PathBuf {
+    let lead = config.lead.as_ref();
+    if let Some(cwd) = lead.and_then(|l| l.cwd.clone()) {
+        return cwd;
+    }
+    let pin = lead.and_then(|l| l.session_id.clone());
+    let recorded = match store.read(move |r| r.lead_target(pin.as_deref())).await {
+        Ok(selected) => selected.row.map(|row| std::path::PathBuf::from(row.cwd)),
+        Err(e) => {
+            log::warn("lead folder for stream jobs", &[("error", &e)]);
+            None
+        }
+    };
+    recorded
+        .or_else(crate::config::session::default_lead_cwd)
         .unwrap_or_else(|| std::path::PathBuf::from("/"))
 }
 
@@ -547,7 +560,7 @@ async fn serve(paths: &Paths, config: Config, store: Store) -> u8 {
         log::warn("bridge link", &[("error", &e)]);
     }
     let links = Arc::new(crate::host::bridge::Links::default());
-    let lead_cwd = stream_cwd(&config_rx.borrow());
+    let lead_cwd = stream_cwd(&Arc::clone(&config_rx.borrow()), &store).await;
     let workers = crate::worker::link::Workers::new(
         config_rx.clone(),
         &paths.config_file,

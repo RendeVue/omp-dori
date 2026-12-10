@@ -229,7 +229,10 @@ fn value_of(
                 .as_ref()
                 .and_then(|l| l.cwd.as_ref())
                 .map_or_else(|| "-".to_string(), |c| c.display().to_string()),
-            Some("Cataly's working folder; defaults to your home folder".to_string()),
+            Some(format!(
+                "Cataly's working folder for a new conversation; defaults to ~/{}",
+                crate::config::session::LEAD_FOLDER
+            )),
         ),
         _ => {
             let path = crate::jobs::owner::health::token_path(config, &paths.config_file);

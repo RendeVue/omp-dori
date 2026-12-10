@@ -45,6 +45,15 @@
   folder for `keep_days` (30), audio is not recorded, and Cataly never hangs up first. New
   operations: `phone.status`, `phone.setup`, `phone.call` and `phone.cancel`.
 
+- A new Cataly chat session without `[cataly] cwd` works in its own folder, `~/cataly-lead`
+  (made owner-only the first time), instead of your home folder, so its files, and what keys on
+  the working folder (project rules, memory tools), no longer mix with everything else started
+  from your home folder. A conversation Cataly already has still resumes in the folder it
+  recorded, the home folder included, and `~/cataly-lead` is not made for it; only a new
+  conversation (the first one, or `cataly chat start --fresh`) starts there. A set `cwd` wins as
+  before; set it to your home folder to keep new conversations there. Cataly's stream jobs
+  follow: without `cwd` they run in the folder of the conversation Cataly resumes (your home
+  folder for one started there, as before), else in `~/cataly-lead`.
 - If a work session's turn has already ended, the reply to a steering request tells the caller
   to send the message without steering. The caller can reuse the same request ID.
 - A work session whose goal is still active but that has stopped taking turns is no longer missed.
@@ -210,6 +219,9 @@
 
 ### Internal
 
+- New tests: a new lead without `[cataly] cwd` works in `~/cataly-lead` (owner-only); a lead
+  started in the home folder resumes there without making that folder, and only a fresh one
+  moves; stream jobs run in the set folder, else the anchored session's, else the new default.
 - New tests, with `[cataly] work_threads = "cataly"` against the fake Discord: Cataly's answer to
   the message a work session's thread was made from goes into that thread after the kickoff; an
   answer given while Discord still makes the thread, or before the kickoff is out, posts nothing
