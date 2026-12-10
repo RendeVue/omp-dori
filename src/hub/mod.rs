@@ -590,23 +590,11 @@ async fn serve(paths: &Paths, config: Config, store: Store) -> u8 {
     if crate::sys::fault::named("people_late") {
         jobs.ctx().ops.asked().await;
     }
-    let (checked, mut initial) = watch::channel(false);
     {
         let (jobs, state, stop) = (jobs.clone(), paths.state_dir.clone(), shutdown_rx.clone());
         supervisor.spawn("superkit", move || {
-            crate::omp::superkit::run(jobs.clone(), state.clone(), stop.clone(), checked.clone())
+            crate::omp::superkit::run(jobs.clone(), state.clone(), stop.clone())
         });
-    }
-    if config_rx
-        .borrow()
-        .lead
-        .as_ref()
-        .is_some_and(|lead| lead.autostart)
-        && !paths.state_dir.join("superkit/active.json").is_file()
-    {
-        // Give a normal first install a chance to reach the first chat. A slow or offline
-        // release endpoint must not keep the gateway from serving the owner.
-        let _ = tokio::time::timeout(Duration::from_secs(5), initial.wait_for(|v| *v)).await;
     }
     let (lead, lanes, agent_start, relays) = sessions(
         paths,

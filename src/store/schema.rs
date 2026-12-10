@@ -249,6 +249,42 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn an_upgrade_does_not_opt_the_owner_into_superkit_release_checks() {
+        let mut config = crate::config::Config::default();
+        let exe = std::env::current_exe().unwrap();
+        config.omp.path = exe.display().to_string();
+        for choice in [None, Some("on"), Some("off")] {
+            let dir = scratch("upgrade-superkit-choice");
+            let db = dir.join("cataly.db");
+            crate::sys::fs::create_private(&db).unwrap();
+            let old = Connection::open(&db).unwrap();
+            for migration in MIGRATIONS.iter().take(18) {
+                old.execute_batch(migration.sql).unwrap();
+            }
+            old.execute_batch(
+                "PRAGMA user_version=18; INSERT INTO meta VALUES ('min_reader','11');",
+            )
+            .unwrap();
+            if let Some(value) = choice {
+                old.execute("INSERT INTO meta VALUES ('superkit.enabled',?1)", [value])
+                    .unwrap();
+            }
+            drop(old);
+            let (store, writer) = crate::store::Store::open(&db, &dir.join("backup")).unwrap();
+            assert_eq!(
+                crate::omp::superkit::update_omp(&store, &config)
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                (choice == Some("on")).then_some(&exe),
+                "release lookup after schema-18 upgrade with saved choice {choice:?}"
+            );
+            drop(store);
+            writer.join().unwrap().unwrap();
+        }
+    }
+
     #[test]
     fn arrival_queue_byte_sum_is_covered_after_upgrade() {
         const SUM: &str = "SELECT COALESCE(SUM(bytes), 0) FROM arrival_queue WHERE relay = ?1";

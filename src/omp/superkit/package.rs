@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
+use tokio::time::Instant;
 
 use crate::config::sha256_hex;
 use crate::sys::command::{self, Finished, Output, Spec};
@@ -140,18 +142,45 @@ impl Drop for Stage {
     }
 }
 
-async fn captured(argv: &[String], cwd: &Path, env: &[(&str, &str)]) -> Result<Finished, String> {
-    let result = command::run(&Spec {
+pub(super) struct SessionProbe {
+    pub(super) deadline: Instant,
+    pub(super) cancel: watch::Receiver<bool>,
+}
+
+async fn captured(
+    argv: &[String],
+    cwd: &Path,
+    env: &[(&str, &str)],
+    session: Option<SessionProbe>,
+) -> Result<Finished, String> {
+    let (timeout, cancel) = match session {
+        Some(probe) if *probe.cancel.borrow() => {
+            return Err("managed Superkit verification cancelled".into());
+        }
+        Some(probe) => (
+            probe.deadline.saturating_duration_since(Instant::now()),
+            Some(probe.cancel),
+        ),
+        None => (Duration::from_secs(15), None),
+    };
+    if timeout.is_zero() {
+        return Err("managed Superkit verification timed out".into());
+    }
+    // The command, not an outer timeout, owns its child through termination and pipe drain.
+    let child = command::spawn(&Spec {
         argv,
         cwd: Some(cwd),
         env,
-        timeout: Duration::from_secs(15),
+        timeout,
         kill_grace: Duration::from_secs(1),
         output_cap: IO_CAP,
         output: Output::Capture,
     })
-    .await
     .map_err(|e| e.to_string())?;
+    let result = child.wait(cancel).await;
+    if result.timed_out {
+        return Err("managed Superkit verification timed out".into());
+    }
     if !result.success() || result.truncated {
         return Err(format!(
             "Superkit preparation command failed ({:?}): {}",
@@ -256,7 +285,13 @@ fn manifest(path: &Path) -> Result<String, String> {
         .ok_or_else(|| "invalid Superkit package version".into())
 }
 
-async fn probe(package: &Path, stage: &Path, omp: &Path, path: Option<&str>) -> Result<(), String> {
+async fn probe(
+    package: &Path,
+    stage: &Path,
+    omp: &Path,
+    path: Option<&str>,
+    session: Option<SessionProbe>,
+) -> Result<(), String> {
     let home = stage.join("probe");
     ensure_private_dir(&home).map_err(|e| e.to_string())?;
     let home = home
@@ -282,7 +317,7 @@ async fn probe(package: &Path, stage: &Path, omp: &Path, path: Option<&str>) -> 
         "--model=openai/gpt-4o".into(),
         format!("--extension={}", package.display()),
     ];
-    let report = captured(&argv, Path::new(home), &env).await?;
+    let report = captured(&argv, Path::new(home), &env, session).await?;
     prove_inventory(&report.stdout)
 }
 
@@ -365,7 +400,7 @@ pub(super) async fn cached_remote(
     if provenance(root, &package)?.tag != tag {
         return Err("managed Superkit cache does not match the hub tag".into());
     }
-    prove_cached(root, &package, omp, path).await?;
+    prove_cached(root, &package, omp, path, None).await?;
     Ok(Some(package.path))
 }
 
@@ -388,7 +423,7 @@ pub(super) async fn install(
     let marker = receipt(root, id, omp)?;
     if let Some(package) = installed(root, id)? {
         check_provenance(root, &package, revision)?;
-        prove_cached(root, &package, omp, omp_path).await?;
+        prove_cached(root, &package, omp, omp_path, None).await?;
         return Ok(package);
     }
     let stage = Stage::new(root)?;
@@ -419,7 +454,7 @@ pub(super) async fn install(
         }
         Err(e) => return Err(e.to_string()),
     }
-    probe(&path, &stage.0, omp, omp_path).await?;
+    probe(&path, &stage.0, omp, omp_path, None).await?;
     fs::remove_dir_all(stage.0.join("probe")).map_err(|e| e.to_string())?;
     let proof = serde_json::to_vec(revision).map_err(|e| e.to_string())?;
     create_atomic(&stage.0.join("provenance.json"), &proof).map_err(|e| e.to_string())?;
@@ -445,6 +480,7 @@ pub(super) async fn prove_cached(
     package: &Package,
     omp: &Path,
     path: Option<&str>,
+    session: Option<SessionProbe>,
 ) -> Result<(), String> {
     let marker = receipt(root, &package.id, omp)?;
     if let Some(marker) = &marker
@@ -456,7 +492,7 @@ pub(super) async fn prove_cached(
         return Ok(());
     }
     let stage = Stage::new(root)?;
-    probe(&package.path, &stage.0, omp, path).await?;
+    probe(&package.path, &stage.0, omp, path, session).await?;
     if let Some(marker) = marker {
         crate::sys::fs::write_atomic(&marker, b"ok").map_err(|e| e.to_string())?;
     }

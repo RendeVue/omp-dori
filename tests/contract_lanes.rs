@@ -150,6 +150,22 @@ fn stage_superkit(cache: &Path, hub: &TestHub) {
     std::fs::copy(cache.join("active.json"), target.join("active.json")).unwrap();
 }
 
+fn opt_into_staged_superkit(hub: &mut TestHub) {
+    // Model a saved opt-in without fetching a new release during this stock-runtime test.
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    hub.write_config("");
+    hub.start();
+    assert!(hub.stop().success());
+    rusqlite::Connection::open(hub.state().join("cataly.db"))
+        .unwrap()
+        .execute(
+            "INSERT INTO meta (key,value) VALUES ('superkit.enabled','on')",
+            [],
+        )
+        .unwrap();
+    hub.write_config(&config.replace("[sessions]\n", "[sessions]\nsuperkit_auto_update = false\n"));
+}
+
 fn content(message: &Value) -> String {
     match &message["content"] {
         Value::String(text) => text.clone(),
@@ -263,6 +279,7 @@ fn lead_selects_managed_lane_workflows_in_stock_omp() {
     )
     .unwrap();
     stage_superkit(&cache, &l.hub);
+    opt_into_staged_superkit(&mut l.hub);
     l.start();
     assert!(
         l.hub
@@ -429,6 +446,32 @@ fn check_off_sessions(l: &Lanes) {
 }
 
 #[test]
+fn stock_lead_does_not_load_a_staged_package_without_owner_opt_in() {
+    if !enabled() {
+        return;
+    }
+    let Some(cache) = std::env::var_os("CATALY_CONTRACT_SUPERKIT_CACHE").map(PathBuf::from) else {
+        return;
+    };
+    let mut l = Lanes::with_config("[lead]\nmodel = \"fake/primary\"\ncwd = \"{work}\"\n");
+    stage_superkit(&cache, &l.hub);
+    l.start();
+    let marker = "OWNER-NEVER-ENABLED-SUPERKIT";
+    assert!(l.hub.cli(&["chat", "send", marker]).status.success());
+    let body = l.hub.until(WAIT, || {
+        l.model
+            .bodies()
+            .into_iter()
+            .find(|body| latest(body, "user").contains(marker))
+    });
+    assert!(
+        !role_prompt(&body)
+            .contains(include_str!("../assets/skills/superkit-lead/SKILL.md").trim())
+    );
+    assert!(l.hub.stop().success());
+}
+
+#[test]
 fn stock_lane_omits_disabled_keywords_and_unloaded_skills() {
     if !enabled() {
         return;
@@ -443,6 +486,7 @@ fn stock_lane_omits_disabled_keywords_and_unloaded_skills() {
     )
     .unwrap();
     stage_superkit(&cache, &l.hub);
+    opt_into_staged_superkit(&mut l.hub);
     l.start();
     l.open("no-skills");
     let state = work_status(&l, "no-skills");

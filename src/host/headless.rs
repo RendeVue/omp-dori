@@ -554,26 +554,7 @@ impl Headless {
                 _ => return Err(refused("the session file is not on this worker".into())),
             },
         };
-        let package = superkit::selected(&self.store, &self.state, role).await;
-        let superkit_there = if let Some(package) = package {
-            // Preparation is optional; leave time in the shared deadline to spawn and bind.
-            let budget = deadline
-                .saturating_duration_since(tokio::time::Instant::now())
-                .saturating_sub(Duration::from_secs(10))
-                .min(Duration::from_secs(20));
-            tokio::time::timeout(budget, link.prepare_superkit(&package))
-                .await
-                .unwrap_or_else(|_| Err("the worker preparation deadline passed".into()))
-                .inspect_err(|reason| {
-                    log::warn(
-                        "starting worker OMP without managed Superkit",
-                        &[("worker", &worker), ("reason", reason)],
-                    );
-                })
-                .ok()
-        } else {
-            None
-        };
+        let superkit_there = self.prepare_remote_superkit(&link, role, deadline).await;
         let argv = Launch {
             exe: Path::new("omp"),
             model: &spec.model,
@@ -597,6 +578,39 @@ impl Headless {
             env,
             workflow_package: superkit_there.filter(|_| role == crate::omp::tools::Role::Lane),
         })
+    }
+
+    /// Selection and worker preparation are optional; leave time to spawn and bind.
+    async fn prepare_remote_superkit(
+        &self,
+        link: &crate::worker::link::Link,
+        role: crate::omp::tools::Role,
+        deadline: tokio::time::Instant,
+    ) -> Option<PathBuf> {
+        let budget = deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .saturating_sub(superkit::STOCK_STARTUP_RESERVE)
+            .min(superkit::WORKER_PREPARE_LIMIT);
+        if budget.is_zero() {
+            return None;
+        }
+        let prepare = async {
+            let Some(package) = superkit::selected(&self.store, &self.state, role).await else {
+                return Ok(None);
+            };
+            link.prepare_superkit(&package).await.map(Some)
+        };
+        tokio::time::timeout(budget, prepare)
+            .await
+            .unwrap_or_else(|_| Err("the worker preparation deadline passed".into()))
+            .inspect_err(|reason| {
+                log::warn(
+                    "starting worker OMP without managed Superkit",
+                    &[("worker", &link.name), ("reason", reason)],
+                );
+            })
+            .ok()
+            .flatten()
     }
 }
 

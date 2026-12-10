@@ -165,16 +165,7 @@ impl TestHub {
 
     /// The exact bytes the fixture writes, also used by rollback's simulated earlier reader.
     pub fn sandbox_config(text: &str) -> String {
-        // Keep release calls out of the loopback suites, including stock OMP tests in release builds.
-        let mut config = if text.contains("superkit_auto_update") {
-            text.to_string()
-        } else if let Some((before, after)) = text.split_once("[sessions]")
-            && let Some((header_tail, settings)) = after.split_once('\n')
-        {
-            format!("{before}[sessions]{header_tail}\nsuperkit_auto_update = false\n{settings}")
-        } else {
-            format!("{text}\n[sessions]\nsuperkit_auto_update = false\n")
-        };
+        let mut config = text.to_string();
         if !text.contains("kind = \"pressure\"") {
             config.push_str(ADMISSION);
         }

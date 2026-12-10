@@ -981,7 +981,9 @@ rest on the registry's own integrity check, not on the release signature (11.4).
 
 ### 11.3 Update check and rollback
 
-- The gateway follows stable Superkit releases at startup and every ten minutes while enabled. It
+- Managed Superkit is opt-in. Without an explicit owner choice the gateway neither fetches nor
+  loads it. While enabled, the gateway checks stable releases on startup and every ten minutes
+  without holding up stock session startup. It
   verifies the official ZIP digest and licence, enforces a 64 MiB extraction limit, and checks ancestry
   from the installed pin after the compiled seed. GitHub immutable releases lock the tag and asset.
   A mutable release must name the exact tag commit; Cataly compares tracked files to its Git tree, checks
