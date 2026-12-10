@@ -4,6 +4,10 @@
 
 ### Fixes
 
+- An update the owner asks Cataly for now gets the hub's `CATALY_RELEASE_KEY`, as `cataly update`
+  in a shell does. A build without a compiled-in release key no longer stops such an update before
+  it can check the release's signature. Only the update gets the key; other child processes do
+  not, and a published release still uses its compiled-in key.
 - A chat-requested hub restart checks existing work and replies to the original message even
   without an explicit follow-up. A service restart that recovers work sessions also reports
   the recovery counts and wakes the lead, without restarting paused work. An update that changes
