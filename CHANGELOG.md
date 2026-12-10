@@ -28,6 +28,17 @@
 
 ### Changes
 
+- A new Cataly chat session without `[cataly] cwd` works in its own folder, `~/cataly-lead`
+  (made owner-only the first time), instead of your home folder, so its files, and what keys on
+  the working folder (project rules, memory tools), no longer mix with everything else started
+  from your home folder. A conversation Cataly already has still resumes in the folder it
+  recorded, the home folder included, and `~/cataly-lead` is not made for it; only a new
+  conversation (the first one, or `cataly chat start --fresh`) starts there. A set `cwd` wins as
+  before; set it to your home folder to keep new conversations there. Cataly's stream jobs
+  follow: without `cwd` they run in the folder of the conversation Cataly resumes (your home
+  folder for one started there, as before), else in `~/cataly-lead`.
+- If a work session's turn has already ended, the reply to a steering request tells the caller
+  to send the message without steering. The caller can reuse the same request ID.
 - A work session whose goal is still active but that has stopped taking turns is no longer missed.
   After 15 minutes settled idle, with no dialog open and no message waiting undelivered, the owner
   gets one alert in its thread, else the room it started from, else the home room; a new turn
@@ -133,6 +144,21 @@
 
 ### Fixes
 
+- Replacing a one-line configuration value now keeps its trailing TOML comment.
+- A work session's report keeps its line breaks and blank lines in its thread post, so a list or
+  several paragraphs read as written instead of as one long line. Paths, links and secret-shaped
+  text are cleaned and masked as before; a report whose secret-shaped text spans a line break (a
+  `Bearer` at the end of one line and the credential on the next) still posts on one line, so it
+  is masked. Long reports are split across posts at line breaks as before.
+- A submitted work session no longer fails Cataly's close on checks it already passed.
+  `work.close` ran every check again and counted an owner check as failing, so a work session
+  waiting for your confirmation could never be closed that way, and one whose checks passed could
+  fail later, for example a check of an open pull request once you merged it. Now the recorded
+  proof stands: while your confirmation is pending, the close says so and names the proof card's
+  button or your own message, and a proof that passed closes with only unsent work checked again.
+  A work session that never submitted runs its checks as before, and your word still overrides
+  failing checks. A pending owner item reads `owner confirmation: …` (`주인님 확인: …` on the
+  card) instead of `owner owner confirmation: …`.
 - A work session's report is no longer refused with `unknown field` when the model fills the
   tool's other fields with empty values (`"evidence": ""`, `"path": ""` or `null`). A report that
   sets `evidence` or `path` to a real value is still refused, with the operation the field
@@ -146,6 +172,18 @@
   started with the variable now makes the link there by itself; `PI_CODING_AGENT_DIR` still wins,
   and a hub with neither is unchanged. The hub's own `cataly` children and a worker's
   `cataly update` get the variable too, so they resolve the same folder.
+- With `[cataly] work_threads = "cataly"`, Cataly's answer to the message a work session's thread
+  was started from (`work.open` with `thread_from`) goes into that thread, after the kickoff,
+  instead of into the channel as the reply. The thread is Cataly's in that mode, so its answer
+  there is no longer split from the rest of the conversation (an answer naming no room went to
+  the channel while everything after it went to the thread). The thread is known from the
+  creation journal, with no read of the message. An answer ready while `work.open` still runs,
+  also one Cataly gives in the same step as the open, waits until the thread is made and, with
+  a kickoff, until the open is done, so the kickoff stays first; Cataly's tool says it waits.
+  A launch queued for its worker posts its kickoff only when it starts, so there the answer
+  comes first. A thread made beside a message in another thread, or as a work-session forum
+  post, is not started from the message: the answer stays the reply where the owner wrote. With
+  the default `work_threads = "work"` nothing changes.
 - A cost cap set in OMP no longer silences Cataly unnoticed. `docs/config.md` told owners to put
   `--max-cost` or `--max-time` in `[sessions] extra_flags` as if they limited work sessions only;
   those flags, like OMP's `session.maxCost`, reach every session Cataly hosts, its own chat too,
@@ -167,6 +205,15 @@
 - `DESIGN.md` 9.1 states that another OMP extension can replace a bash call's input after
   Cataly's shell veto judged it, and that Cataly cannot refuse or detect that through OMP's public
   surfaces: extensions are trusted code, outside the veto's accidental-command boundary.
+- New tests: a new lead without `[cataly] cwd` works in `~/cataly-lead` (owner-only); a lead
+  started in the home folder resumes there without making that folder, and only a fresh one
+  moves; stream jobs run in the set folder, else the anchored session's, else the new default.
+- New tests, with `[cataly] work_threads = "cataly"` against the fake Discord: Cataly's answer to
+  the message a work session's thread was made from goes into that thread after the kickoff; an
+  answer given while Discord still makes the thread, or before the kickoff is out, posts nothing
+  until the open is done; a thread made beside a message in another thread leaves the answer the
+  reply there. The test bridge can send a tool call and read its answer later, as OMP runs tool
+  calls side by side.
 - The hosted contract test against the latest OMP passes on OMP 19.4.10, where the `task` tool
   always runs its subagent in the background and answers with a spawn receipt: the structured
   child's result is read from the completion notice that follows. 19.1.1 and 19.4.2 still answer

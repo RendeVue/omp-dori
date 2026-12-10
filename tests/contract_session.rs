@@ -557,6 +557,7 @@ fn lead_end_to_end_and_resume() {
     assert!(hub.stop().success());
 }
 
+/// A lead an earlier default started in the home folder resumes the same session with stock OMP.
 #[test]
 fn lead_started_in_home_resumes_the_same_session() {
     if !enabled() {
@@ -566,7 +567,8 @@ fn lead_started_in_home_resumes_the_same_session() {
     let mut hub = TestHub::new("");
     hub.env
         .push(("PI_CODING_AGENT_DIR".into(), sandbox.root.join("agent")));
-    hub.write_config(&lead_config("fake/primary", None, ""));
+    let home = hub.root.join("home");
+    hub.write_config(&lead_config("fake/primary", Some(&home), ""));
     hub.start();
 
     let live = wait_lead(&hub, |v| v["phase"] == "live");
@@ -636,7 +638,7 @@ fn lead_resumes_in_its_recorded_folder_after_the_default_changed() {
     let file = PathBuf::from(live["session"]["session_file"].as_str().unwrap());
     assert!(hub.stop().success());
 
-    // OMP's per-session folder with a subagent transcript, and a new default folder (the home).
+    // OMP's per-session folder with a subagent transcript, and a new default folder (Cataly's own).
     let artifacts = file.with_extension("");
     std::fs::create_dir_all(&artifacts).unwrap();
     std::fs::write(
