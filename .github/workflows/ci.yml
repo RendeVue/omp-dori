@@ -69,8 +69,9 @@ jobs:
   # (that pull request's run), darwin-arm64 16,140,688 and 9,560,992, darwin-x64 19,564,488 and
   # 11,213,624 (`main` at 6d3f7f62). Phone calls (`src/phone/`) then added about 2.4 % with voice
   # and 3.5 % without (darwin-arm64 built locally: 16,051,920 -> 16,434,016 and 9,594,144 ->
-  # 9,926,592); the limits are about 2 % above that pull request's figures, linux-x64 with voice
-  # as CI printed it (21,551,512), the others from the local growth scaled to each target. Memory: 8 %
+  # 9,926,592); the limits are about 2 % above that pull request's figures: Linux as its run
+  # printed them (linux-x64 21,556,504 and 12,860,304, linux-arm64 17,584,056 and 11,030,320),
+  # macOS from the local growth (darwin-x64 scaled to its size). Memory: 8 %
   # above the higher of two 0.2.9 runs. `max_idle_anon_kb` is the part of that memory that is the
   # hub's own data, which Linux tells apart: half again above the first figures printed
   # (linux-x64 3,140 kB, linux-arm64 3,488 kB; eight local runs ranged from 2,828 to 3,616), since
@@ -117,8 +118,8 @@ jobs:
             fi
           fi
           all='[
-            {"target": "linux-x64", "family": "linux", "os": "ubuntu-latest", "patience": 1, "test_jobs": "", "format": "ELF 64-bit LSB.*x86-64", "max_voice_bytes": 21990000, "max_bytes": 13080000, "max_idle_kb": 17720, "max_idle_anon_kb": 4700},
-            {"target": "linux-arm64", "family": "linux", "os": "ubuntu-24.04-arm", "patience": 1, "test_jobs": "", "format": "ELF 64-bit LSB.*ARM aarch64", "max_voice_bytes": 17960000, "max_bytes": 11230000, "max_idle_kb": 15900, "max_idle_anon_kb": 5200},
+            {"target": "linux-x64", "family": "linux", "os": "ubuntu-latest", "patience": 1, "test_jobs": "", "format": "ELF 64-bit LSB.*x86-64", "max_voice_bytes": 21990000, "max_bytes": 13120000, "max_idle_kb": 17720, "max_idle_anon_kb": 4700},
+            {"target": "linux-arm64", "family": "linux", "os": "ubuntu-24.04-arm", "patience": 1, "test_jobs": "", "format": "ELF 64-bit LSB.*ARM aarch64", "max_voice_bytes": 17940000, "max_bytes": 11260000, "max_idle_kb": 15900, "max_idle_anon_kb": 5200},
             {"target": "darwin-arm64", "family": "macos", "os": "macos-latest", "patience": 3, "test_jobs": "1", "format": "Mach-O 64-bit.*arm64", "max_voice_bytes": 16770000, "max_bytes": 10130000, "max_idle_kb": 11300, "max_idle_anon_kb": 0},
             {"target": "darwin-x64", "family": "macos", "os": "macos-15-intel", "patience": 3, "test_jobs": "1", "format": "Mach-O 64-bit.*x86_64", "max_voice_bytes": 20440000, "max_bytes": 11840000, "max_idle_kb": 7930, "max_idle_anon_kb": 0}
           ]'
