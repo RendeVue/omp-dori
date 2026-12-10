@@ -239,6 +239,7 @@ impl Api {
             "slack-tokens",
         );
         let tokens = tokens(&intake::read_secret(&path)?)?;
+        crate::sys::secrets::learn("slack-tokens", vec![tokens.app.clone(), tokens.api.clone()]);
         let base = match &config.slack.api_base {
             Some(b) => b.clone(),
             None => Base::parse(API)?,

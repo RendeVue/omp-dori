@@ -98,6 +98,10 @@ trimmed, must not be empty). Default locations, next to the config file:
 Every `token_file` / `key_file` value must be an absolute path. A token file that is missing, empty,
 owned by someone else or readable by others is refused, and the error names only the path.
 
+The hub also masks, wherever they appear as written, the secrets it holds: these tokens and the
+voice key once accepted, and its environment variables whose name ends like a secret's (`…_KEY`,
+`…TOKEN`, `…SECRET`, `…PASSWORD`, …). Values under 8 characters or with a blank are left out.
+
 ## Checking, writing and applying the file
 
 - `cataly config check [--file <path>]` validates a file without applying it. Validation is strict:

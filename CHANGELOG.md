@@ -141,6 +141,10 @@
   (`progress` in `--json` and in `work.status`; absent while OMP reports none, and for a session
   in the terminal runtime). `cataly status chat` shows the same for Cataly's own session. It
   costs no model call and no Discord post or edit, and nothing new is stored.
+- Posts, cards, thread text, log lines and the recall store mask the secret values the hub holds
+  wherever they appear as written, whatever their shape: its relay tokens and voice key once
+  accepted, and its environment variables whose name ends like a secret's
+  ([Tokens and keys](docs/config.md#tokens-and-keys)).
 
 ### Fixes
 

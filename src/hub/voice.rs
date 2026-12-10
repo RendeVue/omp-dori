@@ -267,6 +267,7 @@ impl<R: Runtime> Voice<R> {
             crate::relay::intake::secret_path(on.key_file.as_ref(), &self.config_file, "voice-key");
         let key =
             crate::relay::intake::read_secret(&path).map_err(|e| format!("voice.key_file: {e}"))?;
+        crate::sys::secrets::learn("voice-key", vec![key.clone()]);
         Ok((on, key))
     }
 

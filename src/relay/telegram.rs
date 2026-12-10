@@ -130,7 +130,9 @@ impl Api {
             Some(b) => b.clone(),
             None => Base::parse(API)?,
         };
-        Self::new(base, &token)
+        let api = Self::new(base, &token)?;
+        crate::sys::secrets::learn("telegram-token", vec![token]);
+        Ok(api)
     }
 
     async fn call(

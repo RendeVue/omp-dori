@@ -131,8 +131,9 @@ pub(crate) fn parse(value: &Value) -> Result<Vec<Signal>, String> {
     }
 }
 
+/// `text` with token shapes masked, cut; thread text masks the known values once it has cleaned it.
 fn excerpt(text: &str) -> String {
-    let masked = secrets::mask(text);
+    let masked = secrets::mask_shapes(text);
     let mut chars = masked.chars().map(|c| if c.is_control() { ' ' } else { c });
     let mut out: String = chars.by_ref().take(DETAIL).collect();
     if chars.next().is_some() {

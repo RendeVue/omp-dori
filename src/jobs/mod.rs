@@ -220,6 +220,7 @@ impl Ctx {
             return Ok(Arc::clone(rest));
         }
         let rest = Arc::new(Rest::new(base, &token, config.discord.guild)?);
+        crate::sys::secrets::learn("discord-token", vec![token]);
         *cached = Some((key, Arc::clone(&rest)));
         Ok(rest)
     }
@@ -499,6 +500,7 @@ impl Jobs {
                 let digest = crate::config::file_digest(&ctx.config_file);
                 let jobs = config.jobs.len();
                 log::set_level(config.hub.log_level);
+                crate::sys::secrets::learn_env();
                 ctx.config_applied_ms
                     .store(now_ms(), std::sync::atomic::Ordering::Release);
                 ctx.config_tx.send_replace(Arc::new(config));
