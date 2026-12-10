@@ -59,8 +59,10 @@ pub(crate) fn definition(name: &str) -> Value {
     entry in doubt; recorded delivered only when your session file shows its batch, never sent again from here); \
     relay.recover (room: <relay>:<room>, no message needed: releases a room held only for a hand-off in doubt or \
     a transcript that could not be searched, its messages left queued and none resent; any other hold stays for \
-    the owner); pr.follow|pr.unfollow (pr, name?: the pr job; no message needed: follow a PR you opened or \
-    worked on and its feedback and checks reach the owner, unfollow when it is done). \
+    the owner); pr.follow|pr.unfollow (pr, name?: the pr job; pr.follow also key?: the open work session the PR \
+    is for, thread?: discord:<thread> or none, default that session's own; no message needed: follow a PR you \
+    opened or worked on and its feedback, checks and merge reach the owner, and the session's thread too; \
+    following again replaces key and thread; unfollow when it is done). \
     call.result (call: the tool call ID of one of your own calls this tool gave up \
     waiting for, as its error names it): that call's own result, exactly as it would have come, \
     once it has finished (it waits up to 50 s while the call still runs); never repeat such a \

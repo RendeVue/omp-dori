@@ -434,7 +434,8 @@ pub(crate) fn origin_ok(origin: &str) -> bool {
     }
 }
 
-fn thread(given: Option<&str>) -> Result<Option<String>, String> {
+/// A thread as a work session takes it: none, or `discord:<thread id>`.
+pub(crate) fn thread(given: Option<&str>) -> Result<Option<String>, String> {
     match given.map(str::trim) {
         None | Some("") => Ok(None),
         Some(t)

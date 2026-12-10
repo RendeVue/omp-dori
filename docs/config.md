@@ -1217,6 +1217,13 @@ Events: `github.pr` (`repo`, `number`, `title`, `state`, `author`, `url`),
 Follows the PRs you ask Cataly to follow: new feedback from someone else, newly failed checks,
 pushes, merge, close and reopen. Keys: `gh`, `login`, `bots`, `emails` as for `github`.
 
+Cataly can follow a PR for a work session, with that session's key and optionally a thread
+(`discord:<thread>`, or `none`; by default the session's own thread, else the room it started
+from, as its alerts). While the session is open, the PR's urgent events (all but `pr.baseline`)
+also go there, and each event of the PR carries `lane` and `thread` among its fields. Following
+again replaces the session and thread and keeps the start; unfollowing ends both. A PR followed
+for no work session, or for one that is closed or gone, goes to the job's destinations only.
+
 Each tick asks GitHub once (one `gh api graphql` call for all followed PRs) which open ones changed
 since they were last read: state, head, comments, reviews, review threads and the checks of the
 head. Only a changed PR is then read in full, with six `gh api` calls, and what is reported comes

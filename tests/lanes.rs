@@ -20,6 +20,9 @@ mod tern_recovery;
 #[path = "lanes/reopen.rs"]
 mod reopen;
 
+#[path = "lanes/pr_follow.rs"]
+mod pr_follow;
+
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::UnixStream;

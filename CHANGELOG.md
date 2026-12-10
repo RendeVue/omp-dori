@@ -180,6 +180,16 @@
   started with the variable now makes the link there by itself; `PI_CODING_AGENT_DIR` still wins,
   and a hub with neither is unchanged. The hub's own `cataly` children and a worker's
   `cataly update` get the variable too, so they resolve the same folder.
+- A pull request Cataly follows for a work session now reports in that session's thread too, as
+  the spec has it (WS-24). `pr.follow` took only the PR and the job, so new feedback, failed checks,
+  a push by someone else, merge, close and reopen of a PR a work session opened went only to the
+  `pr` job's destinations, never to the thread where you follow that work. `pr.follow` now takes
+  `key` (an open work session) and `thread` (`discord:<thread>`, or `none`; by default the
+  session's own thread, else the room it started from, as its alerts). Those events go there as
+  well while the session is open, and every event of the PR names the session; following again
+  replaces both and keeps the start, and `cataly pr list` shows them. A PR followed without a
+  work session, or for one that is closed or gone, reports as before. 0.2.11 and 0.2.12 read a
+  linked follow as a plain one.
 - With `[cataly] work_threads = "cataly"`, Cataly's answer to the message a work session's thread
   was started from (`work.open` with `thread_from`) goes into that thread, after the kickoff,
   instead of into the channel as the reply. The thread is Cataly's in that mode, so its answer

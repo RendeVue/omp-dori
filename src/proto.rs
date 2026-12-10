@@ -723,6 +723,13 @@ pub(crate) struct TargetParams {
     /// The `pr` job to use when several exist.
     #[serde(default)]
     pub(crate) job: Option<String>,
+    /// `pr.follow`: the open work session that also hears the PR's events.
+    #[serde(default)]
+    pub(crate) lane: Option<String>,
+    /// `pr.follow`: where that work session hears them, `discord:<thread>` or `none`; by default its
+    /// own thread.
+    #[serde(default)]
+    pub(crate) thread: Option<String>,
     #[serde(default)]
     pub(crate) request_id: Option<String>,
 }
@@ -736,6 +743,12 @@ pub(crate) struct PrView {
     pub(crate) state: String,
     #[serde(default)]
     pub(crate) error: Option<String>,
+    /// The work session it is linked to, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) lane: Option<String>,
+    /// The thread the follow named for that work session, `none` included; absent: its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) thread: Option<String>,
 }
 
 /// `pr.list` reply.
