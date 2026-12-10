@@ -134,6 +134,10 @@
 ### Fixes
 
 - Replacing a one-line configuration value now keeps its trailing TOML comment.
+- A work session's report is no longer refused with `unknown field` when the model fills the
+  tool's other fields with empty values (`"evidence": ""`, `"path": ""` or `null`). A report that
+  sets `evidence` or `path` to a real value is still refused, with the operation the field
+  belongs to, and nothing is stored.
 - When a headless work session is busy, a refused model change now tells the caller when to
   retry. The request is not queued and does not change the current model.
 - The bridge link is placed and looked for where OMP reads it when `PI_CONFIG_DIR` names OMP's

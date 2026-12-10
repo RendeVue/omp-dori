@@ -1176,6 +1176,97 @@ fn reports_need_the_current_run_and_accept_plain_text() {
     hub.stop();
 }
 
+/// A report accepts empty/null/whitespace `evidence` and `path` schema defaults, refuses non-empty
+/// `evidence` or `path` without storing anything, and still rejects unknown fields.
+#[test]
+fn report_accepts_blank_schema_defaults_and_refuses_non_empty_fields() {
+    let (fake, mut hub, work) = discord_lane_hub();
+    lane_says(&hub);
+    open(
+        &hub,
+        "ev-1",
+        &json!({ "thread": format!("discord:{THREAD}"), "cwd": work }),
+    );
+    let rec = record(&hub, "ev-1");
+    let (mut b, _) = hello(&hub, &rec);
+    let blank = b.lane_tool(
+        "blank-defaults",
+        &rec["session_id"],
+        json!({
+            "op": "report",
+            "text": "first update",
+            "attach": [],
+            "evidence": "",
+            "needs": "cataly",
+            "path": ""
+        }),
+    );
+    assert_eq!(blank["error"], false, "{blank}");
+
+    let null_and_ws = b.lane_tool(
+        "null-and-ws",
+        &rec["session_id"],
+        json!({
+            "op": "report",
+            "text": "second update",
+            "attach": [],
+            "evidence": null,
+            "path": "   "
+        }),
+    );
+    assert_eq!(null_and_ws["error"], false, "{null_and_ws}");
+
+    for (call, payload, expected) in [
+        (
+            "non-empty-ev",
+            json!({ "op": "report", "text": "should fail", "evidence": "https://example.com/run/42" }),
+            "evidence is for op submit, not report",
+        ),
+        (
+            "non-empty-path",
+            json!({ "op": "report", "text": "should fail", "path": "/tmp/worktree" }),
+            "path is for op worktree, not report",
+        ),
+        (
+            "unknown-field",
+            json!({ "op": "report", "text": "should fail", "kind": "progress" }),
+            "unknown field",
+        ),
+    ] {
+        let refused = b.lane_tool(call, &rec["session_id"], payload);
+        assert_eq!(refused["error"], true, "{refused}");
+        assert!(
+            refused["text"].as_str().unwrap().contains(expected),
+            "{refused}"
+        );
+    }
+
+    let reports = hub.until(WAIT, || {
+        let rows = lane(&hub, "reports", &json!({ "key": "ev-1" })).unwrap();
+        (rows.as_array().is_some_and(|a| a.len() == 2)
+            && rows[0]["relay"] == "posted"
+            && rows[1]["relay"] == "posted")
+            .then_some(rows)
+    });
+    assert_eq!(reports[0]["text"], "first update");
+    assert_eq!(reports[1]["text"], "second update");
+    let posts = hub_posts(&fake, THREAD);
+    assert!(
+        posts
+            .iter()
+            .any(|p| p["content"] == "작업 세션 소식: [Cataly 답 필요] first update"),
+        "{posts:?}"
+    );
+    assert!(
+        posts
+            .iter()
+            .any(|p| p["content"] == "작업 세션 소식: second update"),
+        "{posts:?}"
+    );
+    drop(b);
+    hub.stop();
+}
+
 /// Removed step operations neither read evidence nor write the retained rollback table.
 #[test]
 fn step_operations_are_retired_without_changing_stored_receipts() {
