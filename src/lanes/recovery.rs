@@ -165,9 +165,11 @@ impl<R: Runtime> Lanes<R> {
                 let handover = self.open_requests_once().await;
                 // The archived 0.2.10 request list is a private note for the next owner wake.
                 let proactive = first && handover.is_none();
+                // Relay replies recover on their own original routes. Only work-session
+                // recovery warrants a separate home-room post after a same-version restart.
                 let report = proactive
                     && restart_notice == RestartNotice::Restart
-                    && (had_work || count > 0 || owed > 0);
+                    && (had_work || count > 0);
                 let wake = (report || proactive && restart_notice == RestartNotice::VersionChange)
                     && config.lead.as_ref().is_some_and(|lead| lead.autostart);
                 let notice = match config.hub.language {
