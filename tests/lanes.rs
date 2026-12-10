@@ -194,6 +194,13 @@ impl Bridge {
     }
 
     fn call(&mut self, method: &str, params: Value) -> Value {
+        let id = self.send(method, params);
+        self.reply(id)
+    }
+
+    /// Sends a request and leaves its answer for [`Self::reply`], as OMP runs tool calls side by
+    /// side on one connection.
+    fn send(&mut self, method: &str, params: Value) -> u64 {
         let id = self.next;
         self.next += 1;
         let mut line = json!({ "v": 1, "id": id, "method": method });
@@ -201,6 +208,11 @@ impl Bridge {
         self.writer
             .write_all(format!("{line}\n").as_bytes())
             .unwrap();
+        id
+    }
+
+    /// The answer to request `id`; answers to other requests read meanwhile are dropped.
+    fn reply(&mut self, id: u64) -> Value {
         loop {
             let mut reply = String::new();
             self.reader.read_line(&mut reply).unwrap();
@@ -4544,59 +4556,51 @@ fn in_catalys_work_threads_the_answer_to_the_request_goes_into_its_thread() {
     hub.stop();
 }
 
-/// With `work_threads = "cataly"` an answer ready while `lane.open` still makes the thread from
-/// its request waits for the whole open: while Discord makes the thread, and once it is made while
-/// the open still has its kickoff to post. Then it goes into the thread after the kickoff, not to
-/// the channel.
-#[test]
-fn in_catalys_work_threads_an_answer_ready_during_the_open_waits_for_the_kickoff() {
+/// With `work_threads = "cataly"` an answer Cataly gives while `lane.open` still runs waits for
+/// the open: nothing is posted. `making`: Discord is still making the thread; else the thread is
+/// made and its kickoff not yet out. Once the open is done the answer goes into the thread after
+/// the kickoff, not to the channel.
+fn an_answer_during_the_open_waits_for_it(making: bool) {
     let asked = 800_000_000_000_000_101u64;
-    let (fake, mut hub, work, mut b, s) = cataly_holds_a_request("", CH, asked, "start the work");
+    let (fake, mut hub, work, mut b, s) =
+        cataly_holds_a_request("answers = 'tool'\n", CH, asked, "start the work");
     let thread = asked.to_string();
-    // Discord makes the thread, but the open has no answer yet; the kickoff's answer is held too.
-    fake.hold_thread_starts(true);
+    // The thread start's answer, or the kickoff's, is held: the open is still running.
+    fake.hold_thread_starts(making);
     let kickoff_held = fake.hold_create(&thread);
-    let open = open_from(CH, asked, &work);
-    let opening = std::thread::spawn(move || lead_tool(&mut b, &s, "l1", open));
-    let made = format!("/channels/{CH}/messages/{asked}/threads");
-    fake.wait(WAIT, |f| (!f.calls("POST", &made).is_empty()).then_some(()));
-    // Meanwhile Cataly's turn ends with its answer: it is tried, and waits for the open.
-    std::fs::write(data(&hub).join("release"), "").unwrap();
-    hub.until(WAIT, || {
-        std::fs::read_to_string(hub.state().join("logs/hub.log"))
-            .unwrap_or_default()
-            .lines()
-            .any(|l| l.contains(&thread) && l.contains("still being opened"))
-            .then_some(())
-    });
+    let mut params = json!({ "call": "l1", "tool": "cataly_lead", "session": s });
+    params["input"] = open_from(CH, asked, &work);
+    let opening = b.send("bridge.tool", params);
+    let held = if making {
+        format!("/channels/{CH}/messages/{asked}/threads")
+    } else {
+        format!("/channels/{thread}/messages")
+    };
+    fake.wait(WAIT, |f| (!f.calls("POST", &held).is_empty()).then_some(()));
+    let said = "On it: the work runs in this thread.";
     let answers = |f: &FakeDiscord| {
         let mut posted = f.bot_messages(CH);
         posted.extend(f.bot_messages(&thread));
-        posted.into_iter().filter(|m| m["content"] == "ok").count()
+        posted.into_iter().filter(|m| m["content"] == said).count()
     };
-    assert_eq!(answers(&fake), 0, "posted while Discord made the thread");
-    // The thread is made and the kickoff is out, but the open has not finished: the answer still
-    // waits through a handling round (3 s apart while work is open).
-    fake.hold_thread_starts(false);
-    let posts_in_thread = format!("/channels/{thread}/messages");
-    fake.wait(WAIT, |f| {
-        (!f.calls("POST", &posts_in_thread).is_empty()).then_some(())
-    });
-    std::thread::sleep(Duration::from_secs(4));
+    // The answer op tries its first part at once: it waits for the open.
+    let answer =
+        json!({ "op": "answer", "message": format!("discord:{CH}/{asked}"), "text": said });
+    let (posted, err) = lead_tool(&mut b, &s, "a1", answer);
+    assert!(!err, "{posted}");
     assert_eq!(answers(&fake), 0, "posted before the open finished");
-    assert!(
-        fake.calls("POST", &posts_in_thread)
-            .iter()
-            .all(|c| c.body["content"] != "ok"),
-        "the answer was tried in the thread before the open finished"
-    );
+    fake.hold_thread_starts(false);
     drop(kickoff_held);
-    let (text, err) = opening.join().unwrap();
-    assert!(!err && text.contains("started"), "{text}");
+    let opened = b.reply(opening);
+    let text = opened["text"].as_str().unwrap_or_default();
+    assert!(
+        opened["error"] != true && text.contains("started"),
+        "{opened}"
+    );
     let answer = fake.wait(WAIT, |f| {
         f.bot_messages(&thread)
             .into_iter()
-            .find(|m| m["content"] == "ok")
+            .find(|m| m["content"] == said)
     });
     assert!(answer["message_reference"].is_null(), "{answer}");
     assert_eq!(answers(&fake), 1, "one answer, in the thread");
@@ -4605,7 +4609,18 @@ fn in_catalys_work_threads_an_answer_ready_during_the_open_waits_for_the_kickoff
         KICKOFF,
         "the kickoff comes first"
     );
+    std::fs::write(data(&hub).join("release"), "").unwrap();
     hub.stop();
+}
+
+#[test]
+fn in_catalys_work_threads_an_answer_while_its_thread_is_made_waits_for_the_open() {
+    an_answer_during_the_open_waits_for_it(true);
+}
+
+#[test]
+fn in_catalys_work_threads_an_answer_before_the_kickoff_waits_for_the_open() {
+    an_answer_during_the_open_waits_for_it(false);
 }
 
 /// With `work_threads = "cataly"` a work session made from a message in a thread gets a thread

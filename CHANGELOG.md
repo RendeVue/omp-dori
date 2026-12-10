@@ -135,9 +135,6 @@
   started with the variable now makes the link there by itself; `PI_CODING_AGENT_DIR` still wins,
   and a hub with neither is unchanged. The hub's own `cataly` children and a worker's
   `cataly update` get the variable too, so they resolve the same folder.
-
-### Fixes
-
 - With `[cataly] work_threads = "cataly"`, Cataly's answer to the message a work session's thread
   was started from (`work.open` with `thread_from`) goes into that thread, after the kickoff,
   instead of into the channel as the reply. The thread is Cataly's in that mode, so its answer
@@ -153,6 +150,12 @@
 
 ### Internal
 
+- New tests, with `[cataly] work_threads = "cataly"` against the fake Discord: Cataly's answer to
+  the message a work session's thread was made from goes into that thread after the kickoff; an
+  answer given while Discord still makes the thread, or before the kickoff is out, posts nothing
+  until the open is done; a thread made beside a message in another thread leaves the answer the
+  reply there. The test bridge can send a tool call and read its answer later, as OMP runs tool
+  calls side by side.
 - The hosted contract test against the latest OMP passes on OMP 19.4.10, where the `task` tool
   always runs its subagent in the background and answers with a spawn receipt: the structured
   child's result is read from the completion notice that follows. 19.1.1 and 19.4.2 still answer
