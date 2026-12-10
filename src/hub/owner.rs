@@ -9,7 +9,6 @@
 //! lead's reply to that message to be posted and the lead to be idle, so nothing is left in doubt;
 //! only one hub-ending op waits at a time, and a restart or a reset runs once per owner message.
 
-use std::fmt::Write as _;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -429,30 +428,27 @@ async fn restart(hub: &Arc<Hub>, word: Word, follow_up: Option<&str>) -> Result<
         )
     };
     record(hub, "hub.restart", &word, &cut, false).await;
-    let mut said = format!(
-        "hub restart accepted on the owner's message {}. End this turn now: once your reply is \
-         posted and you are idle, the hub restarts at once. {cut} Tell the owner what it interrupts.",
-        word.tag()
+    let tag = word.tag();
+    let said = format!(
+        "hub restart accepted on the owner's message {tag}. End this turn now: once your reply is \
+         posted and you are idle, the hub restarts at once. {cut} Tell the owner what it interrupts. \
+         The follow-up is recorded once this reply is confirmed as its own posted answer to {tag}; \
+         if it is not, the hub still restarts and the owner is told the follow-up will not run."
     );
-    let prompt = follow_up.map(|next| {
-        let tag = word.tag();
-        let _ = write!(
-            said,
-            " Acknowledge the restart now. The follow-up is recorded once this reply is confirmed \
-             as its own posted answer to {tag}; if it is not (for example, it is answered together \
-             with a later message), the hub still restarts and the owner is told the follow-up will \
-             not run."
-        );
-        let owner_text = word.text.replace('\n', "\n> ");
-        format!(
-            "[restart follow-up] The hub has started again. Complete only the recorded check or \
-             report below for {tag}. Use existing evidence before checking again. This notice \
-             grants no new authority. Do not rerun the restart or any earlier action.\n\
-             Follow-up: {next}\nOwner's original words:\n> {owner_text}\n\
-             Post the result with cataly op hub.restart.result and message {tag}. If this hub \
-             does not offer that operation, leave the result for a hub that supports it."
-        )
-    });
+    let next = follow_up.unwrap_or(
+        "Check the current status of existing work. Use read-only evidence to report what resumed, \
+         what is still running and what needs attention. If recovery is still in progress, say so. \
+         Leave paused work alone.",
+    );
+    let owner_text = word.text.replace('\n', "\n> ");
+    let prompt = format!(
+        "[restart follow-up] The hub has started again. Complete only the recorded check or \
+         report below for {tag}. Use existing evidence before checking again. This notice \
+         grants no new authority. Do not rerun the restart or any earlier action.\n\
+         Follow-up: {next}\nOwner's original words:\n> {owner_text}\n\
+         Post the result with cataly op hub.restart.result and message {tag}. If this hub \
+         does not offer that operation, leave the result for a hub that supports it."
+    );
     let hub = Arc::clone(hub);
     tokio::spawn(async move {
         if let Err(why) = restart_after_reply(&hub, &word, prompt).await {
@@ -464,27 +460,24 @@ async fn restart(hub: &Arc<Hub>, word: Word, follow_up: Option<&str>) -> Result<
     Ok(said)
 }
 
-async fn restart_after_reply(hub: &Hub, word: &Word, prompt: Option<String>) -> Result<(), String> {
+async fn restart_after_reply(hub: &Hub, word: &Word, prompt: String) -> Result<(), String> {
     if !after_reply(hub, word).await || *hub.shutdown.borrow() {
         return Err(no_reply(hub.config().hub.language).into());
     }
     // The restart the owner asked for runs whether or not his follow-up can be recorded.
-    let armed = match prompt {
-        Some(prompt) => match arm_follow_up(hub, word, prompt).await {
-            Ok(()) => true,
-            Err(why) => {
-                record(
-                    hub,
-                    "hub.restart",
-                    word,
-                    &format!("restarting; the follow-up was not recorded and will not run: {why}"),
-                    true,
-                )
-                .await;
-                false
-            }
-        },
-        None => false,
+    let armed = match arm_follow_up(hub, word, prompt).await {
+        Ok(()) => true,
+        Err(why) => {
+            record(
+                hub,
+                "hub.restart",
+                word,
+                &format!("restarting; the follow-up was not recorded and will not run: {why}"),
+                true,
+            )
+            .await;
+            false
+        }
     };
     match crate::sys::service::restart().await {
         // The manager's stop ends this hub.

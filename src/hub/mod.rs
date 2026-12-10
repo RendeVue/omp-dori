@@ -41,12 +41,14 @@ use crate::host::hosted::Hosted;
 use crate::host::lead::{Env as LeadEnv, Events, Lead};
 use crate::jobs::event::{Emit, EventKind, Severity};
 use crate::jobs::{Ctx, Files, Jobs};
+use crate::lanes::RestartNotice;
 use crate::log;
 use crate::omp::Omp;
 use crate::proto::{Stats, Status};
 use crate::store::Store;
 use crate::sys::command::KILL_GRACE;
 use crate::sys::fs::{ensure_private_dir, write_atomic};
+use crate::sys::install::Layout;
 use crate::sys::latency::Latency;
 use crate::sys::lock::{self, LockOutcome};
 use crate::sys::notify::Notifier;
@@ -540,17 +542,32 @@ async fn serve(paths: &Paths, config: Config, store: Store) -> u8 {
             return exit::FAILED;
         }
     };
-    if let Err(error) = to_lead::prepare(&store).await {
-        refuse(&format!("cataly hub: event cursor: {error}"));
-        return exit::FAILED;
-    }
-    if let Err(error) = store
+    let returning = match to_lead::prepare(&store).await {
+        Ok(returning) => returning,
+        Err(error) => {
+            refuse(&format!("cataly hub: event cursor: {error}"));
+            return exit::FAILED;
+        }
+    };
+    let release_layout = Layout::of_running().ok();
+    let restart_notice = match store
         .lead(crate::store::lead::LeadWrite::DispatchRestartFollowUps)
         .await
     {
-        refuse(&format!("cataly hub: restart follow-ups: {error}"));
-        return exit::FAILED;
-    }
+        Ok(crate::store::lead::LeadDone::Count(0)) if returning => {
+            if crate::jobs::update::version_changed(&jobs, release_layout.as_ref()).await {
+                RestartNotice::VersionChange
+            } else {
+                RestartNotice::Restart
+            }
+        }
+        // A recorded follow-up already wakes the lead and has its own original reply route.
+        Ok(_) => RestartNotice::Quiet,
+        Err(error) => {
+            refuse(&format!("cataly hub: restart follow-ups: {error}"));
+            return exit::FAILED;
+        }
+    };
     // An npm or Bun install has no installer of its own to link the bridge into OMP: the hub
     // links its package's extension before any session starts.
     if let Some(package) = crate::sys::package::Package::of_running()
@@ -606,6 +623,7 @@ async fn serve(paths: &Paths, config: Config, store: Store) -> u8 {
         &shutdown_rx,
         &links,
         &workers,
+        restart_notice,
     );
     let hub = Arc::new(Hub {
         paths: paths.clone(),
@@ -648,7 +666,7 @@ async fn serve(paths: &Paths, config: Config, store: Store) -> u8 {
         });
     }
     spawn_lead_tasks(&hub, &supervisor, &shutdown_rx);
-    spawn_release_tasks(&hub, &supervisor, &shutdown_rx);
+    spawn_release_tasks(&hub, &supervisor, &shutdown_rx, release_layout);
     streams.resume().await;
     let heartbeat = spawn_background(&supervisor, paths, omp, config_rx, &store, &shutdown_rx);
     let notifier = Arc::new(Notifier::from_env());
@@ -737,6 +755,7 @@ fn sessions(
     shutdown: &watch::Receiver<bool>,
     links: &Arc<crate::host::bridge::Links>,
     workers: &Arc<crate::worker::link::Workers>,
+    restart_notice: RestartNotice,
 ) -> Sessions {
     let agent_start = Latency::default();
     let events = hub_events(jobs);
@@ -767,7 +786,9 @@ fn sessions(
     );
     {
         let (lanes, stop) = (Arc::clone(&lanes), shutdown.clone());
-        supervisor.spawn("lanes", move || Arc::clone(&lanes).run(stop.clone()));
+        supervisor.spawn("lanes", move || {
+            Arc::clone(&lanes).run(stop.clone(), restart_notice)
+        });
     }
     #[cfg(feature = "voice")]
     let (voice, tap) = voice_task(
@@ -1120,9 +1141,13 @@ fn spawn_background(
 }
 
 /// The daily release notice.
-fn spawn_release_tasks(hub: &Arc<Hub>, supervisor: &Supervisor, shutdown: &watch::Receiver<bool>) {
+fn spawn_release_tasks(
+    hub: &Arc<Hub>,
+    supervisor: &Supervisor,
+    shutdown: &watch::Receiver<bool>,
+    layout: Option<Layout>,
+) {
     let jobs = hub.jobs.clone();
-    let layout = crate::sys::install::Layout::of_running().ok();
     let stop = shutdown.clone();
     let hub = Arc::clone(hub);
     let resumed: crate::jobs::update::ResumedView = Arc::new(move || hub.resumed());

@@ -3137,9 +3137,20 @@ fn owner_bound_ops_run_on_the_owners_word_only() {
 
 #[test]
 fn hub_restart_delivers_the_explicit_follow_up_to_its_original_request() {
+    restart_follow_up_to_origin(Some("Read the isolated Work volume and report the result"));
+}
+
+#[test]
+fn hub_restart_delivers_the_default_follow_up_to_its_original_request() {
+    restart_follow_up_to_origin(None);
+}
+
+fn restart_follow_up_to_origin(explicit: Option<&str>) {
     let (fake, mut hub, work) = discord_lane_hub();
+    let first = hub.until(WAIT, || events_of(&hub, "hub.resumed").pop());
     let volume = work.join("volume-probe.txt");
     std::fs::write(&volume, "The isolated Work volume is readable").unwrap();
+    open(&hub, "still-active", &json!({}));
     open(&hub, "parked", &json!({}));
     lane(
         &hub,
@@ -3153,26 +3164,27 @@ fn hub_restart_delivers_the_explicit_follow_up_to_its_original_request() {
     let source = 800_000_000_000_000_581;
     let source_id = source.to_string();
     let reference = format!("discord:{CH}/{source}");
-    let follow_up = "Read the isolated Work volume and report the result";
-    let status = |hub: &TestHub| {
-        let out = hub.cli(&["status", "--json"]);
-        out.status
-            .success()
-            .then(|| serde_json::from_slice::<Value>(&out.stdout).unwrap())
-    };
-    let old_start = status(&hub).unwrap()["started_ms"].clone();
+    let follow_up = explicit.unwrap_or("Check the current status of existing work");
+    let old_start = restart_hub_status(&hub).unwrap()["started_ms"].clone();
     let pid = hub.pid();
     std::fs::write(data(&hub).join("hold"), &source_id).unwrap();
     fake.say(FakeDiscord::message(
         CH,
         source,
         OWNER,
-        "Restart the hub, then check the isolated Work volume",
+        if explicit.is_some() {
+            "Restart the hub, then check the isolated Work volume"
+        } else {
+            "Restart the hub"
+        },
     ));
     hub.until(WAIT, || handed(&hub, source).then_some(()));
     let answer =
         |text: &str| json!({ "op": "hub.restart.result", "message": reference, "text": text });
-    let restart = json!({ "op": "hub.restart", "message": reference, "follow_up": follow_up });
+    let mut restart = json!({ "op": "hub.restart", "message": reference });
+    if let Some(explicit) = explicit {
+        restart["follow_up"] = explicit.into();
+    }
     let (accepted, err) = lead_tool(&mut bridge, session, "restart-follow-up", restart.clone());
     assert!(!err, "{accepted}");
     let (refused, err) = lead_tool(
@@ -3185,31 +3197,23 @@ fn hub_restart_delivers_the_explicit_follow_up_to_its_original_request() {
         err && refused.contains("no dispatched restart follow-up"),
         "{refused}"
     );
-    assert_eq!(status(&hub).unwrap()["started_ms"], old_start);
-    std::fs::write(data(&hub).join("release"), "").unwrap();
-    fake.wait(WAIT, |f| {
-        f.bot_messages(CH)
-            .into_iter()
-            .find(|m| m["message_reference"]["message_id"] == source_id && m["content"] == "ok")
-    });
+    assert_eq!(restart_hub_status(&hub).unwrap()["started_ms"], old_start);
+    release_restart_ack(&hub, &fake, &source_id);
     let again = hub.until(WAIT, || {
-        status(&hub).filter(|v| v["started_ms"] != old_start)
+        restart_hub_status(&hub).filter(|v| v["started_ms"] != old_start)
     });
     assert_eq!(again["pid"], pid, "the hub restarted in place");
     drop(bridge);
 
     let (mut bridge, resumed) = lead_bridge(&hub);
     assert_eq!(resumed["session"], *session);
-    let file = hub.json(&["chat", "status", "--json"])["session"]["session_file"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let prompt = hub.until(WAIT, || {
-        let text = std::fs::read_to_string(&file).ok()?;
-        text.lines()
-            .find(|line| line.contains(follow_up))
-            .map(str::to_string)
-    });
+    let event = restart_event_after(&hub, &first);
+    assert_eq!(event["urgent"], false, "the follow-up is the only wake");
+    let (file, transcript) = lead_received(&hub, follow_up);
+    let prompt = transcript
+        .lines()
+        .find(|line| line.contains(follow_up))
+        .unwrap();
     assert!(prompt.contains(&reference), "{prompt}");
     assert_eq!(prompt.matches(follow_up).count(), 1);
     let after = record(&hub, "parked");
@@ -3222,7 +3226,11 @@ fn hub_restart_delivers_the_explicit_follow_up_to_its_original_request() {
         "{refused}"
     );
 
-    let result = std::fs::read_to_string(volume).unwrap();
+    let result = if explicit.is_some() {
+        std::fs::read_to_string(volume).unwrap()
+    } else {
+        "The hub is back. The parked work session is still paused.".to_string()
+    };
     recover_lost_restart_result_receipt(&fake, &mut hub, bridge, session, source, answer(&result));
     let transcript = std::fs::read_to_string(file).unwrap();
     assert_eq!(transcript.matches(follow_up).count(), 1, "{transcript}");
@@ -3232,6 +3240,115 @@ fn hub_restart_delivers_the_explicit_follow_up_to_its_original_request() {
         .filter(|m| m["message_reference"]["message_id"] == source_id)
         .collect();
     assert_eq!(replies.len(), 2, "{replies:?}");
+    assert!(hub.stop().success());
+}
+
+fn restart_hub_status(hub: &TestHub) -> Option<Value> {
+    let out = hub.cli(&["status", "--json"]);
+    out.status
+        .success()
+        .then(|| serde_json::from_slice(&out.stdout).unwrap())
+}
+
+fn release_restart_ack(hub: &TestHub, fake: &FakeDiscord, source: &str) {
+    std::fs::write(data(hub).join("release"), "").unwrap();
+    fake.wait(WAIT, |f| {
+        f.bot_messages(CH)
+            .into_iter()
+            .find(|m| m["message_reference"]["message_id"] == source && m["content"] == "ok")
+    });
+}
+
+fn restart_event_after(hub: &TestHub, first: &Value) -> Value {
+    hub.until(WAIT, || {
+        events_of(hub, "hub.resumed")
+            .into_iter()
+            .find(|event| event["id"] != first["id"])
+    })
+}
+
+fn lead_received(hub: &TestHub, check: &str) -> (PathBuf, String) {
+    let file = PathBuf::from(
+        hub.json(&["chat", "status", "--json"])["session"]["session_file"]
+            .as_str()
+            .unwrap(),
+    );
+    let transcript = hub.until(WAIT, || {
+        let text = std::fs::read_to_string(&file).ok()?;
+        text.contains(check).then_some(text)
+    });
+    (file, transcript)
+}
+
+/// A service restart sends the owner the observed state and wakes the lead without a chat request.
+#[test]
+fn service_restart_reports_and_checks_existing_work_without_an_owner_message() {
+    let (fake, mut hub, _) = discord_lane_hub_with(|_| "autostart = true\n".into());
+    let first = hub.until(WAIT, || events_of(&hub, "hub.resumed").pop());
+    assert_eq!(first["urgent"], false, "{first}");
+    let (_, lead) = lead_bridge(&hub);
+    open(&hub, "recover-me", &json!({}));
+    let before = record(&hub, "recover-me");
+    assert!(hub.stop().success());
+    start(&mut hub);
+    let event = restart_event_after(&hub, &first);
+    assert_eq!(event["urgent"], true, "{event}");
+    assert_eq!(event["text"], "재시작: 작업 세션 1개 재개, 답할 메시지 0개");
+    let (_, resumed) = lead_bridge(&hub);
+    assert_eq!(resumed["session"], lead["session"]);
+    let after = record(&hub, "recover-me");
+    assert_eq!(after["session_id"], before["session_id"]);
+    assert_eq!(after["live"], true);
+    let check = "Check the current status of existing work using read-only evidence";
+    let (_, transcript) = lead_received(&hub, check);
+    assert_eq!(transcript.matches(check).count(), 1);
+    let posts = fake.wait(WAIT, |f| {
+        let posts: Vec<_> = f
+            .bot_messages(CH)
+            .into_iter()
+            .filter(|m| m["content"] == event["text"])
+            .collect();
+        (!posts.is_empty()).then_some(posts)
+    });
+    assert_eq!(posts.len(), 1, "{posts:?}");
+    assert!(hub.stop().success());
+}
+
+/// The updater's existing version announcement stays the only owner post after a version change.
+#[test]
+fn a_version_change_checks_even_idle_work_and_uses_the_existing_update_notice() {
+    let (fake, mut hub, _) = discord_lane_hub_with(|_| "autostart = true\n".into());
+    let first = hub.until(WAIT, || events_of(&hub, "hub.resumed").pop());
+    let (_, lead) = lead_bridge(&hub);
+    assert!(hub.stop().success());
+    recovery::db(&hub)
+        .execute(
+            "INSERT OR REPLACE INTO job_memory (job, subject, condition, dry, value, updated_ms) \
+             VALUES ('update', 'hub', 'version', 0, '0.2.13', 1)",
+            [],
+        )
+        .unwrap();
+    start(&mut hub);
+    let event = restart_event_after(&hub, &first);
+    assert_eq!(event["urgent"], true, "{event}");
+    assert_eq!(event["text"], "재시작: 작업 세션 0개 재개, 답할 메시지 0개");
+    let (_, resumed) = lead_bridge(&hub);
+    assert_eq!(resumed["session"], lead["session"]);
+    let check = "Check the current status of existing work using read-only evidence";
+    let (_, transcript) = lead_received(&hub, check);
+    assert_eq!(transcript.matches(check).count(), 1);
+    let update = hub.until(WAIT, || events_of(&hub, "update.done").pop());
+    fake.wait(WAIT, |f| {
+        f.bot_messages(CH)
+            .into_iter()
+            .find(|m| m["content"] == update["text"])
+    });
+    assert!(
+        !fake
+            .bot_messages(CH)
+            .iter()
+            .any(|m| m["content"] == event["text"])
+    );
     assert!(hub.stop().success());
 }
 

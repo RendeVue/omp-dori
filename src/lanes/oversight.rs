@@ -341,6 +341,7 @@ impl<R: Runtime> Lanes<R> {
     pub(crate) async fn run(
         self: Arc<Self>,
         mut stop: watch::Receiver<bool>,
+        restart_notice: super::RestartNotice,
     ) -> Result<(), String> {
         // Restarts need the OMP probe (DESIGN 3.4); wait for it as the lead does.
         let mut probed = self.env.omp.report_changes();
@@ -351,7 +352,7 @@ impl<R: Runtime> Lanes<R> {
                 _ = stop.changed() => return Ok(()),
             }
         }
-        self.recover().await;
+        self.recover(restart_notice).await;
         // A worker that connects or drops wakes the sweep: a lost lane reattaches, a queued one
         // starts (docs/design/workers.md 2.4, 2.6).
         let mut workers = crate::worker::link::registry().map(|w| w.changes());

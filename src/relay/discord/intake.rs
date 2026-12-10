@@ -358,6 +358,17 @@ enum InScope {
     No,
 }
 
+enum HistoryError {
+    Rest(RestError),
+    InvalidOrder,
+}
+
+impl From<RestError> for HistoryError {
+    fn from(error: RestError) -> Self {
+        Self::Rest(error)
+    }
+}
+
 /// Maps a REST failure at start to how intake stops.
 fn rest_stop(what: &str, e: &RestError) -> Stop {
     if e.status == Some(401) {
@@ -802,7 +813,9 @@ impl<T: Runtime> Intake<T> {
         self.shared.set(|h| h.state = "connecting".into());
         let mut events = self.lead.follow();
         loop {
-            self.round().await;
+            if let Err(stop) = self.round().await {
+                return stop;
+            }
             let tick = if self.busy().await { TICK } else { IDLE_TICK };
             // The next typing renewal is waited for itself, not found by the next tick. A renewal
             // still due after the round found no room to show in: the tick looks again.
@@ -900,14 +913,14 @@ impl<T: Runtime> Intake<T> {
     }
 
     /// The handling round: catch-up when owed, the queue, answers, questions, typing.
-    async fn round(self: &Arc<Self>) {
+    async fn round(self: &Arc<Self>) -> Result<(), Stop> {
         if self
             .store
             .read(|r| r.flag(NAME, "catch_up"))
             .await
             .unwrap_or(false)
         {
-            self.catch_up().await;
+            self.catch_up().await?;
         }
         if let Err(e) = self.drain().await {
             log::warn("Discord queue not drained", &[("error", &e)]);
@@ -920,6 +933,7 @@ impl<T: Runtime> Intake<T> {
         }
         self.sync_cards().await;
         self.typing().await;
+        Ok(())
     }
 
     /// How long until typing shows again: `None` when no turn runs or the turn is past
@@ -1066,14 +1080,14 @@ impl<T: Runtime> Intake<T> {
     }
 
     /// The catch-up read of every room in scope, one at a time (DISC-IN req. 23, 31-34, 62).
-    async fn catch_up(self: &Arc<Self>) {
+    async fn catch_up(self: &Arc<Self>) -> Result<(), Stop> {
         {
             let backoff = self
                 .catch_up_backoff
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             if backoff.1.is_some_and(|at| Instant::now() < at) {
-                return;
+                return Ok(());
             }
         }
         let result = async {
@@ -1083,7 +1097,7 @@ impl<T: Runtime> Intake<T> {
                 match self.read_room(room, pending.parent).await {
                     Ok(true) => self.scope().finish_read(room, pending.revision),
                     Ok(false) => {} // Full: keep its fence and continue with the other rooms.
-                    Err(e) if matches!(e.status, Some(403 | 404)) => {
+                    Err(HistoryError::Rest(e)) if matches!(e.status, Some(403 | 404)) => {
                         // An unreadable room leaves scope; it no longer owes a history read.
                         if pending.parent.is_some() {
                             self.scope().threads.remove(&room);
@@ -1095,7 +1109,7 @@ impl<T: Runtime> Intake<T> {
                     Err(e) => return Err(e),
                 }
             }
-            Ok::<bool, RestError>(self.flag(false).await)
+            Ok::<bool, HistoryError>(self.flag(false).await)
         }
         .await;
         match result {
@@ -1114,15 +1128,22 @@ impl<T: Runtime> Intake<T> {
                 }
                 self.shared.set(|h| h.caught_up = true);
             }
-            Err(e) if e.status == Some(401) => {
+            Err(HistoryError::InvalidOrder) => {
+                return Err(Stop::Fatal(
+                    "catch-up read: a history page was not strictly older than the previous one"
+                        .into(),
+                ));
+            }
+            Err(HistoryError::Rest(e)) if e.status == Some(401) => {
                 self.shared.set(|h| {
                     h.last_error = Some(format!("catch-up read: the token was refused ({e})"));
                 });
                 self.shared.kick.notify_one();
             }
             Ok(false) => self.retry_catch_up("catch-up remains owed"),
-            Err(e) => self.retry_catch_up(&e.to_string()),
+            Err(HistoryError::Rest(e)) => self.retry_catch_up(&e.to_string()),
         }
+        Ok(())
     }
 
     fn retry_catch_up(&self, error: &str) {
@@ -1146,7 +1167,7 @@ impl<T: Runtime> Intake<T> {
         &self,
         room: Snowflake,
         parent: Option<Snowflake>,
-    ) -> Result<bool, RestError> {
+    ) -> Result<bool, HistoryError> {
         let positions = self
             .store
             .read(|r| r.positions(NAME))
@@ -1180,12 +1201,7 @@ impl<T: Runtime> Intake<T> {
                     continue;
                 };
                 if before.is_some_and(|b| id >= b) || oldest.is_some_and(|o| id >= o) {
-                    return Err(RestError {
-                        status: None,
-                        code: None,
-                        why: "a history page was not strictly older than the previous one".into(),
-                        uncertain: false,
-                    });
+                    return Err(HistoryError::InvalidOrder);
                 }
                 oldest = Some(id);
                 if id.seq() <= pos.position {
