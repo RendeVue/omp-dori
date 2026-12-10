@@ -316,7 +316,7 @@ mod tests {
     /// A known value is masked in posts and in the stored conversation, after every other rule.
     #[test]
     fn masks_known_values_after_the_other_rules() {
-        learn("test-secrets", vec!["Kx9-velvet-77".into()]);
+        learn("Kx9-velvet-77");
         let shown = mask("a Kx9-velvet-77 b");
         assert!(
             !shown.contains("velvet") && shown.contains("a [masked] b"),

@@ -1,33 +1,34 @@
 //! The exact secret values the hub holds, kept in memory only and masked wherever they appear.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::sync::{PoisonError, RwLock};
 
-/// What each source (the environment, a relay token) gave, by source.
-static KNOWN: RwLock<BTreeMap<String, Vec<String>>> = RwLock::new(BTreeMap::new());
+/// Every value learned since the hub started, each once. A value stays when its source gives
+/// another (a new token in its file), so text that still quotes the old one is masked too.
+static KNOWN: RwLock<Vec<String>> = RwLock::new(Vec::new());
 
-/// Keeps `values` as what `source` holds: those of 8 characters or more without a blank, as
-/// shorter ones are ordinary words too. A source that gives none keeps what it gave before.
-pub(crate) fn learn(source: &str, values: Vec<String>) {
-    let values: Vec<String> = values
-        .into_iter()
-        .filter(|v| v.chars().count() >= 8 && !v.chars().any(char::is_whitespace))
-        .collect();
-    if !values.is_empty() {
-        let known = &mut KNOWN.write().unwrap_or_else(PoisonError::into_inner);
-        known.insert(source.to_string(), values);
+/// Keeps `value` for masking when it has 8 characters or more and no blank, as shorter ones are
+/// ordinary words too.
+pub(crate) fn learn(value: &str) {
+    if value.chars().count() < 8 || value.chars().any(char::is_whitespace) {
+        return;
+    }
+    let mut known = KNOWN.write().unwrap_or_else(PoisonError::into_inner);
+    if !known.iter().any(|k| k == value) {
+        known.push(value.to_string());
     }
 }
 
-/// Learns the values of the hub's environment variables whose name says they are secret.
-pub(crate) fn learn_env() {
-    let values = std::env::vars_os()
-        .filter_map(|(name, value)| {
-            secret_name(name.to_str()?).then(|| value.into_string().ok())?
-        })
-        .collect();
-    learn("environment", values);
+/// Learns the values of `vars`, the hub's environment, whose name says they are secret.
+pub(crate) fn learn_env(vars: impl Iterator<Item = (OsString, OsString)>) {
+    for (name, value) in vars {
+        if let (Some(name), Some(value)) = (name.to_str(), value.to_str())
+            && secret_name(name)
+        {
+            learn(value);
+        }
+    }
 }
 
 /// Whether a variable's name ends like a secret's, in any case.
@@ -43,14 +44,14 @@ fn secret_name(name: &str) -> bool {
 pub(crate) fn mask_known(text: &str) -> Cow<'_, str> {
     let known = KNOWN.read().unwrap_or_else(PoisonError::into_inner);
     let mut spans: Vec<(usize, usize)> = known
-        .values()
-        .flatten()
+        .iter()
         .filter(|v| v.len() <= text.len())
         .flat_map(|v| {
             text.match_indices(v.as_str())
                 .map(|(at, v)| (at, at + v.len()))
         })
         .collect();
+    drop(known);
     if spans.is_empty() {
         return Cow::Borrowed(text);
     }
@@ -80,12 +81,30 @@ mod tests {
         for name in ["KEY_FILE", "TOKEN_LIMIT", "PATH", "MONKEY"] {
             assert!(!secret_name(name), "{name}");
         }
-        learn(
-            "test-a",
-            vec!["kept-a1-value".into(), "short".into(), "two words".into()],
+        let vars = [
+            ("SERVICE_API_KEY", "kept-a1-value"),
+            ("BUILD_ROOT", "plain-a1-path"),
+            ("GH_PAT", "short"),
+            ("PGPASSWORD", "two words"),
+        ];
+        learn_env(
+            vars.into_iter()
+                .map(|(name, value)| (OsString::from(name), OsString::from(value))),
         );
-        learn("test-a", vec!["short".into()]);
-        let shown = mask_known("kept-a1-value short two words");
-        assert!(shown.starts_with("[masked] short two"), "{shown}");
+        let shown = mask_known("kept-a1-value plain-a1-path short two words");
+        assert_eq!(shown, "[masked] plain-a1-path short two words");
+    }
+
+    /// A value stays masked when its source gives another later (a token changed in its file),
+    /// and is kept once however often it is learned.
+    #[test]
+    fn keeps_each_value_once_for_the_life_of_the_hub() {
+        learn("kept-b1-value");
+        learn("kept-b2-value");
+        learn("kept-b1-value");
+        let shown = mask_known("kept-b1-value kept-b2-value");
+        assert_eq!(shown, "[masked] [masked]");
+        let known = KNOWN.read().unwrap();
+        assert_eq!(known.iter().filter(|v| *v == "kept-b1-value").count(), 1);
     }
 }

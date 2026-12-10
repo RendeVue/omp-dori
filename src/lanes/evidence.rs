@@ -258,10 +258,7 @@ mod tests {
     /// A known value is masked in what the thread shows, after the link cleaner cut its query.
     #[test]
     fn thread_text_masks_known_values_after_cleaning() {
-        crate::sys::secrets::learn(
-            "test-evidence",
-            vec!["https://hooks.example.test/T0/B0".into()],
-        );
+        crate::sys::secrets::learn("https://hooks.example.test/T0/B0");
         let text = "hook https://hooks.example.test/T0/B0?access_token=qq77 sent";
         for shown in [thread_text(text), thread_lines(text)] {
             assert!(

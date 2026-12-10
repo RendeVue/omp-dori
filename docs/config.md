@@ -99,8 +99,9 @@ Every `token_file` / `key_file` value must be an absolute path. A token file tha
 owned by someone else or readable by others is refused, and the error names only the path.
 
 The hub also masks, wherever they appear as written, the secrets it holds: these tokens and the
-voice key once accepted, and its environment variables whose name ends like a secret's (`…_KEY`,
-`…TOKEN`, `…SECRET`, `…PASSWORD`, …). Values under 8 characters or with a blank are left out.
+voice key once read, and the environment variables it started with whose name ends like a secret's
+(`…_KEY`, `…TOKEN`, `…SECRET`, `…PASSWORD`, …). Values under 8 characters or with a blank are
+left out. A token replaced in its file stays masked until the hub restarts.
 
 ## Checking, writing and applying the file
 

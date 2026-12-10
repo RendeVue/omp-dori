@@ -220,7 +220,7 @@ impl Ctx {
             return Ok(Arc::clone(rest));
         }
         let rest = Arc::new(Rest::new(base, &token, config.discord.guild)?);
-        crate::sys::secrets::learn("discord-token", vec![token]);
+        crate::sys::secrets::learn(&token);
         *cached = Some((key, Arc::clone(&rest)));
         Ok(rest)
     }
@@ -500,7 +500,6 @@ impl Jobs {
                 let digest = crate::config::file_digest(&ctx.config_file);
                 let jobs = config.jobs.len();
                 log::set_level(config.hub.log_level);
-                crate::sys::secrets::learn_env();
                 ctx.config_applied_ms
                     .store(now_ms(), std::sync::atomic::Ordering::Release);
                 ctx.config_tx.send_replace(Arc::new(config));
@@ -967,5 +966,20 @@ pub(crate) mod tests {
             assert_eq!(listed.len(), 1);
             assert_eq!(listed[0].lane.as_deref(), lane, "since {since}");
         }
+    }
+
+    /// The Discord token is masked once read, and the earlier one stays masked after it changes.
+    #[tokio::test]
+    async fn a_discord_token_read_stays_masked() {
+        let (ctx, _stop, dir) = ctx_with("", "jobs-token");
+        let secrets = dir.join("secrets");
+        crate::sys::fs::ensure_private_dir(&secrets).unwrap();
+        for token in ["Dq3-amber-token-55", "Dq3-amber-token-66"] {
+            let text = format!("{token}\n");
+            crate::sys::fs::write_atomic(&secrets.join("discord-token"), text.as_bytes()).unwrap();
+            ctx.discord(&ctx.config()).unwrap();
+        }
+        let shown = crate::sys::secrets::mask_known("Dq3-amber-token-55 Dq3-amber-token-66");
+        assert_eq!(shown, "[masked] [masked]");
     }
 }
