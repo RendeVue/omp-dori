@@ -318,7 +318,7 @@ params! {
     /// Include closed, retired and inactive ones.
     ALL: "all", Type::Flag, "include closed and inactive ones", [Lead], false;
     /// A message's idempotency key.
-    ID: "id", Type::Text, "work.send: a stable message ID; answer: only the occurrence ID a timer.fired event names for that message (each occurrence's follow-up posts once)", [Lead], false;
+    ID: "id", Type::Text, "work.send: a stable message ID; answer: only the occurrence ID a timer.fired event names for that message (each occurrence's follow-up posts once); phone.cancel: the escalation", [Lead], false;
     WORKFLOW: "workflow", Type::Choice(crate::host::Workflow::NAMES), "work.open or work.send: one managed Superkit workflow for authorized work; omit for ordinary messages", [Lead], false;
     /// An inbox entry's number.
     INDEX: "index", Type::Int, "inbox.confirm: the entry's number as op inbox lists it", [Lead], false;
@@ -459,13 +459,11 @@ params! {
     CALL_FOR: "call_for", Type::Texts, "phone.setup: the owner's own lines for when to call", [Lead], false;
     /// When never to call.
     SKIP_FOR: "skip_for", Type::Texts, "phone.setup: the owner's own lines for what never makes a call", [Lead], false;
-    /// Phone on or off.
-    ENABLED: "enabled", Type::Flag, "phone.setup: turn phone calls on or off", [Lead], false;
     INBOUND: "inbound", Type::Flag, "phone.setup: 한국AI통신 only: keep the number's line and answer the owner's calls to Cataly", [Lead], false;
     /// A saved reset.
     RESET: "reset", Type::Text, "omp.reset: the saved reset to spend, <provider>/<credential id> as listed", [Lead], false;
-    /// The explicit requested setting for Superkit.
-    ENABLED: "enabled", Type::Flag, "superkit.set: true to load managed Superkit, false to omit it from future Cataly-hosted OMP starts", [Lead], false;
+    /// An explicit on/off setting.
+    ENABLED: "enabled", Type::Flag, "phone.setup: turn phone calls on or off; superkit.set: load or omit managed Superkit on future Cataly-hosted OMP starts", [Lead], false;
 }
 
 /// The `parameters` object of one tool's schema.

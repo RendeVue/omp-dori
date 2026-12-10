@@ -524,27 +524,7 @@ async fn live(
             .unwrap()
             .to_string(),
     );
-    let reader_seen = Arc::clone(&seen);
-    tokio::spawn(async move {
-        while let Some(Ok(Message::Text(t))) = rx.next().await {
-            let v: Value = serde_json::from_str(t.as_str()).unwrap();
-            let kind = v["type"].as_str().unwrap_or_default().to_string();
-            if kind == "session.commentary.append" {
-                let content = v["content"].as_str().unwrap_or_default().to_string();
-                reader_seen.lock().unwrap().commentary.push(content);
-            }
-            if kind == "session.instructions.append" {
-                reader_seen
-                    .lock()
-                    .unwrap()
-                    .model_instructions
-                    .push(v["content"].as_str().unwrap().to_string());
-            }
-            if kind != "session.input_audio.append" {
-                reader_seen.lock().unwrap().model_events.push(kind);
-            }
-        }
-    });
+    tokio::spawn(record_model_events(rx, Arc::clone(&seen)));
     let send = |v: Value| Message::text(v.to_string());
     tx.send(send(
         json!({"type": "session.started", "session": {"id": "s1"}}),
@@ -618,10 +598,32 @@ async fn live(
     let _ = tokio::time::timeout(Duration::from_secs(60), std::future::pending::<()>()).await;
 }
 
+async fn record_model_events(
+    mut rx: futures_util::stream::SplitStream<WebSocketStream<TcpStream>>,
+    seen: Shared,
+) {
+    while let Some(Ok(Message::Text(t))) = rx.next().await {
+        let v: Value = serde_json::from_str(t.as_str()).unwrap();
+        let kind = v["type"].as_str().unwrap_or_default().to_string();
+        let mut seen = seen.lock().unwrap();
+        if kind == "session.commentary.append" {
+            seen.commentary
+                .push(v["content"].as_str().unwrap_or_default().to_string());
+        }
+        if kind == "session.instructions.append" {
+            seen.model_instructions
+                .push(v["content"].as_str().unwrap().to_string());
+        }
+        if kind != "session.input_audio.append" {
+            seen.model_events.push(kind);
+        }
+    }
+}
+
 struct Run {
     outcome: call::Outcome,
     seen: Shared,
-    _dir: crate::sys::fs::tests::Scratch,
+    dir: crate::sys::fs::tests::Scratch,
 }
 
 async fn place(script: Vec<Step>, idle: Duration, cancel_after: Option<Duration>) -> Run {
@@ -636,6 +638,32 @@ async fn place(script: Vec<Step>, idle: Duration, cancel_after: Option<Duration>
     .await
 }
 
+async fn carrier_line(
+    carrier: Carrier,
+    seen: Shared,
+    hang: watch::Sender<bool>,
+) -> (Line, &'static str, &'static str, u16) {
+    if carrier == Carrier::Twilio {
+        let base = twilio(seen, hang).await;
+        let creds = twilio::Credentials::new(ACCOUNT, Some(TOKEN), None).unwrap();
+        (
+            Line::Twilio(twilio::Twilio::new(base, creds)),
+            "+15555550100",
+            "+15555550111",
+            0,
+        )
+    } else {
+        let (base, port) = koreaaitel_api(seen, hang).await;
+        let creds = koreaaitel::Credentials::new(KAT_ACCOUNT, KAT_KEY).unwrap();
+        (
+            Line::KoreaAiTel(koreaaitel::KoreaAiTel::new(base, creds)),
+            "+821000000100",
+            "+827000000111",
+            port,
+        )
+    }
+}
+
 async fn place_with(
     carrier: Carrier,
     kat: Kat,
@@ -647,25 +675,7 @@ async fn place_with(
     let dir = crate::sys::fs::tests::scratch("phone-call");
     let seen: Shared = Arc::default();
     let (hang, _) = watch::channel(false);
-    let mut media_port = 0;
-    let (line, to, from) = if carrier == Carrier::Twilio {
-        let base = twilio(Arc::clone(&seen), hang.clone()).await;
-        let creds = twilio::Credentials::new(ACCOUNT, Some(TOKEN), None).unwrap();
-        (
-            Line::Twilio(twilio::Twilio::new(base, creds)),
-            "+15555550100",
-            "+15555550111",
-        )
-    } else {
-        let (base, port) = koreaaitel_api(Arc::clone(&seen), hang.clone()).await;
-        media_port = port;
-        let creds = koreaaitel::Credentials::new(KAT_ACCOUNT, KAT_KEY).unwrap();
-        (
-            Line::KoreaAiTel(koreaaitel::KoreaAiTel::new(base, creds)),
-            "+821000000100",
-            "+827000000111",
-        )
-    };
+    let (line, to, from, media_port) = carrier_line(carrier, Arc::clone(&seen), hang.clone()).await;
     let api_base = openai(Arc::clone(&seen), script, hang).await;
     let key = "sk-test".to_string();
     let plan = Plan {
@@ -743,11 +753,7 @@ async fn place_with(
         );
         drop(agent);
     }
-    Run {
-        outcome,
-        seen,
-        _dir: dir,
-    }
+    Run { outcome, seen, dir }
 }
 
 fn file(run: &Run, key: &str) -> String {
@@ -1010,7 +1016,7 @@ async fn incoming_media_takes_an_unverified_message_without_private_context_or_h
         v.get("transcript").is_none() && v.get("files").is_none(),
         "{v:#}"
     );
-    assert_eq!(std::fs::read_dir(&run._dir).unwrap().count(), 0);
+    assert_eq!(std::fs::read_dir(&run.dir).unwrap().count(), 0);
     let seen = run.seen.lock().unwrap();
     assert_eq!(seen.creates, 0, "an incoming call places no call");
     assert_eq!(

@@ -206,7 +206,7 @@ mod tests {
     #[test]
     fn superkit_upgrade_does_not_turn_legacy_owed_words_into_proof() {
         use crate::host::inbox::LEAD;
-        use crate::store::{Reads, lead::SuperkitSource};
+        use crate::store::Reads;
 
         let dir = scratch("schema-superkit-owner");
         let mut conn = Connection::open(dir.join("s.db")).unwrap();
@@ -236,16 +236,14 @@ mod tests {
         conn.execute(insert, ["rollback"]).unwrap();
         let reads = Reads(conn);
         for message in ["original", "rollback"] {
-            let source = SuperkitSource {
-                relay: "slack".into(),
-                room: "room".into(),
-                message: message.into(),
-            };
             assert_eq!(
                 reads.owner_word("slack", "room", message, LEAD).unwrap(),
                 Some(("Turn off Superkit for Cataly".into(), 123))
             );
-            assert_eq!(reads.superkit_word(&source).unwrap(), None);
+            assert_eq!(
+                reads.original_owner_word("slack", "room", message).unwrap(),
+                None
+            );
         }
     }
 

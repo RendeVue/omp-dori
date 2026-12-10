@@ -394,7 +394,7 @@ fn normalized_number(number: &str) -> String {
         .collect()
 }
 
-const OTHER_APPROVAL: &str = "Ask the owner to write `APPROVE PHONE <number>: <exact purpose>` on one line in trusted chat, \
+const OTHER_APPROVAL: &str = "Ask the owner to write `APPROVE PHONE <number>: <exact purpose>` as plain text on one line in trusted chat, \
      then cite that message and pass the same number and purpose.";
 
 fn approves_call(text: &str, number: &str, purpose: &str) -> bool {
@@ -422,7 +422,7 @@ async fn call_other(
     if p::MESSAGE.text(input).is_none() {
         return Err(OTHER_APPROVAL.into());
     }
-    let word = super::owner::word(&hub.store, input).await?;
+    let word = super::owner::original_word(&hub.store, input).await?;
     let number = normalized_number(number);
     let purpose = p::QUESTION.need(input, 2000, false)?;
     check_callee(settings, &number, purpose)?;

@@ -1459,20 +1459,22 @@ impl Reads {
             .optional()
     }
 
-    /// Unlike other owner-bound operations, a Superkit citation requires explicit proof of an
-    /// original, platform-authenticated owner message. Legacy owed replies never carry it.
-    pub(crate) fn superkit_word(
+    /// An original, platform-authenticated owner message eligible to authorize a control.
+    /// Legacy owed replies and messages containing examples never carry this proof.
+    pub(crate) fn original_owner_word(
         &self,
-        source: &SuperkitSource,
-    ) -> rusqlite::Result<Option<(String, i64)>> {
+        relay: &str,
+        room: &str,
+        message: &str,
+    ) -> rusqlite::Result<Option<(String, i64, i64)>> {
         self.0
             .query_row(
-                "SELECT COALESCE(o.superkit_text, o.text), o.original_owner_sent_ms \
+                "SELECT COALESCE(o.superkit_text, o.text), o.original_owner_sent_ms, o.admitted_ms \
                  FROM handoffs h JOIN owed_replies o USING (relay, room, message) \
                  WHERE h.relay = ?1 AND h.room = ?2 AND h.message = ?3 AND h.target = ?4 \
                  AND h.state IN ('handed', 'delivered') AND o.original_owner_sent_ms IS NOT NULL",
-                params![source.relay, source.room, source.message, inbox::LEAD],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                params![relay, room, message, inbox::LEAD],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()
     }

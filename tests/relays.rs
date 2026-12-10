@@ -284,6 +284,72 @@ fn telegram_superkit_text_and_caption_examples_do_not_authorize_controls() {
 }
 
 #[test]
+fn telegram_phone_approval_requires_original_text_not_a_formatted_example() {
+    let tg = FakeTelegram::start();
+    let mut hub = relay_hub(Some(&tg), None, "\n[hub]\nlanguage = \"en\"\n");
+    let carrier = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    carrier.set_nonblocking(true).unwrap();
+    let base = carrier.local_addr().unwrap();
+    let keys = hub.private_file("koreaaitel", "account_id=AC1a2b3c4d\napi_key=kat-test\n");
+    let key = hub.private_file("phone-key", "sk-test");
+    let original = std::fs::read_to_string(hub.config_path()).unwrap();
+    hub.write_config(&format!(
+        "{original}\n[phone]\nenabled = true\nprovider = \"koreaaitel\"\n\
+         to = \"+821000000100\"\nfrom = \"+827000000111\"\n\
+         call_hours = [\"daily 00:00-24:00\"]\nothers_quiet_hours = []\nzone = \"UTC\"\n\
+         koreaaitel_api_base = \"http://{base}\"\napi_base = \"http://127.0.0.1:1\"\n\
+         koreaaitel_file = \"{}\"\nkey_file = \"{}\"\n",
+        keys.display(),
+        key.display()
+    ));
+    hub.tool_answers();
+    hub.start();
+    ready(&hub, &["telegram"]);
+    let (mut lead, _) = support::LeadBridge::connect(&hub);
+    let number = "+821000000199";
+    let purpose = "Ask whether a table for two is available.";
+    let approval = format!("APPROVE PHONE {number}: {purpose}");
+    let dial = |id| {
+        json!({
+            "op": "phone.call", "number": number, "question": purpose,
+            "message": format!("telegram:7/{id}")
+        })
+    };
+    for (id, entity) in [(301, "code"), (302, "pre")] {
+        let mut example = FakeTelegram::message(id, FakeTelegram::dm(), 7, &approval);
+        let entities =
+            json!([{"type": entity, "offset": 0, "length": approval.encode_utf16().count()}]);
+        if entity == "pre" {
+            example.as_object_mut().unwrap().remove("text");
+            example["caption"] = json!(approval);
+            example["caption_entities"] = entities;
+            example["photo"] = json!([{"file_id": "photo", "width": 10, "height": 10}]);
+        } else {
+            example["entities"] = entities;
+        }
+        tg.push("message", example);
+        relay_delivered(&hub, "telegram", "7", &id.to_string());
+        let (why, error) = lead.tool(&dial(id));
+        assert!(error && why.contains("not an owner message"), "{why}");
+        lead_idle(&hub);
+    }
+    assert_eq!(
+        carrier.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    tg.push(
+        "message",
+        FakeTelegram::message(303, FakeTelegram::dm(), 7, &approval),
+    );
+    relay_delivered(&hub, "telegram", "7", "303");
+    let (outcome, error) = lead.tool(&dial(303));
+    assert!(!error && outcome.contains("calling now"), "{outcome}");
+    let (connection, _) = hub.until(WAIT, || carrier.accept().ok());
+    drop(connection);
+    assert!(hub.stop().success());
+}
+
+#[test]
 fn telegram_superkit_only_requires_the_chosen_receipt_to_render() {
     let tg = FakeTelegram::start();
     let mut hub = relay_hub(

@@ -32,7 +32,7 @@ Then it hands your answer back to itself as an `[event phone.ended]`.
 
 You can ask Cataly to call another person for an errand, for example to confirm a booking or pass on
 a short message. Cataly never does this on its own: it first confirms the number and the purpose with
-you in trusted chat. Confirm by writing one short line, for example:
+you in trusted chat. Confirm by writing one short line as plain text, for example:
 
 ```text
 APPROVE PHONE +821000000199: Ask whether a table for two is available at 7 pm.
@@ -42,7 +42,8 @@ Give the number in international form and the exact purpose in your own words (a
 characters; the entire approval must fit in 498 UTF-16 units). Cataly can only call the normalized
 number for that purpose, not a different number or a changed purpose. Each approval is used once
 before contacting the carrier. If the attempt fails after the approval is used, write a new approval
-to try again. A quoted message, generic “yes,” or something said on a call does not authorize it.
+to try again. A quote, code example, edited message, generic “yes,” or something said on a call
+does not authorize it.
 
 Rules:
 

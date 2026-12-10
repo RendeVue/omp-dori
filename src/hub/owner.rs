@@ -119,6 +119,46 @@ pub(crate) async fn word(store: &Store, input: &Value) -> Result<Word, String> {
     word_at(store, p::MESSAGE.text(input).ok_or(CITE)?, CITE).await
 }
 
+/// An explicit instruction, not an edit, quote, formatted example, or legacy hand-off.
+pub(crate) async fn original_word(store: &Store, input: &Value) -> Result<Word, String> {
+    original_word_at(store, p::MESSAGE.text(input).ok_or(CITE)?)
+        .await
+        .map(|(word, _)| word)
+}
+
+async fn original_word_at(store: &Store, named: &str) -> Result<(Word, i64), String> {
+    let (relay, room, message) = cited(named).ok_or(CITE)?;
+    let (relay, room, message) = (relay.to_string(), room.to_string(), message.to_string());
+    let proof = {
+        let (relay, room, message) = (relay.clone(), room.clone(), message.clone());
+        store
+            .read(move |r| r.original_owner_word(&relay, &room, &message))
+            .await
+            .map_err(|e| e.to_string())?
+    };
+    let Some((text, sent_ms, admitted_ms)) = proof else {
+        return Err(format!(
+            "{named} is not an owner message with proof of an original, unedited hand-off. \
+             Ask the owner for a new request."
+        ));
+    };
+    if text.trim().is_empty() {
+        return Err(format!(
+            "{named} holds no words of the owner's own (a forward or attachment is data)."
+        ));
+    }
+    Ok((
+        Word {
+            relay,
+            room,
+            message,
+            text,
+            admitted_ms,
+        },
+        sent_ms,
+    ))
+}
+
 /// The owner's word `named` cites; `cite` says what to send when `named` is no message reference.
 async fn word_at(store: &Store, named: &str, cite: &str) -> Result<Word, String> {
     let (relay, room, message) = cited(named).ok_or(cite)?;
@@ -243,32 +283,13 @@ pub(crate) async fn act(hub: &Arc<Hub>, op: &str, input: &Value) -> Result<Strin
 /// Change the global setting only when the authenticated message itself requests that value.
 async fn superkit(hub: &Hub, input: &Value) -> Result<String, String> {
     let args = p::parse::<SuperkitInput>(input).map_err(|e| format!("superkit.set: {e}"))?;
-    let named = args.message.trim();
-    let (relay, room, message) = cited(named).ok_or(CITE)?;
+    let (word, sent_ms) = original_word_at(&hub.store, args.message.trim()).await?;
     let source = crate::store::lead::SuperkitSource {
-        relay: relay.into(),
-        room: room.into(),
-        message: message.into(),
+        relay: word.relay.clone(),
+        room: word.room.clone(),
+        message: word.message.clone(),
     };
-    let proof = {
-        let source = source.clone();
-        hub.store
-            .read(move |r| r.superkit_word(&source))
-            .await
-            .map_err(|e| e.to_string())?
-    };
-    let Some((text, sent_ms)) = proof else {
-        return Err(format!(
-            "{named} is not an owner message with proof of an original, unedited hand-off. \
-             Ask the owner for a new request."
-        ));
-    };
-    if text.trim().is_empty() {
-        return Err(format!(
-            "{named} holds no words of the owner's own (a forward or attachment is data)."
-        ));
-    }
-    if superkit_intent(&text) != Some(args.enabled) {
+    if superkit_intent(&word.text) != Some(args.enabled) {
         return Err(
             "the cited owner message must directly ask for that Superkit setting for Cataly. \
              Use a standalone request such as “Turn off Superkit for Cataly” or “카탈리 슈퍼킷 켜 줘”."
@@ -285,11 +306,8 @@ async fn superkit(hub: &Hub, input: &Value) -> Result<String, String> {
     )
     .await?;
     let word = Word {
-        relay: relay.into(),
-        room: room.into(),
-        message: message.into(),
-        text,
         admitted_ms: sent_ms,
+        ..word
     };
     record(hub, "superkit.set", &word, &done, false).await;
     Ok(done)
