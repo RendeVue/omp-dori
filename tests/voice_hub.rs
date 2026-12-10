@@ -108,7 +108,7 @@ impl Call {
         let discord = FakeDiscord::start();
         discord.channel(CH, 0, None);
         discord.set_voice(
-            &voice.endpoint,
+            &format!("{}/{VOICE_CH}", voice.endpoint),
             json!({"id": GUILD, "channels": [{"id": VOICE_CH, "type": 2}, {"id": CH, "type": 0}],
             "voice_states": if owner_in {
                 vec![json!({"user_id": OWNER, "channel_id": VOICE_CH, "session_id": "o1"})]
@@ -141,6 +141,7 @@ impl Call {
         };
         if owner_in {
             call.hub.until(WAIT, || call.voice.ready().then_some(()));
+            assert_eq!(call.voice.request_uri(), format!("/{VOICE_CH}?v=8"));
         } else {
             call.hub.until(WAIT, || {
                 let s = call.status();

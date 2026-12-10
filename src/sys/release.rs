@@ -41,6 +41,8 @@ pub(crate) const SIGNATURE: &str = "SHA256SUMS.sig";
 /// The ed25519 public key releases are signed with, compiled in by the release workflow
 /// (`CATALY_RELEASE_KEY`, 64 hex digits). A build without one reads the variable at run time.
 const RELEASE_KEY: Option<&str> = option_env!("CATALY_RELEASE_KEY");
+/// The variable a build without a compiled-in key reads the key from.
+pub(crate) const RELEASE_KEY_ENV: &str = "CATALY_RELEASE_KEY";
 
 /// Whether this binary is a published release: the release workflow compiles the release key in,
 /// a local or development build has none. Workers are updated only to a published hub's own tag.
@@ -318,7 +320,7 @@ impl Sums {
 pub(crate) fn release_key() -> Result<[u8; 32], String> {
     let text = match RELEASE_KEY {
         Some(k) => k.to_string(),
-        None => std::env::var("CATALY_RELEASE_KEY").map_err(|_| {
+        None => std::env::var(RELEASE_KEY_ENV).map_err(|_| {
             "this build has no release key compiled in; set CATALY_RELEASE_KEY to the public key \
              (64 hex digits) the assets were signed with"
                 .to_string()

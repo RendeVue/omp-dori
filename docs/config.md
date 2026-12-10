@@ -874,7 +874,10 @@ ignore = ["bridge"]
 
 Each newer stable release is announced once, never one you rolled back from. The notice only
 tells you; say "update" to Cataly, or run `cataly update`, and it installs (it restarts a running
-hub on the new version; see the README).
+hub on the new version; see the README). A build without a compiled-in release key checks the
+release's signature with the public key in `CATALY_RELEASE_KEY` (64 hex digits). An update you ask
+Cataly for gets the hub's own value, so set it where the hub runs (for a service, in
+`secrets/service.env`).
 After the hub first runs a different version than its previous run, it says once that it was
 updated (or rolled back) and which sessions it resumed; an ordinary restart says nothing. Both go
 out like any job post (no mentions) and are not sent to Cataly as work. Without `destinations`

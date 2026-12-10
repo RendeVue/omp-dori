@@ -2427,6 +2427,36 @@ fn gateway_faults_resume_and_catch_up() {
     assert!(hub.stop().success());
 }
 
+/// DISC-IN req. 31 and 34: an invalid history page stops intake rather than being retried.
+#[test]
+fn discord_stops_on_an_invalid_history_order() {
+    let fake = FakeDiscord::start();
+    let mut hub = relay_hub(&fake, &[], "");
+    let baseline = 800_000_000_000_000_780;
+    fake.put(FakeDiscord::message(CH, baseline, OTHER, "baseline"));
+    hub.start();
+    ready(&hub);
+    let message = FakeDiscord::message(CH, baseline + 1, OWNER, "queued history");
+    fake.put(message.clone());
+    fake.put(message);
+    fake.gw(Gw::Op7);
+    let stopped = hub.until(Duration::from_secs(13), || {
+        let status = status(&hub);
+        (status["health"]["state"] == "stopped").then_some(status)
+    });
+    assert!(
+        stopped
+            .to_string()
+            .contains("history page was not strictly older")
+    );
+    assert!(
+        requests(&hub)
+            .iter()
+            .all(|text| !text.contains("queued history"))
+    );
+    assert!(hub.stop().success());
+}
+
 /// DISC-IN req. 29: live ignored messages cannot move the cursor past an owner message the
 /// catch-up read has not returned yet, after either a fresh READY or a hub restart.
 #[test]
