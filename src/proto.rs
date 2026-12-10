@@ -241,6 +241,14 @@ pub(crate) struct StatusParams {
     pub(crate) revision: Option<String>,
 }
 
+/// One active subagent in OMP's work-session roster.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct WorkSubagent {
+    pub(crate) id: String,
+    pub(crate) agent: String,
+    pub(crate) status: String,
+}
+
 /// `status workers` reply.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct WorkerList {
