@@ -156,6 +156,71 @@ fn the_same_review_buttons_work_only_for_the_owner_after_restart() {
     assert!(hub.stop().success());
 }
 
+fn close(hub: &TestHub, key: &str) -> Result<Value, String> {
+    hub.call("lane", json!({ "op": "close", "key": key }))
+}
+
+fn lane_status(hub: &TestHub, key: &str) -> Value {
+    hub.call("lane", json!({ "op": "status", "key": key }))
+        .unwrap()[0]
+        .clone()
+}
+
+/// A submitted work session keeps its recorded proof: the lead's close runs no check again (the
+/// command below no longer passes once its file is gone) and says the owner's confirmation is
+/// pending; the owner's Finish closes it on what was recorded.
+#[test]
+fn a_close_keeps_the_recorded_proof_and_waits_for_the_owner() {
+    let fake = FakeDiscord::start();
+    let (mut hub, work) = lane_hub(&fake, &[], "fake/primary");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::write(work.join("pr-open"), "").unwrap();
+    let review = "check the release notes";
+    let thread = open(
+        &hub,
+        &fake,
+        &work,
+        "stale",
+        &json!([
+            { "kind": "command", "argv": ["test", "-f", "pr-open"] },
+            { "kind": "owner", "text": review },
+        ]),
+    );
+    // Before a submission the close runs the checks; only the owner can confirm his item.
+    let early = close(&hub, "stale").unwrap_err();
+    assert!(
+        early.contains(&format!("the owner confirms this work ({review})"))
+            && early.contains("submit it"),
+        "{early}"
+    );
+    submit(&hub, "stale", "");
+    let first = card(&fake, &thread, review);
+    assert!(
+        contains(&first, &format!("주인님 확인: {review}")),
+        "{first}"
+    );
+    std::fs::remove_file(work.join("pr-open")).unwrap();
+
+    let refused = close(&hub, "stale").unwrap_err();
+    assert!(
+        refused.contains(&format!("the owner's confirmation is pending ({review})")),
+        "{refused}"
+    );
+    assert!(!refused.contains("fail"), "{refused}");
+    assert_eq!(lane_status(&hub, "stale")["state"], "claimed");
+
+    let id = first["id"].as_str().unwrap();
+    fake.press(OWNER, &thread, id, &button(&first, 0));
+    let closed = hub.until(WAIT, || {
+        let s = lane_status(&hub, "stale");
+        (s["state"] == "closed").then_some(s)
+    });
+    assert_eq!(closed["outcome"], "completed");
+    let receipt = closed["receipt"].to_string();
+    assert!(receipt.contains("pass command"), "{receipt}");
+    assert!(hub.stop().success());
+}
+
 #[test]
 fn a_review_posted_before_its_ack_is_recovered_without_a_second_create() {
     let fake = FakeDiscord::start();

@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::Lanes;
+use super::proof::{Standing, owner_items};
 use super::record::{Intent, Record, State, Watch};
 use crate::host::dialogs::GoalStatus;
 use crate::host::inbox::LEAD;
@@ -372,11 +373,42 @@ impl<R: Runtime> Lanes<R> {
                 )
                 .await;
         }
-        let results = self.proof_results(&rec).await;
-        if results.iter().any(|item| !item.pass) {
+        // A submission's proof stands once recorded: its checks are not run again, since one that
+        // passed may not pass after the work went on (a merged pull request, a deploy).
+        let results = match rec.standing() {
+            Standing::Owner(results) => {
+                return Err(format!(
+                    "not closed: the checks passed and the owner's confirmation is pending ({}); \
+                     he confirms on the proof card in the work session's thread, or close on his \
+                     message",
+                    owner_items(results)
+                ));
+            }
+            Standing::Proving => {
+                return Err(
+                    "not closed: the submission's proof has not settled; the work session \
+                     closes by itself when it passes"
+                        .into(),
+                );
+            }
+            Standing::Ready(results) => {
+                let mut results = results.to_vec();
+                results.extend(self.unsent_items(&rec).await);
+                results
+            }
+            Standing::Open => self.proof_results(&rec).await,
+        };
+        if results.iter().any(|item| !item.pass && !item.owner) {
             return Err(format!(
                 "not closed: {}",
                 super::proof::lines(&results).join("; ")
+            ));
+        }
+        if results.iter().any(|item| !item.pass) {
+            return Err(format!(
+                "not closed: the owner confirms this work ({}); submit it for his confirmation, \
+                 or close on his message",
+                owner_items(&results)
             ));
         }
         if !self.ready_to_close(&rec).await {
