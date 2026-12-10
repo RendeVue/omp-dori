@@ -44,6 +44,8 @@
   (`others_daily_calls`), and keeps only the last four digits of the number. Records are kept in the state
   folder for `keep_days` (30), audio is not recorded, and Cataly never hangs up first. New
   operations: `phone.status`, `phone.setup`, `phone.call` and `phone.cancel`.
+  Phone calls make the binary about 2.4 % larger with voice and 3.5 % without; CI's size limits
+  follow (about 2 % above the new figures).
 
 - A new Cataly chat session without `[cataly] cwd` works in its own folder, `~/cataly-lead`
   (made owner-only the first time), instead of your home folder, so its files, and what keys on
