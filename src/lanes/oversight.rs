@@ -9,7 +9,7 @@ use tokio::sync::watch;
 
 use super::attach;
 use super::evidence::{self, Needs, ReportInput};
-use super::record::{Record, State};
+use super::record::{GoalIdle, Record, State};
 use super::{Lanes, Posted};
 use crate::config::Language;
 use crate::host::dialogs::GoalStatus;
@@ -24,6 +24,9 @@ use crate::sys::{ErrorClass, now_ms};
 /// The longest the lane pass sleeps; events and deadlines wake it sooner. It catches what changes
 /// without either, such as a queued launch whose worker became ready.
 const BACKSTOP: Duration = Duration::from_mins(1);
+
+/// How long a session with an active goal may sit settled idle before the owner hears it stopped.
+const GOAL_IDLE_MS: i64 = 15 * 60 * 1000;
 
 /// Brief retries for a transient hold or event write failure during lane recovery.
 const HOLD_RETRIES: [Duration; 3] = [
@@ -287,20 +290,16 @@ impl<R: Runtime> Lanes<R> {
     }
 
     /// A turn of the lane ended without a report: its last words go to its thread once, masked as
-    /// the hub's other posts; in Cataly's thread they go to Cataly instead. A report recorded in
-    /// the turn already spoke for it; one of a later turn does not.
+    /// the hub's other posts; in Cataly's thread, or when the lane has no thread, they go to
+    /// Cataly instead. A report recorded in the turn already spoke for it; one of a later turn
+    /// does not.
     pub(super) async fn turn_words(&self, key: &str, turn: super::life::Turn) {
         let Ok((rec, _)) = self.load(key).await else {
             return;
         };
-        let Some(thread) = rec
-            .thread
-            .as_deref()
-            .and_then(|t| t.strip_prefix("discord:"))
-            .filter(|_| rec.open())
-        else {
+        if !rec.open() {
             return;
-        };
+        }
         let (k, run) = (rec.key.clone(), rec.run_id.clone());
         let (after, until) = (turn.after, turn.until);
         // An unreadable ledger counts as a report: a post twice is worse than none.
@@ -313,6 +312,16 @@ impl<R: Runtime> Lanes<R> {
         if reported {
             return;
         }
+        // Without a thread the words reach nobody unless Cataly hears them; like a report that
+        // needs nobody, they wait for its next wake.
+        let Some(thread) = rec
+            .thread
+            .as_deref()
+            .and_then(|t| t.strip_prefix("discord:"))
+        else {
+            self.emit(lane_words(key, &turn.words, false).with("turn", "ended"));
+            return;
+        };
         if self.cataly_thread(&rec) {
             self.emit(to_cataly(key, &turn.words).with("turn", "ended"));
             return;
@@ -404,6 +413,38 @@ impl<R: Runtime> Lanes<R> {
             return;
         }
         self.held_back(rec, &session).await;
+        self.goal_idle(rec, &session).await;
+    }
+
+    /// A session whose goal is active takes turns by itself; settled idle past
+    /// [`GOAL_IDLE_MS`] with nothing holding it, it has stopped, and the owner hears it once per
+    /// idle stretch. A dialog, an undelivered message or another goal status has its own notice.
+    async fn goal_idle(&self, rec: &Record, session: &R::Session) {
+        let snap = session.snapshot();
+        let idle = snap.settled_idle()
+            && snap.dialogs.is_empty()
+            && snap.goal.as_ref().map(|g| g.status) == Some(GoalStatus::Active)
+            && self.undelivered(&rec.key).await == 0;
+        let now = now_ms();
+        let (stretch, alert) = goal_idle_step(rec.watch.goal_idle, idle, snap.turn_ended_ms, now);
+        if alert && let Some(GoalIdle { since, .. }) = stretch {
+            self.alert(
+                &rec.key,
+                "goal idle",
+                &format!(
+                    "session idle {} min with its goal active, no dialog open and no message \
+                     undelivered; idle since {}. Next: answer it, re-brief it with work.send, or \
+                     close it.",
+                    (now - since) / 60_000,
+                    crate::jobs::instant_text(since)
+                ),
+                true,
+            )
+            .await;
+        }
+        if stretch != rec.watch.goal_idle {
+            self.keep(&rec.key, |r| r.watch.goal_idle = stretch).await;
+        }
     }
 
     /// Dialog hold notices (WS req. 18): one per distinct set, cleared silently.
@@ -472,18 +513,21 @@ impl<R: Runtime> Lanes<R> {
     }
 }
 
-/// The `work.message` for lane text held from Cataly's thread: it wakes Cataly, is marked for that
-/// thread, and carries the whole masked text as its body, since the event's own text is cut and the
-/// thread never shows it.
-fn to_cataly(key: &str, text: &str) -> Emit {
+/// The `work.message` for lane text no thread shows: it is for Cataly, and carries the whole masked
+/// text as its body, since the event's own text is cut.
+fn lane_words(key: &str, text: &str, wakes: bool) -> Emit {
     let masked = crate::sys::secrets::mask(text);
     let shown = evidence::cut(&evidence::display(&masked), super::WAKE_TEXT);
-    let mut event = Emit::new(EventKind::WorkMessage, Severity::Info, true, key)
+    let mut event = Emit::new(EventKind::WorkMessage, Severity::Info, wakes, key)
         .with("lane", key)
-        .with("text", shown)
-        .with("thread", "cataly");
+        .with("text", shown);
     event.body = Some(masked.into_owned());
     event
+}
+
+/// [`lane_words`] for lane text held from Cataly's thread: it wakes Cataly, marked for that thread.
+fn to_cataly(key: &str, text: &str) -> Emit {
+    lane_words(key, text, true).with("thread", "cataly")
 }
 
 fn report_event(
@@ -517,6 +561,32 @@ fn report_event(
     }
 }
 
+/// One look at a goal-idle stretch, given the stored one, whether the session is idle with its goal
+/// active, when its last turn ended and now: the stretch to keep and whether to alert now. A
+/// stretch starts when first seen, not at an older turn end (a goal resumed for a waiting message
+/// reads idle before its turn starts); a turn that ended after it began starts a new one. A
+/// stretch alerts once.
+fn goal_idle_step(
+    stored: Option<GoalIdle>,
+    idle: bool,
+    ended: Option<i64>,
+    now: i64,
+) -> (Option<GoalIdle>, bool) {
+    if !idle {
+        return (None, false);
+    }
+    let stretch = match stored {
+        Some(s) if ended.is_none_or(|e| e <= s.since) => s,
+        _ => GoalIdle {
+            since: now,
+            told: false,
+        },
+    };
+    let alert = !stretch.told && now - stretch.since >= GOAL_IDLE_MS;
+    let told = stretch.told || alert;
+    (Some(GoalIdle { told, ..stretch }), alert)
+}
+
 /// The next change of the workers' connections; never, without a worker table.
 async fn worker_change(rx: &mut Option<watch::Receiver<u64>>) {
     if let Some(rx) = rx
@@ -525,4 +595,61 @@ async fn worker_change(rx: &mut Option<watch::Receiver<u64>>) {
         return;
     }
     std::future::pending::<()>().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{GOAL_IDLE_MS, GoalIdle, goal_idle_step};
+
+    const START: i64 = 1_000_000;
+
+    fn stretch(since: i64, told: bool) -> GoalIdle {
+        GoalIdle { since, told }
+    }
+
+    /// A busy session has no stretch, whatever was stored.
+    #[test]
+    fn a_session_not_idle_clears_the_stretch() {
+        assert_eq!(
+            goal_idle_step(Some(stretch(100, true)), false, Some(50), START),
+            (None, false)
+        );
+    }
+
+    /// The stretch starts when first seen; it alerts once at the threshold and stays told after.
+    #[test]
+    fn an_idle_stretch_alerts_once_at_the_threshold() {
+        let first = goal_idle_step(None, true, None, START);
+        assert_eq!(first, (Some(stretch(START, false)), false));
+        let before = goal_idle_step(first.0, true, None, START + GOAL_IDLE_MS - 1);
+        assert_eq!(before, (Some(stretch(START, false)), false));
+        let at = goal_idle_step(before.0, true, None, START + GOAL_IDLE_MS);
+        assert_eq!(at, (Some(stretch(START, true)), true));
+        let after = goal_idle_step(at.0, true, Some(START - 1), START + 2 * GOAL_IDLE_MS);
+        assert_eq!(after, (Some(stretch(START, true)), false));
+    }
+
+    /// A turn that ended after the stretch began starts a new one, which alerts again.
+    #[test]
+    fn a_new_turn_starts_a_new_stretch() {
+        let ended = START + 2 * GOAL_IDLE_MS;
+        let now = ended + 60_000;
+        let next = goal_idle_step(Some(stretch(START, true)), true, Some(ended), now);
+        assert_eq!(next, (Some(stretch(now, false)), false));
+        assert_eq!(
+            goal_idle_step(next.0, true, Some(ended), now + GOAL_IDLE_MS),
+            (Some(stretch(now, true)), true)
+        );
+    }
+
+    /// An older turn end does not date a stretch first seen now: a goal just resumed for a
+    /// waiting message reads idle before its turn starts, and is not alerted at once.
+    #[test]
+    fn a_stretch_first_seen_starts_now_whatever_the_last_turn_end() {
+        let now = START + 3 * GOAL_IDLE_MS;
+        assert_eq!(
+            goal_idle_step(None, true, Some(START), now),
+            (Some(stretch(now, false)), false)
+        );
+    }
 }

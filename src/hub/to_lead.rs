@@ -208,6 +208,13 @@ fn text_of(e: &EventRecord, executable: &std::path::Path, files: Option<&ReportF
             "\n{what}, not posted: its thread is yours (`work_threads = \"cataly\"`); post there \
              what the owner should read."
         );
+    } else if e.kind == EventKind::WorkMessage.name()
+        && field(e.fields.as_deref(), "turn").as_deref() == Some("ended")
+    {
+        text.push_str(
+            "\nIts last words of a turn that made no report, not posted: the work session has no \
+             thread.",
+        );
     }
     if let Some(files) = files {
         if files.paths.is_empty() {
@@ -513,6 +520,25 @@ mod tests {
         );
         let plain = record(EventKind::TimerFired, Some(r#"{"answers":"","id":""}"#));
         assert!(!text_of(&plain, std::path::Path::new("cataly"), None).contains("Answer"));
+    }
+
+    /// A turn's last words reach the lead marked as not posted, and why: its thread is the lead's,
+    /// or the work session has none.
+    #[test]
+    fn unposted_last_words_say_why_they_were_not_posted() {
+        let yours = record(
+            EventKind::WorkMessage,
+            Some(r#"{"thread":"cataly","turn":"ended"}"#),
+        );
+        let text = text_of(&yours, std::path::Path::new("cataly"), None);
+        assert!(text.contains("its thread is yours"), "{text}");
+        assert!(!text.contains("has no thread"), "{text}");
+        let threadless = record(EventKind::WorkMessage, Some(r#"{"turn":"ended"}"#));
+        let text = text_of(&threadless, std::path::Path::new("cataly"), None);
+        assert!(text.contains("the work session has no thread"), "{text}");
+        assert!(!text.contains("its thread is yours"), "{text}");
+        let report = record(EventKind::WorkMessage, None);
+        assert!(!text_of(&report, std::path::Path::new("cataly"), None).contains("not posted"));
     }
 
     /// A lane alert reaches the lead only when the owner was not told, or every one when work

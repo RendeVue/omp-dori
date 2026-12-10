@@ -374,6 +374,30 @@ fn open_refusals_and_dedupe() {
     hub.stop();
 }
 
+/// A busy model change is not scheduled. Its caller can retry after the turn settles.
+#[test]
+fn a_busy_lane_model_change_reports_when_to_retry() {
+    let (mut hub, _) = lane_hub("");
+    start(&mut hub);
+    open(&hub, "m-1", &json!({}));
+    let request = json!({ "key": "m-1", "model": "fake/primary:low" });
+    let before = stored_record(&hub, "m-1");
+    hub.fixture("omp", "busy", Some(""));
+    let refused = lane(&hub, "model", &request).unwrap_err();
+    assert!(
+        refused.contains("retry") && refused.contains("turn"),
+        "{refused}"
+    );
+    let after = stored_record(&hub, "m-1");
+    assert_eq!(after["model"], before["model"]);
+    assert_eq!(after["thinking"], before["thinking"]);
+
+    hub.fixture("omp", "busy", None);
+    assert_eq!(lane(&hub, "model", &request).unwrap(), "fake/primary");
+    assert_eq!(stored_record(&hub, "m-1")["thinking"], "low");
+    hub.stop();
+}
+
 /// A model change is refused while working, but first reads the fake's running state back.
 fn working_for_steering(hub: &TestHub, key: &str) {
     hub.fixture("omp", "busy", Some(""));
@@ -1034,6 +1058,67 @@ fn owner_alerts_off_keeps_only_urgent_lane_alerts_in_the_home_room() {
     hub.stop();
 }
 
+/// The `work.alert`s of OMP's cost cap for work session `key` (owner words in full, urgent), oldest
+/// first. The store is read directly, so it also counts after the hub stopped.
+fn cap_alerts(hub: &TestHub, key: &str) -> Vec<(String, bool)> {
+    let db = recovery::db(hub);
+    let mut q = db
+        .prepare(
+            "SELECT json_extract(fields, '$.notice'), urgent FROM events WHERE kind = 'work.alert' \
+             AND json_extract(fields, '$.what') = 'cost cap reached' \
+             AND json_extract(fields, '$.lane') = ?1 ORDER BY id",
+        )
+        .unwrap();
+    q.query_map([key], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// A work session whose turns reach OMP's cost cap during their run raises one urgent alert, not
+/// one per refused message; a model answer after it re-arms it. Counted after the hub stopped,
+/// every alert raised is stored: three capped turns with one answered between the second and
+/// third make exactly two.
+#[test]
+fn a_cost_capped_work_session_alerts_once_until_the_model_answers_again() {
+    let (mut hub, _) = lane_hub("");
+    hub.fixture("omp", "cost-cap", Some("CAP-HIT"));
+    start(&mut hub);
+    open(&hub, "capped", &json!({ "brief": "CAP-HIT: do the work." }));
+    let rec = record(&hub, "capped");
+    let file = PathBuf::from(rec["session_file"].as_str().unwrap());
+    let send = |text: &str| {
+        lane(&hub, "send", &json!({ "key": "capped", "text": text })).unwrap();
+        hub.until(WAIT, || {
+            std::fs::read_to_string(&file)
+                .unwrap()
+                .contains(text)
+                .then_some(())
+        });
+    };
+    hub.until(WAIT, || {
+        (cap_alerts(&hub, "capped").len() == 1).then_some(())
+    });
+    let first = cap_alerts(&hub, "capped");
+    assert!(first[0].1, "urgent: {first:?}");
+    for said in ["session.maxCost", "cataly config reload"] {
+        assert!(first[0].0.contains(said), "{said}: {first:?}");
+    }
+    send("CAP-HIT again");
+    send("plain words");
+    send("CAP-HIT once more");
+    hub.until(WAIT, || {
+        (cap_alerts(&hub, "capped").len() == 2).then_some(())
+    });
+    hub.stop();
+    assert_eq!(
+        cap_alerts(&hub, "capped").len(),
+        2,
+        "{:?}",
+        cap_alerts(&hub, "capped")
+    );
+}
+
 /// A report needs the current run, not a category or separate evidence.
 #[test]
 fn reports_need_the_current_run_and_accept_plain_text() {
@@ -1100,6 +1185,97 @@ fn reports_need_the_current_run_and_accept_plain_text() {
             .contains("the work session moved on"),
         "an earlier run"
     );
+    hub.stop();
+}
+
+/// A report accepts empty/null/whitespace `evidence` and `path` schema defaults, refuses non-empty
+/// `evidence` or `path` without storing anything, and still rejects unknown fields.
+#[test]
+fn report_accepts_blank_schema_defaults_and_refuses_non_empty_fields() {
+    let (fake, mut hub, work) = discord_lane_hub();
+    lane_says(&hub);
+    open(
+        &hub,
+        "ev-1",
+        &json!({ "thread": format!("discord:{THREAD}"), "cwd": work }),
+    );
+    let rec = record(&hub, "ev-1");
+    let (mut b, _) = hello(&hub, &rec);
+    let blank = b.lane_tool(
+        "blank-defaults",
+        &rec["session_id"],
+        json!({
+            "op": "report",
+            "text": "first update",
+            "attach": [],
+            "evidence": "",
+            "needs": "cataly",
+            "path": ""
+        }),
+    );
+    assert_eq!(blank["error"], false, "{blank}");
+
+    let null_and_ws = b.lane_tool(
+        "null-and-ws",
+        &rec["session_id"],
+        json!({
+            "op": "report",
+            "text": "second update",
+            "attach": [],
+            "evidence": null,
+            "path": "   "
+        }),
+    );
+    assert_eq!(null_and_ws["error"], false, "{null_and_ws}");
+
+    for (call, payload, expected) in [
+        (
+            "non-empty-ev",
+            json!({ "op": "report", "text": "should fail", "evidence": "https://example.com/run/42" }),
+            "evidence is for op submit, not report",
+        ),
+        (
+            "non-empty-path",
+            json!({ "op": "report", "text": "should fail", "path": "/tmp/worktree" }),
+            "path is for op worktree, not report",
+        ),
+        (
+            "unknown-field",
+            json!({ "op": "report", "text": "should fail", "kind": "progress" }),
+            "unknown field",
+        ),
+    ] {
+        let refused = b.lane_tool(call, &rec["session_id"], payload);
+        assert_eq!(refused["error"], true, "{refused}");
+        assert!(
+            refused["text"].as_str().unwrap().contains(expected),
+            "{refused}"
+        );
+    }
+
+    let reports = hub.until(WAIT, || {
+        let rows = lane(&hub, "reports", &json!({ "key": "ev-1" })).unwrap();
+        (rows.as_array().is_some_and(|a| a.len() == 2)
+            && rows[0]["relay"] == "posted"
+            && rows[1]["relay"] == "posted")
+            .then_some(rows)
+    });
+    assert_eq!(reports[0]["text"], "first update");
+    assert_eq!(reports[1]["text"], "second update");
+    let posts = hub_posts(&fake, THREAD);
+    assert!(
+        posts
+            .iter()
+            .any(|p| p["content"] == "작업 세션 소식: [Cataly 답 필요] first update"),
+        "{posts:?}"
+    );
+    assert!(
+        posts
+            .iter()
+            .any(|p| p["content"] == "작업 세션 소식: second update"),
+        "{posts:?}"
+    );
+    drop(b);
     hub.stop();
 }
 
