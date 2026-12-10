@@ -1849,52 +1849,7 @@ impl<R: Runtime> Lanes<R> {
         self.write_thread_journal(journal("pending", None)).await?;
         let cut: String = title.chars().take(100).collect();
         match self.env.threads.create(room, message, &cut, alone).await {
-            Ok(NewThread {
-                id,
-                opener,
-                add_owner,
-            }) => {
-                let state = if opener.is_some() {
-                    "created"
-                } else {
-                    "confirmed"
-                };
-                self.write_thread_journal(journal(state, Some(id.clone())))
-                    .await
-                    .map_err(|e| {
-                        format!("Discord created thread {id}; recording it failed: {e}")
-                    })?;
-                if let Some(add_owner) = add_owner {
-                    add_owner.await;
-                }
-                if let Some(link) = opener {
-                    let seed = format!("link:{id}");
-                    match self.env.threads.post(&id, &link, &seed, &[]).await {
-                        Posted::Confirmed => self
-                            .write_thread_journal(journal("confirmed", Some(id.clone())))
-                            .await
-                            .map_err(|e| {
-                                Self::unlinked_thread(
-                                    &id,
-                                    &format!("recording the confirmed source link failed: {e}"),
-                                )
-                            })?,
-                        Posted::Rejected(why) => {
-                            return Err(Self::unlinked_thread(
-                                &id,
-                                &format!("source link rejected: {why}"),
-                            ));
-                        }
-                        Posted::Uncertain(why) => {
-                            return Err(Self::unlinked_thread(
-                                &id,
-                                &format!("source link uncertain: {why}"),
-                            ));
-                        }
-                    }
-                }
-                Ok(format!("discord:{id}"))
-            }
+            Ok(thread) => self.finish_thread(thread, journal).await,
             Err((false, why)) => {
                 let _ = self
                     .env
@@ -1907,6 +1862,42 @@ impl<R: Runtime> Lanes<R> {
             }
             Err((true, why)) => Err(format!("thread creation uncertain, left pending: {why}")),
         }
+    }
+
+    /// Make the acknowledged ID durable before the membership or source link request.
+    async fn finish_thread(
+        &self,
+        NewThread {
+            id,
+            opener,
+            add_owner,
+        }: NewThread,
+        journal: impl Fn(&str, Option<String>) -> LaneWrite,
+    ) -> Result<String, String> {
+        let state = if opener.is_some() {
+            "created"
+        } else {
+            "confirmed"
+        };
+        self.write_thread_journal(journal(state, Some(id.clone())))
+            .await
+            .map_err(|e| format!("Discord created thread {id}; recording it failed: {e}"))?;
+        if let Some(add_owner) = add_owner {
+            add_owner.await;
+        }
+        if let Some(link) = opener {
+            let seed = format!("link:{id}");
+            let posted = match self.env.threads.post(&id, &link, &seed, &[]).await {
+                Posted::Confirmed => self
+                    .write_thread_journal(journal("confirmed", Some(id.clone())))
+                    .await
+                    .map_err(|e| format!("recording the confirmed source link failed: {e}")),
+                Posted::Rejected(why) => Err(format!("source link rejected: {why}")),
+                Posted::Uncertain(why) => Err(format!("source link uncertain: {why}")),
+            };
+            posted.map_err(|why| Self::unlinked_thread(&id, &why))?;
+        }
+        Ok(format!("discord:{id}"))
     }
 
     async fn write_thread_journal(&self, write: LaneWrite) -> Result<(), String> {
