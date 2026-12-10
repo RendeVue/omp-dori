@@ -9,6 +9,8 @@
 
 mod support;
 
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -146,6 +148,92 @@ fn lead_restarts_on_its_session_after_omp_exits() {
     let pids = std::fs::read_to_string(hub.root.join("bin/omp-data/pids")).unwrap();
     // The probe, then three lead processes; nothing started after the cancel.
     assert_eq!(pids.lines().count(), 4, "{pids}");
+}
+
+/// The working folder a lead session's transcript header records, real.
+fn recorded_folder(session: &Value) -> PathBuf {
+    let file = session["session_file"].as_str().unwrap();
+    let text = std::fs::read_to_string(file).unwrap();
+    let header: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+    std::fs::canonicalize(header["cwd"].as_str().unwrap()).unwrap()
+}
+
+/// Without `[cataly] cwd` a new lead works in Cataly's own folder in the home folder, made
+/// owner-only, never in the home folder itself.
+#[test]
+fn a_new_lead_without_a_folder_set_works_in_its_own_folder() {
+    let mut hub = TestHub::new("");
+    let omp = hub.install_fake("omp");
+    hub.fixture("omp", "rpc", Some(""));
+    hub.write_config(&format!(
+        "[omp]\npath = \"{}\"\n[cataly]\nmodel = \"fake/primary\"\n",
+        omp.display()
+    ));
+    hub.start();
+    let v = live(&hub, &Value::Null);
+    let folder = std::fs::canonicalize(hub.root.join("home/cataly-lead")).unwrap();
+    assert_eq!(
+        v["session"]["cwd"].as_str().map(PathBuf::from),
+        Some(folder.clone()),
+        "{v}"
+    );
+    assert_eq!(recorded_folder(&v["session"]), folder);
+    let mode = std::fs::metadata(&folder).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700);
+    assert!(hub.stop().success());
+}
+
+/// An install whose lead started in the home folder (the earlier default) and sets no folder keeps
+/// that conversation in the home folder and never makes Cataly's own; only a fresh conversation the
+/// owner asks for starts there.
+#[test]
+fn a_lead_started_in_the_home_folder_resumes_there_and_only_a_fresh_one_moves() {
+    let mut hub = TestHub::new("");
+    let omp = hub.install_fake("omp");
+    hub.fixture("omp", "rpc", Some(""));
+    let home = std::fs::canonicalize(hub.root.join("home")).unwrap();
+    let config = |cwd: &str| {
+        format!(
+            "[omp]\npath = \"{}\"\n[cataly]\nmodel = \"fake/primary\"\n{cwd}",
+            omp.display()
+        )
+    };
+    hub.write_config(&config(&format!("cwd = \"{}\"\n", home.display())));
+    hub.start();
+    let first = live(&hub, &Value::Null);
+    assert_eq!(recorded_folder(&first["session"]), home);
+    assert!(hub.stop().success());
+
+    hub.write_config(&config(""));
+    hub.start();
+    let resumed = live(&hub, &Value::Null);
+    for field in ["session_id", "session_file"] {
+        assert_eq!(
+            resumed["session"][field], first["session"][field],
+            "{resumed}"
+        );
+    }
+    assert_eq!(
+        resumed["session"]["cwd"].as_str().map(PathBuf::from),
+        Some(home.clone()),
+        "{resumed}"
+    );
+    assert!(
+        !hub.root.join("home/cataly-lead").exists(),
+        "a resume makes no folder"
+    );
+
+    assert_eq!(hub.json(&["chat", "stop", "--json"])["phase"], "stopped");
+    let started = hub.cli(&["chat", "start", "--fresh"]);
+    assert!(started.status.success(), "{started:?}");
+    let fresh = live(&hub, &Value::Null);
+    assert_ne!(
+        fresh["session"]["session_id"], first["session"]["session_id"],
+        "{fresh}"
+    );
+    let folder = std::fs::canonicalize(hub.root.join("home/cataly-lead")).unwrap();
+    assert_eq!(recorded_folder(&fresh["session"]), folder);
+    assert!(hub.stop().success());
 }
 
 /// Closing stdout does not prove OMP is done persisting its transcript. After stdin closes it
