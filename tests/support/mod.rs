@@ -160,10 +160,16 @@ impl TestHub {
             .mode(0o600)
             .open(&path)
             .unwrap();
-        f.write_all(text.as_bytes()).unwrap();
+        f.write_all(Self::sandbox_config(text).as_bytes()).unwrap();
+    }
+
+    /// The exact bytes the fixture writes, also used by rollback's simulated earlier reader.
+    pub fn sandbox_config(text: &str) -> String {
+        let mut config = text.to_string();
         if !text.contains("kind = \"pressure\"") {
-            f.write_all(ADMISSION.as_bytes()).unwrap();
+            config.push_str(ADMISSION);
         }
+        config
     }
 
     pub fn command(&self, args: &[&str]) -> Command {
@@ -217,11 +223,15 @@ impl TestHub {
     /// so the hub is started by a shell that leaves a poller behind and execs it (same PID): the
     /// poller sends the hub TERM once this test process is gone, and ends with the hub.
     pub fn spawn_hub(&self) -> Child {
+        self.spawn_hub_as(BIN)
+    }
+
+    fn spawn_hub_as(&self, binary: &str) -> Child {
         self.link_bridge();
         let watch = "t=$PPID h=$$; (while kill -0 $t && kill -0 $h; do sleep 1; done; kill -TERM $h) \
                      >/dev/null 2>&1 & exec \"$0\" \"$@\"";
         self.sandboxed("/bin/sh")
-            .args(["-c", watch, BIN, "hub"])
+            .args(["-c", watch, binary, "hub"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -231,8 +241,13 @@ impl TestHub {
 
     /// Starts the hub and waits until `status` answers; returns the time that took.
     pub fn start(&mut self) -> Duration {
+        self.start_as(BIN)
+    }
+
+    /// Reopens this same sandbox's state using an independently built reader.
+    pub fn start_as(&mut self, binary: &str) -> Duration {
         let started = Instant::now();
-        self.child = Some(self.spawn_hub());
+        self.child = Some(self.spawn_hub_as(binary));
         self.wait_ready();
         started.elapsed()
     }

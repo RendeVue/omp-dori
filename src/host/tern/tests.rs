@@ -137,13 +137,15 @@ fn delivery(text: &str, steer: bool) -> Delivery {
 
 #[tokio::test]
 async fn missing_tern_is_refused_with_an_install_hint() {
+    let (store, writer, dir) = crate::store::tests::open_temp("tern-missing");
     let tern = Tern {
         program: None,
         block_session: None,
         omp: "omp".into(),
-        state: std::env::temp_dir(),
-        socket: "/tmp/x.sock".into(),
-        spill: std::env::temp_dir(),
+        state: dir.to_path_buf(),
+        store,
+        socket: dir.join("hub.sock"),
+        spill: dir.join("spill"),
         extra_flags: Vec::new(),
         agent_start: Latency::default(),
         links: Arc::default(),
@@ -154,6 +156,8 @@ async fn missing_tern_is_refused_with_an_install_hint() {
         panic!("a start without Tern must be refused");
     };
     assert!(reason.contains("install Tern"), "{reason}");
+    drop(tern);
+    writer.join().unwrap().unwrap();
 }
 
 #[tokio::test]
@@ -162,7 +166,7 @@ async fn cancelled_terminal_start_requires_a_confirmed_block_close() {
     use std::os::unix::fs::PermissionsExt as _;
 
     for (exit, expected) in [(0, Cleanup::LocalReaped), (1, Cleanup::Unknown)] {
-        let dir = crate::sys::fs::tests::scratch("tern-cleanup");
+        let (store, writer, dir) = crate::store::tests::open_temp("tern-cleanup");
         lead_overlay(&dir);
         let program = dir.join("tern");
         let opened = dir.join("opened");
@@ -176,6 +180,7 @@ async fn cancelled_terminal_start_requires_a_confirmed_block_close() {
             block_session: None,
             omp: "omp".into(),
             state: dir.to_path_buf(),
+            store,
             socket: dir.join("hub.sock"),
             spill: dir.join("spill"),
             extra_flags: Vec::new(),
@@ -208,17 +213,19 @@ async fn cancelled_terminal_start_requires_a_confirmed_block_close() {
                 .unwrap(),
             expected
         );
+        writer.join().unwrap().unwrap();
     }
 }
 
 #[test]
 fn the_block_runs_omp_with_the_token_and_without_rpc_flags() {
-    let state = crate::sys::fs::tests::scratch("tern-argv");
+    let (store, writer, state) = crate::store::tests::open_temp("tern-argv");
     let tern = Tern {
         program: Some("/bin/tern".into()),
         block_session: Some("work".into()),
         omp: "/bin/omp".into(),
         state: state.to_path_buf(),
+        store,
         socket: "/run/hub.sock".into(),
         spill: "/state/files".into(),
         extra_flags: Vec::new(),
@@ -227,20 +234,28 @@ fn the_block_runs_omp_with_the_token_and_without_rpc_flags() {
     };
     let s = spec("t2", None);
     assert!(
-        tern.argv(Path::new("/bin/tern"), &s, "tok").is_err(),
+        tern.argv(Path::new("/bin/tern"), &s, "tok", None).is_err(),
         "no overlay, no pins: refused"
     );
     let lead = crate::omp::tools::Role::Lead;
     crate::omp::launch::write_overlay(&state, None, lead, crate::omp::tools::Eval::Ask).unwrap();
-    let asked = tern.argv(Path::new("/bin/tern"), &s, "tok").unwrap();
+    let asked = tern.argv(Path::new("/bin/tern"), &s, "tok", None).unwrap();
     let exe = asked.iter().position(|a| a == "/bin/omp").unwrap();
     assert_eq!(
-        asked[exe - 2..exe],
-        ["PI_PY=1", "PI_JS=1"],
-        "eval = \"ask\""
+        asked[exe - 3..exe],
+        ["PI_PY=1", "PI_JS=1", "CATALY_MANAGED_SUPERKIT=off"],
+        "eval = \"ask\", managed Superkit off"
     );
+    assert!(!asked[exe + 1..].iter().any(|a| a == "-e"));
     crate::omp::launch::write_overlay(&state, None, lead, crate::omp::tools::Eval::Deny).unwrap();
-    let argv = tern.argv(Path::new("/bin/tern"), &s, "tok").unwrap();
+    let argv = tern
+        .argv(
+            Path::new("/bin/tern"),
+            &s,
+            "tok",
+            Some(Path::new("/state/managed runtime")),
+        )
+        .unwrap();
     let head: Vec<&str> = argv.iter().take(5).map(String::as_str).collect();
     assert_eq!(head, ["/bin/tern", "new", "tab", "work", "--json"]);
     let at = argv.iter().position(|a| a == "--").unwrap();
@@ -250,15 +265,25 @@ fn the_block_runs_omp_with_the_token_and_without_rpc_flags() {
     assert_eq!(argv[at + 4], "PI_NOTIFICATIONS=off");
     let exe = argv.iter().position(|a| a == "/bin/omp").unwrap();
     assert!(exe > at + 4);
-    // The tab's inherited PI_PY/PI_JS (or a `.env` one) must not re-enable eval: pinned last.
-    let pins: Vec<&str> = argv[exe - 2..exe].iter().map(String::as_str).collect();
-    assert_eq!(pins, ["PI_PY=0", "PI_JS=0"]);
+    // Policy pins follow the profile overrides. The tab's inherited PI_PY/PI_JS (or a
+    // `.env` one) must not re-enable eval, independently of the managed extension pin.
+    assert_eq!(
+        argv[exe - 3..exe],
+        ["PI_PY=0", "PI_JS=0", "CATALY_MANAGED_SUPERKIT=on"]
+    );
     assert!(!argv.iter().any(|a| a == "rpc-ui" || a == "--approval-mode"));
     assert!(argv[exe + 1..].iter().any(|a| a == "--allow-home"));
     assert!(argv.iter().any(|a| a == "--model=fake/primary"));
+    assert!(
+        argv[exe + 1..]
+            .windows(2)
+            .any(|pair| pair == ["-e", "/state/managed runtime"])
+    );
     // What Tern 0.9.36 prints for `tern new tab --json`.
     let printed = br#"{"session": 1, "tab": 8589934593, "block": 8589934594}"#;
     assert_eq!(block_id(printed).as_deref(), Some("8589934594"));
+    drop(tern);
+    writer.join().unwrap().unwrap();
 }
 
 #[tokio::test]
@@ -920,7 +945,7 @@ async fn a_detached_terminal_process_exit_emits_a_confirmed_stop() {
 #[tokio::test]
 async fn a_failed_terminal_open_does_not_claim_no_writer_was_spawned() {
     use std::os::unix::fs::PermissionsExt as _;
-    let dir = crate::sys::fs::tests::scratch("tern-open-failed");
+    let (store, writer, dir) = crate::store::tests::open_temp("tern-open-failed");
     lead_overlay(&dir);
     let program = dir.join("tern");
     std::fs::write(&program, "#!/bin/sh\nexit 7\n").unwrap();
@@ -930,6 +955,7 @@ async fn a_failed_terminal_open_does_not_claim_no_writer_was_spawned() {
         block_session: None,
         omp: "omp".into(),
         state: dir.to_path_buf(),
+        store,
         socket: dir.join("hub.sock"),
         spill: dir.join("spill"),
         extra_flags: Vec::new(),
@@ -953,6 +979,8 @@ async fn a_failed_terminal_open_does_not_claim_no_writer_was_spawned() {
         ),
         "{error:?}"
     );
+    drop(tern);
+    writer.join().unwrap().unwrap();
 }
 
 /// A start with a thinking suffix binds the base model at that level (HOST req. 27); a bridge

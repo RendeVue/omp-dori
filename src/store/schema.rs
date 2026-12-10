@@ -14,7 +14,7 @@ struct Migration {
     additive: bool,
 }
 
-const MIGRATIONS: [Migration; 18] = [
+const MIGRATIONS: [Migration; 19] = [
     Migration {
         sql: include_str!("migrations/0001_init.sql"),
         additive: false,
@@ -92,6 +92,11 @@ const MIGRATIONS: [Migration; 18] = [
     Migration {
         sql: include_str!("migrations/0018_arrival_queue_bytes.sql"),
         // Index only; SQLite keeps it current for old writers too.
+        additive: true,
+    },
+    Migration {
+        sql: include_str!("migrations/0019_superkit_owner_proof.sql"),
+        // Old writers name the reply columns and leave proof NULL.
         additive: true,
     },
 ];
@@ -195,7 +200,89 @@ mod tests {
                 r.get(0)
             })
             .unwrap();
-        assert_eq!((latest(), floor.as_str()), (18, "11"));
+        assert_eq!((latest(), floor.as_str()), (19, "11"));
+    }
+
+    #[test]
+    fn superkit_upgrade_does_not_turn_legacy_owed_words_into_proof() {
+        use crate::host::inbox::LEAD;
+        use crate::store::{Reads, lead::SuperkitSource};
+
+        let dir = scratch("schema-superkit-owner");
+        let mut conn = Connection::open(dir.join("s.db")).unwrap();
+        for migration in MIGRATIONS.iter().take(18) {
+            conn.execute_batch(migration.sql).unwrap();
+        }
+        conn.execute_batch(
+            "PRAGMA user_version = 18;
+             INSERT INTO meta (key, value) VALUES ('min_reader', '11');",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO handoffs (relay, room, message, seq, target, request_id, digest, state, \
+             answer, created_ms, updated_ms) VALUES ('slack', 'room', 'original', 1, ?1, 'r1', \
+             'd', 'delivered', 'waiting', 123, 123), \
+             ('slack', 'room', 'rollback', 2, ?1, 'r2', 'd', 'delivered', 'waiting', 124, 124)",
+            [LEAD],
+        )
+        .unwrap();
+        // Both the pre-upgrade writer and the rolled-back writer use the old named-column insert.
+        let insert = "INSERT INTO owed_replies (relay, room, message, admitted_ms, text) \
+                      VALUES ('slack', 'room', ?1, 123, 'Turn off Superkit for Cataly')";
+        conn.execute(insert, ["original"]).unwrap();
+        let backup_dir = dir.join("backup");
+        migrate(&mut conn, &backup_dir).unwrap();
+        check_reader(&conn, latest(), 18, &backup_dir).unwrap();
+        conn.execute(insert, ["rollback"]).unwrap();
+        let reads = Reads(conn);
+        for message in ["original", "rollback"] {
+            let source = SuperkitSource {
+                relay: "slack".into(),
+                room: "room".into(),
+                message: message.into(),
+            };
+            assert_eq!(
+                reads.owner_word("slack", "room", message, LEAD).unwrap(),
+                Some(("Turn off Superkit for Cataly".into(), 123))
+            );
+            assert_eq!(reads.superkit_word(&source).unwrap(), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_upgrade_does_not_opt_the_owner_into_superkit_release_checks() {
+        let mut config = crate::config::Config::default();
+        let exe = std::env::current_exe().unwrap();
+        config.omp.path = exe.display().to_string();
+        for choice in [None, Some("on"), Some("off")] {
+            let dir = scratch("upgrade-superkit-choice");
+            let db = dir.join("cataly.db");
+            crate::sys::fs::create_private(&db).unwrap();
+            let old = Connection::open(&db).unwrap();
+            for migration in MIGRATIONS.iter().take(18) {
+                old.execute_batch(migration.sql).unwrap();
+            }
+            old.execute_batch(
+                "PRAGMA user_version=18; INSERT INTO meta VALUES ('min_reader','11');",
+            )
+            .unwrap();
+            if let Some(value) = choice {
+                old.execute("INSERT INTO meta VALUES ('superkit.enabled',?1)", [value])
+                    .unwrap();
+            }
+            drop(old);
+            let (store, writer) = crate::store::Store::open(&db, &dir.join("backup")).unwrap();
+            assert_eq!(
+                crate::omp::superkit::update_omp(&store, &config)
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                (choice == Some("on")).then_some(&exe),
+                "release lookup after schema-18 upgrade with saved choice {choice:?}"
+            );
+            drop(store);
+            writer.join().unwrap().unwrap();
+        }
     }
 
     #[test]

@@ -5850,6 +5850,207 @@ fn bot_reply(fake: &FakeDiscord, id: u64) -> String {
     reply.body["content"].as_str().unwrap().to_string()
 }
 
+#[test]
+fn discord_superkit_supports_watched_text_and_native_owner_interactions() {
+    let fake = FakeDiscord::start();
+    let mut hub = relay_hub(&fake, &[], "\n[hub]\nlanguage = \"en\"\n");
+    hub.start();
+    ready(&hub);
+
+    let registration = fake.wait(WAIT, |f| f.calls("POST", "/commands").pop());
+    assert_eq!(registration.body["name"], "superkit");
+    assert_eq!(
+        registration.body["options"][0]["choices"],
+        json!([{"name": "on", "value": "on"}, {"name": "off", "value": "off"}])
+    );
+
+    let db = rusqlite::Connection::open_with_flags(
+        hub.state().join("cataly.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let setting = || -> String {
+        db.query_row(
+            "SELECT value FROM meta WHERE key = 'superkit.enabled'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    // Vary the high bits; small snowflake suffixes do not change the send time.
+    let timestamp = id_now(0) - (10 << 22);
+    let say = |n: u64, user, text| {
+        let id = timestamp + (n << 22);
+        fake.say(FakeDiscord::message(CH, id, user, text));
+        id
+    };
+    let off = say(0, OWNER, "/superkit off");
+    assert!(bot_reply(&fake, off).contains("Superkit is off"));
+    assert_eq!(setting(), "off");
+    let stranger = say(1, OTHER, "/superkit on");
+    let invalid = say(2, OWNER, "/superkit invalid");
+    assert_eq!(bot_reply(&fake, invalid), "Usage: /superkit on|off");
+    assert_eq!(setting(), "off");
+    assert!(
+        fake.creates()
+            .iter()
+            .all(|m| reference(m) != Some(stranger.to_string()))
+    );
+
+    let invoke = |n: u64, token, room, user, options| {
+        fake.gw(Gw::Dispatch(
+            "INTERACTION_CREATE",
+            json!({
+                "id": (timestamp + (n << 22)).to_string(),
+                "application_id": support::discord::APP, "type": 2,
+                "channel_id": room, "guild_id": GUILD, "token": token,
+                "member": {"user": {"id": user}},
+                "data": {"name": "superkit", "type": 1, "options": options}
+            }),
+        ));
+    };
+    let original = |token: &str| {
+        let msg = fake.wait(WAIT, |f| {
+            f.original(token).filter(|m| m["content"].is_string())
+        });
+        assert_eq!(msg["flags"], 64);
+        msg["content"].as_str().unwrap().to_string()
+    };
+    let on = json!([{"name": "setting", "type": 3, "value": "on"}]);
+    invoke(3, "superkit-foreign", CH, OTHER, on.clone());
+    assert!(original("superkit-foreign").contains("Only the owner"));
+    invoke(
+        4,
+        "superkit-unwatched",
+        "600000000000000099",
+        OWNER,
+        on.clone(),
+    );
+    assert!(original("superkit-unwatched").contains("watched Discord room"));
+    invoke(5, "superkit-help", CH, OWNER, json!([]));
+    assert_eq!(original("superkit-help"), "Usage: /superkit on|off");
+    assert_eq!(setting(), "off");
+    invoke(6, "superkit-on", CH, OWNER, on);
+    assert!(original("superkit-on").contains("Superkit is on"));
+    invoke(
+        1,
+        "superkit-older",
+        CH,
+        OWNER,
+        json!([{"name": "setting", "type": 3, "value": "off"}]),
+    );
+    assert!(original("superkit-older").contains("superseded"));
+    assert_eq!(setting(), "on");
+    assert_eq!(prompts_with(&hub, &["/superkit"]), 0);
+    assert_eq!(aborts(&hub), 0);
+    assert!(hub.stop().success());
+}
+
+#[test]
+fn discord_superkit_catch_up_rejects_an_older_cross_room_command_and_an_edit() {
+    const SECOND: &str = "600000000000000007";
+    let fake = FakeDiscord::start();
+    let mut hub = relay_hub(&fake, &[], "\n[hub]\nlanguage = \"en\"\n");
+    fake.channel(SECOND, 0, None);
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    hub.write_config(&config.replace(
+        &format!("channels = [\"{CH}\"]"),
+        &format!("channels = [\"{CH}\", \"{SECOND}\"]"),
+    ));
+    hub.start();
+    ready(&hub);
+
+    let newest = id_now(0) - (2 << 22);
+    fake.say(FakeDiscord::message(CH, newest, OWNER, "/superkit off"));
+    assert!(bot_reply(&fake, newest).contains("Superkit is off"));
+    let older = newest - (10 << 22);
+    fake.put(FakeDiscord::message(SECOND, older, OWNER, "/superkit on"));
+    let edited = newest + (1 << 22);
+    let mut event = FakeDiscord::message(CH, edited, OWNER, "/superkit on");
+    event["edited_timestamp"] = json!("2026-01-01T00:00:00.000000+00:00");
+    fake.put(event);
+
+    fake.gw(Gw::Op7);
+    fake.wait_connections(2, WAIT);
+    assert!(bot_reply(&fake, older).contains("superseded"));
+    // An edit is still conversation, not a control, even though catch-up never saw the original.
+    assert!(!bot_reply(&fake, edited).contains("Superkit is on"));
+    assert_eq!(
+        prompts_with(&hub, &["/superkit"]),
+        1,
+        "only the edit reached the model"
+    );
+    let db = rusqlite::Connection::open_with_flags(
+        hub.state().join("cataly.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let setting: String = db
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'superkit.enabled'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(setting, "off");
+    assert!(hub.stop().success());
+}
+
+#[test]
+fn discord_superkit_text_receipt_survives_a_crash_after_commit() {
+    let fake = FakeDiscord::start();
+    let mut hub = relay_hub(&fake, &[], "\n[hub]\nlanguage = \"en\"\n");
+    hub.env.push((
+        "CATALY_FAULT".into(),
+        PathBuf::from("superkit_receipt_committed_stop"),
+    ));
+    hub.start();
+    ready(&hub);
+    let id = id_now(0);
+    fake.say(FakeDiscord::message(CH, id, OWNER, "/superkit off"));
+    assert!(!hub.wait_exit(WAIT).success());
+    assert!(fake.creates().is_empty());
+    assert_eq!(queued(&hub, id), 0);
+    let db = rusqlite::Connection::open_with_flags(
+        hub.state().join("cataly.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let committed: (String, String, String) = db.query_row(
+        "SELECT m.value, h.answer, p.state FROM meta m, handoffs h JOIN outbox_parts p \
+         ON (p.relay, p.room, p.source) = (h.relay, h.room, h.message) \
+         WHERE m.key = 'superkit.enabled' AND h.relay = 'discord' AND h.room = ?1 AND h.message = ?2",
+        [CH, id.to_string().as_str()],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    ).unwrap();
+    assert_eq!(
+        committed,
+        ("off".into(), "posting".into(), "pending".into())
+    );
+
+    hub.env.clear();
+    hub.start();
+    ready(&hub);
+    assert!(bot_reply(&fake, id).contains("Superkit is off"));
+    hub.until(WAIT, || {
+        (db.query_row(
+            "SELECT state FROM outbox_parts WHERE relay = 'discord' AND room = ?1 AND source = ?2",
+            [CH, id.to_string().as_str()],
+            |r| r.get::<_, String>(0),
+        )
+        .unwrap()
+            == "confirmed")
+            .then_some(())
+    });
+    fake.gw(Gw::Dispatch(
+        "MESSAGE_CREATE",
+        FakeDiscord::message(CH, id, OWNER, "/superkit off"),
+    ));
+    assert_eq!(prompts_with(&hub, &["/superkit"]), 0);
+    assert!(hub.stop().success());
+    assert_eq!(fake.creates().len(), 1);
+}
+
 /// A stop word read live stops Cataly's running turn instead of reaching it: OMP gets an abort,
 /// the message is never handed to Cataly, and a reply to it says what was stopped. A stop word
 /// with nothing running says so and aborts nothing.

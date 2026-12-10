@@ -141,18 +141,13 @@ impl<R: Runtime> Lanes<R> {
             return Err(cancelled());
         }
         if let (Some(recovery), Some(id)) = (recovery, &launch.spec.expected_id) {
-            recovery.admit(id, cancel.clone()).await.map_err(|detail| {
+            let episode = recovery.admit(id, cancel.clone()).await.map_err(|detail| {
                 if *cancel.borrow() {
                     cancelled()
                 } else {
                     rejected(detail, Cleanup::Unknown)
                 }
             })?;
-            let episode = recovery
-                .read()
-                .await
-                .map_err(|detail| rejected(detail, Cleanup::Unknown))?
-                .ok_or_else(|| rejected("recovery episode disappeared".into(), Cleanup::Unknown))?;
             // A pending reopen owns the episode it continues; an expired or ended one was renewed.
             if let Some(pending) = launch.record.pending_reopen.as_mut()
                 && pending.episode_ms != episode.started_ms
@@ -205,11 +200,17 @@ impl<R: Runtime> Lanes<R> {
                 StartError::Refused(detail)
             })?;
         // Ownership/lease reads and durable handle writes consume the same episode budget.
-        if let (Some(recovery), Some(id)) = (recovery, &launch.spec.expected_id)
-            && let Err(detail) = recovery.begin(id, Begin::Continue).await
-        {
-            launch.record.startup_cleanup = Some(Cleanup::NotSpawned);
-            return Err(rejected(detail, Cleanup::NotSpawned));
+        if let (Some(recovery), Some(id)) = (recovery, &launch.spec.expected_id) {
+            match recovery.begin(id, Begin::Continue).await {
+                Ok(episode) => {
+                    launch.spec.recovery_deadline =
+                        Some(startup::episode_deadline(episode.deadline_ms));
+                }
+                Err(detail) => {
+                    launch.record.startup_cleanup = Some(Cleanup::NotSpawned);
+                    return Err(rejected(detail, Cleanup::NotSpawned));
+                }
+            }
         }
         Ok(())
     }

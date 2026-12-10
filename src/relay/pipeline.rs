@@ -21,8 +21,9 @@ use tokio::sync::{Notify, RwLock, watch};
 use super::context::{self, Context};
 use super::intake::{AnswerLatency, LeadAnswer, Shared};
 use super::stop::{self, Aim, Refusal};
+use super::superkit::Command;
 use super::{Inbound, PartOutcome, Relay};
-use crate::config::Config;
+use crate::config::{Config, Language};
 use crate::host::inbox::{self, Message, Receipt, ReceiptState};
 use crate::host::lead::{Events, Lead};
 use crate::host::{Runtime, SessionEvent, Snapshot, Status};
@@ -31,9 +32,10 @@ use crate::lanes::MadeThread;
 use crate::log;
 use crate::omp::transcript::{self, Reply};
 use crate::store::Store;
+use crate::store::lead::SuperkitSource;
 use crate::store::relay::{
-    Arrived, HandoffRow, OWED_WINDOW_MS, PartRow, QueueKey, QueueRow, RESTART_RESULT_SUFFIX,
-    RelayDone, RelayWrite, STOP_TARGET, done_mark,
+    Arrived, HandoffRow, OWED_WINDOW_MS, OwedReply, PartRow, QueueKey, QueueRow,
+    RESTART_RESULT_SUFFIX, RelayDone, RelayWrite, STOP_TARGET, SUPERKIT_TARGET, done_mark,
 };
 use crate::sys::latency::Latency;
 use crate::sys::{now_ms, secrets};
@@ -45,6 +47,19 @@ const OWED_UNITS: usize = 500;
 /// Lookups of an answer room that may fail per request before its answer stays in the request's
 /// room (DISC-OUT req. 25).
 const LOOKUP_TRIES: usize = 3;
+
+pub(super) fn superkit_notice(command: Command, language: Language) -> &'static str {
+    let english = language == Language::English;
+    match command {
+        Command::Set(enabled) => crate::omp::superkit::setting_reply(language, enabled),
+        Command::Help if english => "Usage: /superkit on|off",
+        Command::Help => "사용법: /superkit on|off",
+        Command::OwnerOnly if english => "Only the owner can change Superkit.",
+        Command::OwnerOnly => "소유자만 Superkit 설정을 변경할 수 있습니다.",
+        Command::OutsideWatch if english => "Use /superkit in a watched Discord room.",
+        Command::OutsideWatch => "감시 중인 Discord 채널에서 /superkit을 사용하세요.",
+    }
+}
 
 /// Where a hand-off stands after a step.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -380,11 +395,44 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         }
     }
 
+    /// Local controls precede question answers, lane routing and lead wakes. The source message
+    /// has already gone through the relay's owner gate (Slack also admits allowlisted senders).
+    pub(super) async fn superkit(
+        &self,
+        row: &QueueRow,
+        inbound: &Inbound,
+    ) -> Result<Option<Step>, String> {
+        if inbound.edited || !inbound.attachments.is_empty() {
+            return Ok(None);
+        }
+        let Some(command) = self.relay.superkit_command(row, inbound) else {
+            return Ok(None);
+        };
+        // Slack admits allowlisted participants to converse, not to change host settings.
+        let command = if inbound.authenticated_owner {
+            command
+        } else {
+            Command::OwnerOnly
+        };
+        self.core.superkit_message(row, inbound, command).await?;
+        Ok(Some(Step::Done))
+    }
+
     /// Reads finished answers from the lead's session file and posts them (DISC-OUT req. 21-28),
     /// and after each answer the final text of every later turn OMP started by itself.
     /// `turn_over` is true when the lead's last turn ended and nothing started since, which the
     /// idle readback may not show yet ([`Core::store_answers`]).
     pub(crate) async fn answers(self: &Arc<Self>, turn_over: bool) -> Result<(), String> {
+        let controls = self
+            .core
+            .store
+            .read(|r| r.controls_posting(R::NAME))
+            .await
+            .map_err(|e| e.to_string())?;
+        for control in &controls {
+            // These receipts are already written, not requests to look up in the lead transcript.
+            self.post_parts(control, &control.message, false).await?;
+        }
         match self.core.store_answers(turn_over).await? {
             Some(restart_results) => self.post_answers(&restart_results).await,
             None => Ok(()),
@@ -614,19 +662,21 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         source: &str,
         part: &PartRow,
         target: &mut Target,
-    ) -> Result<PartOutcome, String> {
+    ) -> Result<Option<PartOutcome>, String> {
         let duplicate_safe = R::REPEATABLE
             && part.attempted_ms.is_some_and(|at| {
                 (0..crate::relay::discord::NONCE_RETRY_MS).contains(&(now_ms() - at))
             });
         if part.uncertain && !crate::sys::retry_once(part.retry_done, duplicate_safe) {
-            return Ok(PartOutcome::Uncertain("earlier attempt is in doubt".into()));
+            return Ok(Some(PartOutcome::Uncertain(
+                "earlier attempt is in doubt".into(),
+            )));
         }
         loop {
             // A try the exit would cut leaves its part in doubt for no reason; one under way
             // finishes, and the rest waits for the next start.
             if *self.core.stop.borrow() {
-                return Ok(PartOutcome::Rejected("the hub is stopping".into()));
+                return Ok(None);
             }
             let moved = target.room.is_none() && target.moved_from.is_some();
             if moved && !target.noted {
@@ -666,14 +716,14 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
             let bound = target.room.is_some();
             match outcome {
                 PartOutcome::Closed(why) | PartOutcome::Rejected(why) if part.uncertain => {
-                    return Ok(PartOutcome::Uncertain(format!(
+                    return Ok(Some(PartOutcome::Uncertain(format!(
                         "earlier attempt in {room} remains in doubt: {why}"
-                    )));
+                    ))));
                 }
                 PartOutcome::SourceGone if part.uncertain => {
-                    return Ok(PartOutcome::Uncertain(
+                    return Ok(Some(PartOutcome::Uncertain(
                         "the source is gone but the earlier attempt remains in doubt".into(),
-                    ));
+                    )));
                 }
                 // The room bound to the request takes no posts at all (gone, locked, no access):
                 // this part and the rest go to the request's room, this part as the reply.
@@ -712,9 +762,9 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                         target.moved_from = None;
                         self.core.set_target(source, target);
                     }
-                    return Ok(PartOutcome::Posted { id, linked });
+                    return Ok(Some(PartOutcome::Posted { id, linked }));
                 }
-                other => return Ok(other),
+                other => return Ok(Some(other)),
             }
         }
     }
@@ -767,24 +817,18 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         let mut unresolved = parts
             .iter()
             .any(|p| p.turn == 0 && p.uncertain && p.state == "dropped");
+        let control = h.target == SUPERKIT_TARGET;
         for part in parts.iter().filter(|p| p.state == "pending") {
             // The hub's stop waits for this try and the store of its outcome.
             let _try = self.core.tries.read().await;
-            match self.post_part(h, source, part, &mut target).await? {
+            let Some(outcome) = self.post_part(h, source, part, &mut target).await? else {
+                return Ok(false);
+            };
+            match outcome {
                 PartOutcome::Posted { id, linked } => {
                     self.core
-                        .store
-                        .relay(RelayWrite::PartDone {
-                            relay: R::NAME.into(),
-                            room: h.room.clone(),
-                            source: source.to_string(),
-                            idx: part.idx,
-                            remote: id,
-                            linked,
-                        })
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    self.core.first_part_stored(source, part);
+                        .record_posted_part(h, source, part, id, linked)
+                        .await?;
                     if answers
                         && !source.ends_with(RESTART_RESULT_SUFFIX)
                         && !unresolved
@@ -798,16 +842,22 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                         "answer dropped: its request was deleted",
                         &[("message", &h.message)],
                     );
-                    self.core
-                        .store
-                        .relay(RelayWrite::Answer {
-                            relay: R::NAME.into(),
-                            room: h.room.clone(),
-                            message: source.to_string(),
-                            answer: "dropped".into(),
-                        })
-                        .await
-                        .map_err(|e| e.to_string())?;
+                    self.core.drop_answer(&h.room, source).await?;
+                    return Ok(true);
+                }
+                PartOutcome::Rejected(why) | PartOutcome::Closed(why) if control => {
+                    // The transport's bounded attempt ended without creating a message.
+                    // The control has already finished; its receipt must not retry every round.
+                    log::warn(
+                        "control receipt not posted; dropped",
+                        &[
+                            ("relay", &R::NAME),
+                            ("room", &h.room),
+                            ("message", &h.message),
+                            ("reason", &why),
+                        ],
+                    );
+                    self.core.drop_answer(&h.room, source).await?;
                     return Ok(true);
                 }
                 PartOutcome::Uncertain(why) if part.uncertain || !R::REPEATABLE => {
@@ -1064,12 +1114,12 @@ impl<T: Runtime> Core<T> {
     ) -> Result<Option<Step>, String> {
         let found = self.handoff(&row.room, &row.message).await?;
         Ok(Some(match found {
-            Some(h) if h.state == "handed" => self.recheck(row, &h, inbound).await?,
-            Some(h) if h.state == "delivered" => {
+            Some(h) if h.target == SUPERKIT_TARGET || h.state == "delivered" => {
                 self.finish(&row.room, &row.message, Some("delivered"))
                     .await?;
                 Step::Done
             }
+            Some(h) if h.state == "handed" => self.recheck(row, &h, inbound).await?,
             Some(h) => self.hand_off(row, inbound, read_at, Some(&h)).await?,
             None => return Ok(None),
         }))
@@ -1330,16 +1380,30 @@ impl<T: Runtime> Core<T> {
         self.remember(&inbound.room, &inbound.message, "owner", &inbound.text)
             .await;
         let request_id = self.request_id(&row.room, &row.message);
-        let owed: String = {
+        let bounded = |text: &str| -> String {
             let mut units = 0;
-            inbound
-                .text
-                .chars()
+            text.chars()
                 .take_while(|c| {
                     units += c.len_utf16();
                     units <= OWED_UNITS
                 })
                 .collect()
+        };
+        let owed = || {
+            let proof = if inbound.authenticated_owner && !inbound.edited {
+                self.relay
+                    .control_text(row, &inbound.text)
+                    .zip(self.relay.sent_ms(row))
+            } else {
+                None
+            };
+            OwedReply {
+                text: bounded(&inbound.text),
+                original_owner_sent_ms: proof.map(|(_, sent)| sent),
+                superkit_text: proof
+                    .filter(|(control, _)| *control != inbound.text.as_str())
+                    .map(|(control, _)| bounded(control)),
+            }
         };
         // A thread one open lane names goes to that lane; two claimants hold the room (DISC-IN
         // req. 41-42). Lanes never answer the owner, so no reply is owed for it (OPC-57).
@@ -1363,7 +1427,7 @@ impl<T: Runtime> Core<T> {
             target: lane.clone().unwrap_or_else(|| inbox::LEAD.into()),
             request_id: request_id.clone(),
             digest,
-            owed: lane.is_none().then_some(owed),
+            owed: lane.is_none().then(owed),
         };
         if let Some(key) = lane {
             self.store.relay(handed).await.map_err(|e| e.to_string())?;
@@ -1397,6 +1461,106 @@ impl<T: Runtime> Core<T> {
                 .lead
                 .as_ref()
                 .is_some_and(|l| l.is_stop_word(&inbound.text))
+    }
+
+    pub(super) fn superkit_language(&self) -> Language {
+        self.config.borrow().hub.language
+    }
+
+    /// Uses the same owner admission for text and native commands. An interaction uses an ID
+    /// assigned by its platform, never an identity taken from the text of the command.
+    pub(super) async fn superkit_reply(
+        &self,
+        command: Command,
+        room: &str,
+        message: &str,
+        sent_ms: i64,
+    ) -> String {
+        let language = self.superkit_language();
+        if let Command::Set(enabled) = command {
+            crate::omp::superkit::set(
+                &self.store,
+                enabled,
+                self.superkit_source(room, message),
+                sent_ms,
+                false,
+                language,
+            )
+            .await
+            .unwrap_or_else(|why| secrets::mask(&why).into_owned())
+        } else {
+            superkit_notice(command, language).into()
+        }
+    }
+
+    fn superkit_source(&self, room: &str, message: &str) -> SuperkitSource {
+        SuperkitSource {
+            relay: self.name.into(),
+            room: room.into(),
+            message: message.into(),
+        }
+    }
+
+    async fn superkit_message(
+        self: &Arc<Self>,
+        row: &QueueRow,
+        inbound: &Inbound,
+        command: Command,
+    ) -> Result<(), String> {
+        let language = self.superkit_language();
+        let render = |text: &str| -> Result<Vec<_>, String> {
+            let source = format!("{}~superkit", row.message);
+            Ok(self
+                .relay
+                .parts(text)?
+                .into_iter()
+                .enumerate()
+                .map(|(i, part)| (self.relay.nonce(&row.room, &source, i), part))
+                .collect())
+        };
+        let accepted = render(superkit_notice(command, language));
+        let (setting, refused) = if let Command::Set(enabled) = command {
+            let text = match language {
+                Language::English => {
+                    "Superkit was not changed: that request was already used, was no longer fresh, or was superseded by a newer setting change."
+                }
+                Language::Korean => {
+                    "이미 처리되었거나, 너무 오래되었거나, 더 최근 설정 요청이 있어 Superkit을 변경하지 않았습니다."
+                }
+            };
+            let sent = self.relay.sent_ms(row).unwrap_or(row.created_ms);
+            (Some((enabled, sent)), render(text))
+        } else {
+            (None, Ok(Vec::new()))
+        };
+        // The receipt, one-use identity, setting, and queue advancement commit together.
+        let done = self
+            .store
+            .relay(RelayWrite::SuperkitCommand {
+                source: self.superkit_source(&row.room, &row.message),
+                seq: row.seq,
+                request_id: self.request_id(&row.room, &row.message),
+                digest: inbox::digest("relay", &inbound.stable),
+                setting,
+                accepted,
+                refused,
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        if let RelayDone::ControlUnpostable(why) = done {
+            log::warn(
+                "control receipt refused by rendering; dropped",
+                &[
+                    ("relay", &self.name),
+                    ("room", &row.room),
+                    ("message", &row.message),
+                    ("reason", &why),
+                ],
+            );
+        }
+        #[cfg(debug_assertions)]
+        crate::sys::fault::point("superkit_receipt_committed_stop");
+        Ok(())
     }
 
     /// A stop word stops the current turn of the room's session (the work session whose thread it
@@ -1479,27 +1643,40 @@ impl<T: Runtime> Core<T> {
                 ],
             );
             let text = stop::reply(what.as_deref(), &outcome, english);
-            let parts = match me.relay.parts(&text) {
-                Ok(parts) => parts,
-                Err(why) => {
-                    log::warn(
-                        "stop reply refused",
-                        &[("relay", &me.name), ("error", &why)],
-                    );
-                    return;
-                }
-            };
-            let Some(first) = parts.first() else { return };
-            let nonce = me.relay.nonce(&room, &format!("{message}~stop"), 0);
-            match me.relay.post(&room, Some(&message), first, &nonce).await {
-                PartOutcome::Posted { .. } | PartOutcome::SourceGone => {}
-                outcome => log::warn(
-                    "stop reply not posted",
-                    &[("relay", &me.name), ("outcome", &format!("{outcome:?}"))],
-                ),
-            }
+            me.control_reply(&room, &message, "stop", &text).await;
         });
         Ok(Step::Done)
+    }
+
+    /// A short local command reply, independent of the lead's outbox and the current turn.
+    async fn control_reply(&self, room: &str, message: &str, command: &str, text: &str) {
+        let parts = match self.relay.parts(text) {
+            Ok(parts) => parts,
+            Err(why) => {
+                log::warn(
+                    "control reply refused",
+                    &[
+                        ("relay", &self.name),
+                        ("command", &command),
+                        ("error", &why),
+                    ],
+                );
+                return;
+            }
+        };
+        let Some(first) = parts.first() else { return };
+        let nonce = self.relay.nonce(room, &format!("{message}~{command}"), 0);
+        match self.relay.post(room, Some(message), first, &nonce).await {
+            PartOutcome::Posted { .. } | PartOutcome::SourceGone => {}
+            outcome => log::warn(
+                "control reply not posted",
+                &[
+                    ("relay", &self.name),
+                    ("command", &command),
+                    ("outcome", &format!("{outcome:?}")),
+                ],
+            ),
+        }
     }
 
     /// A queued message whose hand-off is in doubt is never handed again. It is still queued after
@@ -2517,6 +2694,11 @@ impl<T: Runtime> Core<T> {
         source: &str,
         parts: &[PartRow],
     ) -> Result<Target, String> {
+        // Local receipts reply in their admitted room even if a lead answer elsewhere has the
+        // same source ID (Telegram message IDs are chat-local).
+        if h.target == SUPERKIT_TARGET {
+            return Ok(Target::default());
+        }
         let known = self
             .targets
             .lock()
@@ -2716,10 +2898,28 @@ impl<T: Runtime> Core<T> {
             .insert(source.to_string(), Instant::now());
     }
 
-    /// Stops the clock of the answer of `source` once the post of its first part is stored.
-    fn first_part_stored(&self, source: &str, part: &PartRow) {
-        if part.turn != 0 || part.idx != 0 {
-            return;
+    /// Stores the confirmation, then stops the first-part latency clock for a lead answer.
+    async fn record_posted_part(
+        &self,
+        h: &HandoffRow,
+        source: &str,
+        part: &PartRow,
+        remote: String,
+        linked: bool,
+    ) -> Result<(), String> {
+        self.store
+            .relay(RelayWrite::PartDone {
+                relay: self.name.into(),
+                room: h.room.clone(),
+                source: source.into(),
+                idx: part.idx,
+                remote,
+                linked,
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        if h.target == SUPERKIT_TARGET || part.turn != 0 || part.idx != 0 {
+            return Ok(());
         }
         let stored = self
             .stored
@@ -2729,6 +2929,7 @@ impl<T: Runtime> Core<T> {
         if let Some(at) = stored {
             self.answer_latency.first_part.record(at.elapsed());
         }
+        Ok(())
     }
 
     /// Posts the note pointing back to the room the rest of the answer to `h` moved from
@@ -2760,17 +2961,28 @@ impl<T: Runtime> Core<T> {
     /// A follow-up has no hand-off of its own; retain the uncertain answer or end that
     /// follow-up's parts so neither a handling round nor a repeated call can replay them.
     async fn record_uncertain_answer(&self, h: &HandoffRow, source: &str) -> Result<(), String> {
-        let answer = if source == h.message {
-            "abandoned"
-        } else {
-            "dropped"
-        };
+        if source != h.message {
+            return self.drop_answer(&h.room, source).await;
+        }
         self.store
             .relay(RelayWrite::Answer {
                 relay: self.name.into(),
                 room: h.room.clone(),
                 message: source.to_string(),
-                answer: answer.into(),
+                answer: "abandoned".into(),
+            })
+            .await
+            .map(drop)
+            .map_err(|e| e.to_string())
+    }
+
+    async fn drop_answer(&self, room: &str, source: &str) -> Result<(), String> {
+        self.store
+            .relay(RelayWrite::Answer {
+                relay: self.name.into(),
+                room: room.into(),
+                message: source.into(),
+                answer: "dropped".into(),
             })
             .await
             .map(drop)

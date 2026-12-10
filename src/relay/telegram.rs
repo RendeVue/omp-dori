@@ -30,6 +30,7 @@ use tokio::sync::watch;
 use super::http::{self, Base, Kind, Outcome, Policy, Request};
 use super::intake::{self, Env, Round, Shared, Stop};
 use super::pipeline::Pipeline;
+use super::superkit::Command;
 use super::text::{self, Checks};
 use super::{Facts, Inbound, PartOutcome, Relay};
 use crate::config::Config;
@@ -353,6 +354,7 @@ pub(crate) struct TelegramRelay {
     pub(crate) api: Arc<Api>,
     pub(crate) scope: Scope,
     pub(crate) checks: Checks,
+    username: Option<String>,
 }
 
 /// The message ID of a queue key: `<id>` for a new message, `<id>.<edit date>` for an edit.
@@ -397,7 +399,38 @@ impl Relay for TelegramRelay {
 
     fn normalise(&self, row: &QueueRow) -> Result<Inbound, String> {
         let raw: Value = serde_json::from_str(&row.raw).map_err(|e| e.to_string())?;
-        normalise(&raw, row)
+        normalise(&raw, row, self.scope.owner)
+    }
+
+    fn superkit_command(&self, row: &QueueRow, inbound: &Inbound) -> Option<Command> {
+        Command::message(
+            self.control_text(row, &inbound.text)?,
+            self.username.as_deref(),
+        )
+    }
+
+    fn control_text<'a>(&self, row: &QueueRow, text: &'a str) -> Option<&'a str> {
+        let raw: Value = serde_json::from_str(&row.raw).ok()?;
+        let message = raw.get("message")?;
+        let entities = if str_of(message, "text").is_some() {
+            "entities"
+        } else {
+            "caption_entities"
+        };
+        // Telegram strips the markup from the text. Keep examples intact for conversation, but
+        // neither quotations nor code are standalone controls or citable owner instructions.
+        let example = message
+            .get(entities)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .any(|e| {
+                matches!(
+                    str_of(e, "type"),
+                    Some("blockquote" | "expandable_blockquote" | "code" | "pre")
+                )
+            });
+        (!example).then_some(text)
     }
 
     /// The message's `date` (an edit keeps it; its `edit_date` is the edit's).
@@ -528,9 +561,10 @@ fn topic_of(m: &Value) -> Option<i64> {
 }
 
 /// The queued owner message as the shared event (TELE req. 26-27; MSG-01).
-fn normalise(raw: &Value, row: &QueueRow) -> Result<Inbound, String> {
+fn normalise(raw: &Value, row: &QueueRow, owner: i64) -> Result<Inbound, String> {
     let m = raw.get("message").ok_or("no message")?;
-    let edit = raw.get("kind").and_then(Value::as_str) == Some("edit");
+    let edit = raw.get("kind").and_then(Value::as_str) == Some("edit")
+        || m.get("edit_date").is_some_and(|date| !date.is_null());
     let id = m
         .get("message_id")
         .and_then(Value::as_i64)
@@ -577,6 +611,7 @@ fn normalise(raw: &Value, row: &QueueRow) -> Result<Inbound, String> {
         data,
         attachments,
         plain,
+        authenticated_owner: owner_wrote(m, owner),
         edited: edit,
         stable,
     })
@@ -590,14 +625,18 @@ enum Gate {
     Drop,
 }
 
+fn owner_wrote(m: &Value, owner: i64) -> bool {
+    let from = m.get("from");
+    let is_bot = from.and_then(|f| f.get("is_bot")).and_then(Value::as_bool) != Some(false);
+    let sender = from.and_then(|f| f.get("id")).and_then(Value::as_i64);
+    !is_bot && sender == Some(owner)
+}
+
 fn gate(m: &Value, edit: bool, settings: &TelegramSettings) -> Gate {
     let Some(owner) = settings.owner else {
         return Gate::Drop;
     };
-    let from = m.get("from");
-    let is_bot = from.and_then(|f| f.get("is_bot")).and_then(Value::as_bool) != Some(false);
-    let sender = from.and_then(|f| f.get("id")).and_then(Value::as_i64);
-    if is_bot || sender != Some(owner) {
+    if !owner_wrote(m, owner) {
         return Gate::Drop;
     }
     // A live location's refresh is an edit with a location and no words.
@@ -694,8 +733,8 @@ async fn start<T: Runtime>(
         Ok(api) => Arc::new(api),
         Err(e) => return Stop::Fatal(e),
     };
-    let bot = match identity(&api).await {
-        Ok(bot) => bot,
+    let (bot, username) = match identity(&api).await {
+        Ok(identity) => identity,
         Err(stop) => return stop,
     };
     if let Err(stop) =
@@ -719,6 +758,7 @@ async fn start<T: Runtime>(
         api: Arc::clone(&api),
         scope,
         checks: config.outgoing.clone(),
+        username,
     });
     let pipeline = Arc::new(Pipeline::new(relay, env.parts(&shutdown), &shared));
     let round = Arc::new(Round::new(
@@ -746,7 +786,7 @@ async fn start<T: Runtime>(
 }
 
 /// The start-up checks (TELE req. 16): a bot with a positive ID and no webhook.
-async fn identity(api: &Api) -> Result<i64, Stop> {
+async fn identity(api: &Api) -> Result<(i64, Option<String>), Stop> {
     let stop = |what: &str, e: &ApiError| match e.status {
         Some(401 | 404) => Stop::Fatal(format!("{what}: the bot token was refused")),
         Some(s) if (400..500).contains(&s) && s != 429 => Stop::Fatal(format!("{what}: {e}")),
@@ -774,7 +814,7 @@ async fn identity(api: &Api) -> Result<i64, Stop> {
                 .into(),
         ));
     }
-    Ok(id)
+    Ok((id, str_of(&me, "username").map(str::to_string)))
 }
 
 /// The saved poll state; an unreadable one is left out once, another bot's refused (TELE req. 17).
@@ -1276,14 +1316,14 @@ mod tests {
             &json!({"reply_to_message": {"message_id": 3, "text": "older"},
                    "photo": [{"file_id": "s", "width": 1, "height": 1}, {"file_id": "L", "width": 9, "height": 9}]}),
         );
-        let i = normalise(&json!({"kind": "edit", "message": m}), &row).unwrap();
+        let i = normalise(&json!({"kind": "edit", "message": m}), &row, 7).unwrap();
         assert_eq!(i.reply_to.as_deref(), Some("3"));
         assert_eq!(i.text, "hi");
         assert_eq!(i.attachments, vec!["photo L".to_string()]);
         assert!(i.data.iter().any(|d| d.contains("edits")));
         assert!(!i.plain);
         assert!(i.edited, "an edit is marked, so it is never a stop word");
-        let new = normalise(&json!({"kind": "new", "message": m}), &row).unwrap();
+        let new = normalise(&json!({"kind": "new", "message": m}), &row, 7).unwrap();
         assert!(!new.edited);
     }
 
@@ -1306,7 +1346,7 @@ mod tests {
             "sticker": {"file_id": "sticker-id", "file_size": 123, "emoji": "👍"}
         });
         assert_eq!(gate(&m, false, &settings()), Gate::Owner("7".into(), None));
-        let i = normalise(&json!({"kind": "new", "message": m}), &row).unwrap();
+        let i = normalise(&json!({"kind": "new", "message": m}), &row, 7).unwrap();
         assert_eq!(i.text, "");
         assert!(!i.plain);
         assert_eq!(i.attachments, vec!["sticker sticker-id (123 bytes)"]);

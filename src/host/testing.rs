@@ -97,6 +97,7 @@ pub(crate) fn spec(handle: &str, expected: Option<(&str, PathBuf)>) -> StartSpec
             |(_, file)| Target::Resume(file.clone()),
         ),
         expected_id: expected.map(|(id, _)| id.to_string()),
+        recovery_deadline: None,
         instructions: None,
         look_only: false,
         worker: None,

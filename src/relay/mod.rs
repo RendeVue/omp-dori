@@ -13,12 +13,13 @@ pub(crate) mod intake;
 pub(crate) mod pipeline;
 pub(crate) mod slack;
 pub(crate) mod stop;
+pub(crate) mod superkit;
 pub(crate) mod telegram;
 pub(crate) mod text;
 
 use crate::lanes::BoxFut;
 
-/// One admitted owner message, normalised (MSG-01; DISC-IN req. 35-39).
+/// One admitted message, normalised (MSG-01; DISC-IN req. 35-39).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Inbound {
     pub(crate) room: String,
@@ -37,8 +38,10 @@ pub(crate) struct Inbound {
     pub(crate) attachments: Vec<String>,
     /// No reference, no forward, no attachment (DISC-IN req. 39).
     pub(crate) plain: bool,
-    /// An edit of an earlier message (Telegram queues edits; Discord and Slack drop them). An edit
-    /// is never a stop word (DISC-IN req. 43a).
+    /// The platform author is the configured human owner, not just a permitted participant.
+    pub(crate) authenticated_owner: bool,
+    /// An edit of an earlier message, including edited content returned by history reads.
+    /// An edit is never a stop word (DISC-IN req. 43a).
     pub(crate) edited: bool,
     /// The same message with expiring URL parts removed, for the hand-off digest (DISC-IN req. 47).
     pub(crate) stable: String,
@@ -99,6 +102,25 @@ pub(crate) trait Relay: Send + Sync + 'static {
 
     /// The queued raw message as the normalised owner message (MSG-01).
     fn normalise(&self, row: &crate::store::relay::QueueRow) -> Result<Inbound, String>;
+
+    /// Recognizes local control text after the transport admitted and normalized a message.
+    fn superkit_command(
+        &self,
+        row: &crate::store::relay::QueueRow,
+        inbound: &Inbound,
+    ) -> Option<superkit::Command> {
+        superkit::Command::message(self.control_text(row, &inbound.text)?, None)
+    }
+
+    /// The message's own text without an address to this bot, when the relay uses one.
+    /// `None` means the text cannot establish authority for either form of control.
+    fn control_text<'a>(
+        &self,
+        _row: &crate::store::relay::QueueRow,
+        text: &'a str,
+    ) -> Option<&'a str> {
+        Some(text)
+    }
 
     /// When the platform says the queued message was first sent, in epoch milliseconds (an edit
     /// keeps the time of the message it edits); `None` when it does not say.
@@ -175,6 +197,12 @@ pub(crate) trait AnyRelay: Send + Sync {
 
     fn sent_ms(&self, row: &crate::store::relay::QueueRow) -> Option<i64>;
 
+    fn control_text<'a>(
+        &self,
+        row: &crate::store::relay::QueueRow,
+        text: &'a str,
+    ) -> Option<&'a str>;
+
     fn answer_room<'a>(
         &'a self,
         room: &'a str,
@@ -211,6 +239,14 @@ impl<R: Relay> AnyRelay for R {
 
     fn sent_ms(&self, row: &crate::store::relay::QueueRow) -> Option<i64> {
         Relay::sent_ms(self, row)
+    }
+
+    fn control_text<'a>(
+        &self,
+        row: &crate::store::relay::QueueRow,
+        text: &'a str,
+    ) -> Option<&'a str> {
+        Relay::control_text(self, row, text)
     }
 
     fn answer_room<'a>(

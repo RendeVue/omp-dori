@@ -656,6 +656,31 @@ impl Rest {
         .await
     }
 
+    /// Registers this one command by name without replacing any other app commands.
+    async fn register_superkit(&self, application: Snowflake) -> Result<(), RestError> {
+        let path = format!("/applications/{application}/commands");
+        self.call(
+            "POST applications/commands",
+            Method::POST,
+            &path,
+            Some(json!({
+                "type": 1,
+                "name": "superkit",
+                "description": "Change Superkit for new Cataly-hosted sessions",
+                "contexts": [0, 1],
+                "options": [{
+                    "type": 3,
+                    "name": "setting",
+                    "description": "Turn Superkit on or off",
+                    "choices": [{"name": "on", "value": "on"}, {"name": "off", "value": "off"}]
+                }]
+            })),
+            Kind::Idempotent,
+        )
+        .await
+        .map(drop)
+    }
+
     /// Sets the application's flags. Discord takes only the limited intent flags from a bot.
     pub(crate) async fn set_application_flags(&self, flags: u64) -> Result<Value, RestError> {
         self.set_application(json!({ "flags": flags })).await
