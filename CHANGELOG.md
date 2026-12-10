@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- Discord intake stops and reports an out-of-order history page instead of retrying the same
+  protocol fault indefinitely.
+
 ## 0.2.14 (2026-12-11)
 
 ### Added
