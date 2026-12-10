@@ -256,13 +256,20 @@ async fn checks_and_host(ctx: &Ctx) -> Result<(Vec<Check>, Low), JobsError> {
         out.push(host_check(low, &p));
         host = low;
     }
+    // A path listed twice, in one health job or across several, is one check: counted once per
+    // tick, against the shortest limit, so a looser row cannot hide a stricter one.
+    let mut files: Vec<FileAge> = Vec::new();
     for job in config.jobs.values() {
         if let Work::Owner(Owner::Health(h)) = &job.work {
             for f in &h.files {
-                out.push(file_age(f, now));
+                match files.iter_mut().find(|seen| seen.path == f.path) {
+                    Some(seen) => seen.max_age = seen.max_age.min(f.max_age),
+                    None => files.push(f.clone()),
+                }
             }
         }
     }
+    out.extend(files.iter().map(|f| file_age(f, now)));
     Ok((out, host))
 }
 
@@ -595,6 +602,98 @@ mod tests {
         );
         let events = ctx.store.read(|r| r.events_after(0, 10)).await.unwrap();
         assert!(events[0].text.contains("missing"), "{}", events[0].text);
+    }
+
+    /// A path listed twice is one check, so it takes one strike per tick: two bad ticks before
+    /// it is told, and a different path still counts on its own.
+    #[tokio::test]
+    async fn a_duplicated_file_takes_one_strike_per_tick() {
+        let dir = crate::sys::fs::tests::scratch("health-dup");
+        let note = dir.join("note.md");
+        let other = dir.join("other.md");
+        let cfg = format!(
+            "[jobs.h]\nkind = \"health\"\nfiles = [{{ path = \"{n}\", max_age = \"1h\" }}, \
+             {{ path = \"{n}\", max_age = \"1h\" }}, {{ path = \"{o}\" }}]\n\
+             [health]\nignore = [\"omp\", \"bridge\"]\n",
+            n = note.display(),
+            o = other.display()
+        );
+        let (ctx, _stop, _dir) = ctx_with(&cfg, "health-dup-ctx");
+        let label = format!("file.{}", note.display());
+        let checks = super::checks(&ctx).await.unwrap();
+        assert_eq!(checks.iter().filter(|c| c.name == label).count(), 1);
+        assert!(
+            live_tick(&ctx, "h").await.is_empty(),
+            "first bad tick: not yet, even listed twice"
+        );
+        assert_eq!(
+            live_tick(&ctx, "h").await,
+            ["health.problem", "health.problem"],
+            "one problem per path"
+        );
+        assert!(live_tick(&ctx, "h").await.is_empty(), "reported once");
+        std::fs::write(&note, "fresh").unwrap();
+        assert_eq!(live_tick(&ctx, "h").await, ["health.cleared"]);
+        assert!(live_tick(&ctx, "h").await.is_empty(), "cleared once");
+        let events = ctx.store.read(|r| r.events_after(0, 10)).await.unwrap();
+        let fields: Vec<String> = events
+            .iter()
+            .map(|e| e.fields.clone().unwrap_or_default())
+            .collect();
+        for path in [&note, &other] {
+            let check = format!(r#""check":"file.{}""#, path.display());
+            assert_eq!(
+                fields.iter().filter(|f| f.contains(&check)).count(),
+                if path == &note { 2 } else { 1 },
+                "{fields:?}"
+            );
+        }
+    }
+
+    /// A path listed with two limits, in one job or across two, is held to the shorter one in
+    /// either order.
+    #[tokio::test]
+    async fn a_duplicated_file_uses_the_shorter_limit() {
+        let dir = crate::sys::fs::tests::scratch("health-dup-limit");
+        let note = dir.join("note.md");
+        std::fs::write(&note, "old").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&note)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_hours(2))
+            .unwrap();
+        let row = |age: &str| format!("{{ path = \"{}\", max_age = \"{age}\" }}", note.display());
+        let label = format!("file.{}", note.display());
+        let cases = [
+            format!(
+                "[jobs.h]\nkind = \"health\"\nfiles = [{}, {}]\n",
+                row("1h"),
+                row("24h")
+            ),
+            format!(
+                "[jobs.h]\nkind = \"health\"\nfiles = [{}, {}]\n",
+                row("24h"),
+                row("1h")
+            ),
+            format!(
+                "[jobs.a]\nkind = \"health\"\nfiles = [{}]\n[jobs.b]\nkind = \"health\"\nfiles = [{}]\n",
+                row("24h"),
+                row("1h")
+            ),
+        ];
+        for (n, cfg) in cases.iter().enumerate() {
+            let (ctx, _stop, _dir) = ctx_with(cfg, &format!("health-dup-limit-{n}"));
+            let checks = super::checks(&ctx).await.unwrap();
+            let found: Vec<_> = checks.iter().filter(|c| c.name == label).collect();
+            assert_eq!(found.len(), 1, "case {n}");
+            assert_eq!(found[0].level, "warn", "case {n}: {}", found[0].detail);
+            assert!(
+                found[0].detail.contains("limit 60 min"),
+                "case {n}: {}",
+                found[0].detail
+            );
+        }
     }
 
     #[tokio::test]

@@ -4,6 +4,9 @@
 
 ### Fixes
 
+- A health file listed twice, in one health job or across two, is one check: it takes one strike per
+  tick, so the default two strikes need two bad ticks before `health.problem`, and its shortest
+  `max_age` applies.
 - An update the owner asks Cataly for now gets the hub's `CATALY_RELEASE_KEY`, as `cataly update`
   in a shell does. A build without a compiled-in release key no longer stops such an update before
   it can check the release's signature. Only the update gets the key; other child processes do
