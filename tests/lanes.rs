@@ -4707,6 +4707,84 @@ fn an_answer_while_its_lane_thread_is_made_stays_in_the_channel() {
     hub.stop();
 }
 
+/// Discord gives a message one thread: a second work session opened from the same owner message
+/// gets a thread of its own in the channel, whose first post links the message, then its kickoff.
+#[test]
+fn a_second_work_session_from_one_message_gets_a_thread_of_its_own() {
+    let fake = FakeDiscord::start();
+    let (mut hub, work) = lane_hub("");
+    lane_says(&hub);
+    let token = hub.private_file("token", "fake-token");
+    fake.channel(CH, 0, None);
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    hub.write_config(&format!(
+        "{config}[lead]\nmodel = \"fake/primary\"\ncwd = \"{}\"\n{}",
+        work.display(),
+        fake.config(&token, OWNER, &[CH])
+    ));
+    start(&mut hub);
+    hub.until(WAIT, || {
+        (hub.json(&["status", "discord", "--json"])["healthy"] == true).then_some(())
+    });
+    let (mut b, meta) = lead_bridge(&hub);
+    let s = meta["session"].clone();
+    let lead_file = hub.json(&["chat", "status", "--json"])["session"]["session_file"].clone();
+    std::fs::write(data(&hub).join("hold"), "fix login and tidy docs").unwrap();
+    let asked = 800_000_000_000_000_301u64;
+    fake.say(FakeDiscord::message(
+        CH,
+        asked,
+        OWNER,
+        "fix login and tidy docs",
+    ));
+    hub.until(WAIT, || {
+        holds(&lead_file, "fix login and tidy docs").then_some(())
+    });
+    let open = |key: &str, title: &str, kickoff: &str| {
+        json!({
+            "op": "work.open", "key": key, "title": title,
+            "checks": [{ "kind": "command", "argv": ["true"] }],
+            "thread_from": format!("discord:{CH}/{asked}"),
+            "kickoff": kickoff, "cwd": work,
+        })
+    };
+    let (text, err) = lead_tool(&mut b, &s, "o1", open("login", "Login", "Fixing login."));
+    assert!(!err && text.contains("started"), "{text}");
+    let (text, err) = lead_tool(&mut b, &s, "o2", open("docs", "Docs", "Tidying docs."));
+    assert!(!err && text.contains("started"), "{text}");
+    std::fs::write(data(&hub).join("release"), "").unwrap();
+    let on_message = fake.calls("POST", &format!("/channels/{CH}/messages/{asked}/threads"));
+    assert_eq!(on_message.len(), 1, "one thread on the message");
+    assert_eq!(on_message[0].body["name"], "Login");
+    let beside = fake.calls("POST", &format!("/channels/{CH}/threads"));
+    assert_eq!(beside.len(), 1, "one thread of its own");
+    assert_eq!(beside[0].body["name"], "Docs");
+    assert_eq!(beside[0].body["type"], 11);
+    assert_eq!(record(&hub, "login")["thread"], format!("discord:{asked}"));
+    let docs = record(&hub, "docs")["thread"]
+        .as_str()
+        .and_then(|t| t.strip_prefix("discord:"))
+        .unwrap()
+        .to_string();
+    assert_ne!(docs, asked.to_string());
+    let posts = hub.until(WAIT, || {
+        let p = hub_posts(&fake, &docs);
+        (p.len() >= 2).then_some(p)
+    });
+    assert_eq!(
+        posts[0]["content"],
+        format!("https://discord.com/channels/{GUILD}/{CH}/{asked}"),
+        "the link to the message comes first"
+    );
+    assert_eq!(posts[1]["content"], "Tidying docs.");
+    assert_eq!(
+        hub_posts(&fake, &asked.to_string())[0]["content"],
+        "Fixing login."
+    );
+    drop(b);
+    hub.stop();
+}
+
 const KICKOFF: &str = "Working; done when the check true passes.";
 
 /// A hub where Cataly takes work threads (`work_threads = "cataly"`, plus `more` under `[lead]`)

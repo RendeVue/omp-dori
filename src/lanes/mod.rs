@@ -51,7 +51,7 @@ use crate::jobs::event::{Emit, EventKind, Severity};
 use crate::log;
 use crate::omp::Omp;
 use crate::params as p;
-use crate::store::lanes::{LaneDone, LaneRow, LaneWrite, Revision};
+use crate::store::lanes::{JournalRow, LaneDone, LaneRow, LaneWrite, Revision};
 use crate::store::lead::OwnerAdmission;
 use crate::store::{Store, StoreError};
 use crate::sys::latency::Latency;
@@ -142,12 +142,15 @@ pub(crate) trait Threads: Send + Sync {
     ) -> BoxFut<'a, Result<(), String>>;
     /// Creates a public thread from an owner message after checking its source (DISC-IN-22): a
     /// post in the work-session forum with the working status, else a thread on the message.
-    /// `Err((uncertain, why))`.
+    /// `alone`: the message already has another work session's thread (Discord gives a message
+    /// one), so this one starts in the message's channel without a starter message and its first
+    /// post links the message. `Err((uncertain, why))`.
     fn create<'a>(
         &'a self,
         room: &'a str,
         message: &'a str,
         title: &'a str,
+        alone: bool,
     ) -> BoxFut<'a, Result<String, (bool, String)>>;
 }
 
@@ -1762,18 +1765,32 @@ impl<R: Runtime> Lanes<R> {
             .ok_or_else(|| "thread_from must be discord:<room>/<message>".into())
     }
 
-    /// A thread for the lane from the owner's message, journaled before the request (DISC-OUT
-    /// req. 53-57).
-    async fn thread_for(&self, key: &str, title: &str, source: &str) -> Result<String, String> {
-        let (room, message) = Self::thread_source(source)?;
-        let fingerprint = crate::config::sha256_hex(format!("create:{room}:{title}").as_bytes());
+    /// The thread journal's entry for `source`.
+    async fn journal(&self, source: &str) -> Result<Option<JournalRow>, String> {
         let src = source.to_string();
-        let earlier = self
-            .env
+        self.env
             .store
             .read(move |r| r.journal(&src))
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string())
+    }
+
+    /// A thread for the lane from the owner's message, journaled before the request (DISC-OUT
+    /// req. 53-57). Discord gives a message one thread: once another lane's thread from it is
+    /// confirmed, this lane's thread is a thread of its own beside the message, journaled under
+    /// `<source>#<key>` (req. 55).
+    async fn thread_for(&self, key: &str, title: &str, source: &str) -> Result<String, String> {
+        let (room, message) = Self::thread_source(source)?;
+        let fingerprint = crate::config::sha256_hex(format!("create:{room}:{title}").as_bytes());
+        let first = self.journal(source).await?;
+        let alone = first
+            .as_ref()
+            .is_some_and(|j| j.state == "confirmed" && j.thread.is_some() && j.lane != key);
+        let entry = if alone {
+            format!("{source}#{key}")
+        } else {
+            source.to_string()
+        };
         let k = key.to_string();
         if let Some(other) = self
             .env
@@ -1781,10 +1798,15 @@ impl<R: Runtime> Lanes<R> {
             .read(move |r| r.journal_of_lane(&k))
             .await
             .map_err(|e| e.to_string())?
-            && other != source
+            && other != entry
         {
             return Err("this work session already has a thread creation".into());
         }
+        let earlier = if alone {
+            self.journal(&entry).await?
+        } else {
+            first
+        };
         if let Some(j) = earlier {
             return match (j.state.as_str(), j.thread) {
                 ("confirmed", Some(t)) if j.operation == fingerprint && j.lane == key => Ok(format!("discord:{t}")),
@@ -1792,7 +1814,7 @@ impl<R: Runtime> Lanes<R> {
             };
         }
         let journal = |state: &str, thread: Option<String>| LaneWrite::Journal {
-            source: source.to_string(),
+            source: entry.clone(),
             lane: key.to_string(),
             parent: room.to_string(),
             operation: fingerprint.clone(),
@@ -1805,7 +1827,7 @@ impl<R: Runtime> Lanes<R> {
             .await
             .map_err(|e| e.to_string())?;
         let cut: String = title.chars().take(100).collect();
-        match self.env.threads.create(room, message, &cut).await {
+        match self.env.threads.create(room, message, &cut, alone).await {
             Ok(thread) => {
                 self.env
                     .store
@@ -1819,7 +1841,7 @@ impl<R: Runtime> Lanes<R> {
                     .env
                     .store
                     .lanes(LaneWrite::JournalDrop {
-                        source: source.to_string(),
+                        source: entry.clone(),
                     })
                     .await;
                 Err(format!("thread not created: {why}"))
@@ -3058,5 +3080,129 @@ mod tests {
             may_answer(&Caller::Lead, None, &approve),
             "no such dialog: the session says so"
         );
+    }
+
+    const SOURCE: &str = "discord:100000000000000010/100000000000000040";
+
+    /// A thread client answering each creation with the next of `answers`, recording each as
+    /// (message, alone).
+    struct Making {
+        answers: Mutex<Vec<Result<String, (bool, String)>>>,
+        made: Mutex<Vec<(String, bool)>>,
+    }
+
+    impl Threads for Making {
+        fn post<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            _: &'a str,
+            _: &'a [attach::File],
+        ) -> BoxFut<'a, Posted> {
+            panic!("thread creation posts nothing here")
+        }
+
+        fn status<'a>(&'a self, _: &'a str, _: ThreadStatus) -> BoxFut<'a, Result<(), String>> {
+            panic!("thread creation sets no status")
+        }
+
+        fn create<'a>(
+            &'a self,
+            _: &'a str,
+            message: &'a str,
+            _: &'a str,
+            alone: bool,
+        ) -> BoxFut<'a, Result<String, (bool, String)>> {
+            self.made.lock().unwrap().push((message.to_string(), alone));
+            let answer = self.answers.lock().unwrap().remove(0);
+            Box::pin(std::future::ready(answer))
+        }
+    }
+
+    /// Lanes over `store` whose thread creations `threads` answers: a fresh one stands for the hub
+    /// after a restart.
+    fn making(
+        store: &Store,
+        dir: &Path,
+        threads: &Arc<Making>,
+    ) -> Arc<Lanes<crate::host::headless::Headless>> {
+        let (_, config) = watch::channel(Arc::new(Config::default()));
+        Lanes::new(Env {
+            config,
+            omp: Omp::new(),
+            event_stream: crate::jobs::Stream::new(store.clone(), Arc::new(Notify::new())),
+            store: store.clone(),
+            state_dir: dir.to_path_buf(),
+            events: Arc::new(|_| panic!("thread creation emits no events")),
+            make: Box::new(|_, _, _| panic!("thread creation starts no session")),
+            bridge_link: Arc::new(|| panic!("thread creation starts no bridge")),
+            lead_live: Arc::new(|| false),
+            lead_nudge: Arc::new(|| panic!("thread creation does not nudge the lead")),
+            threads: Arc::clone(threads) as Arc<dyn Threads>,
+        })
+    }
+
+    fn answers(list: Vec<Result<String, (bool, String)>>) -> Arc<Making> {
+        Arc::new(Making {
+            answers: Mutex::new(list),
+            made: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// Discord gives a message one thread: a second work session from the same message gets a
+    /// thread of its own beside it, journaled apart, and neither is made again after a restart.
+    #[tokio::test]
+    async fn a_second_session_from_one_message_gets_its_own_thread_once() {
+        let (store, _writer, dir) = crate::store::tests::open_temp("second-thread");
+        let threads = answers(vec![Ok("51".into()), Ok("52".into())]);
+        let lanes = making(&store, &dir, &threads);
+        assert_eq!(
+            lanes.thread_for("first", "First", SOURCE).await,
+            Ok("discord:51".to_string())
+        );
+        assert_eq!(
+            lanes.thread_for("second", "Second", SOURCE).await,
+            Ok("discord:52".to_string())
+        );
+        let message = "100000000000000040".to_string();
+        assert_eq!(
+            *threads.made.lock().unwrap(),
+            vec![(message.clone(), false), (message, true)]
+        );
+        assert_eq!(
+            lanes.journal(SOURCE).await.unwrap().map(|j| j.lane),
+            Some("first".to_string()),
+            "the message's own entry stays the first session's"
+        );
+        let restarted = making(&store, &dir, &threads);
+        assert_eq!(
+            restarted.thread_for("second", "Second", SOURCE).await,
+            Ok("discord:52".to_string())
+        );
+        assert_eq!(
+            restarted.thread_for("first", "First", SOURCE).await,
+            Ok("discord:51".to_string())
+        );
+        assert_eq!(threads.made.lock().unwrap().len(), 2, "nothing made again");
+    }
+
+    /// A creation from the message still in doubt is never followed by another: the second work
+    /// session is refused and nothing is made.
+    #[tokio::test]
+    async fn a_second_session_is_refused_while_its_messages_thread_is_pending() {
+        let (store, _writer, dir) = crate::store::tests::open_temp("pending-thread");
+        let threads = answers(vec![Err((true, "timed out".into()))]);
+        let lanes = making(&store, &dir, &threads);
+        let first = lanes.thread_for("first", "First", SOURCE).await;
+        assert!(
+            first.as_ref().is_err_and(|e| e.contains("left pending")),
+            "{first:?}"
+        );
+        let second = lanes.thread_for("second", "Second", SOURCE).await;
+        assert!(
+            second.as_ref().is_err_and(|e| e.contains("pending")),
+            "{second:?}"
+        );
+        assert_eq!(threads.made.lock().unwrap().len(), 1, "nothing made again");
     }
 }

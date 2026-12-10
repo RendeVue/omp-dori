@@ -317,6 +317,7 @@ mod tests {
             _: &'a str,
             _: &'a str,
             _: &'a str,
+            _: bool,
         ) -> BoxFut<'a, Result<String, (bool, String)>> {
             Box::pin(std::future::ready(Err((false, "not here".into()))))
         }

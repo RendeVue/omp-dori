@@ -456,8 +456,10 @@ overwrites as the message's channel, or its thread's parent); the post starts wi
 message, and its status is the post's tag; your own tags stay, and a post is never archived. From a
 channel with other overwrites (a private one, say), a DM, or when there is no such forum or it is
 gone, a work session's thread opens on your message and its status shows only on the ops panel's
-work-session line. Work session thread titles carry no status word (one an earlier version put there
-comes off at the next status change).
+work-session line. Discord gives a message one thread, so a second work session opened from the same
+message gets a thread of its own in that channel instead, whose first post links your message.
+Work session thread titles carry no status word (one an earlier version put there comes off at the
+next status change).
 
 No longer used: `others`, `others_alert` and `others_drop` (reports of other people's unanswered
 messages). They are accepted and ignored; `cataly config check` warns once for each, and they can be
