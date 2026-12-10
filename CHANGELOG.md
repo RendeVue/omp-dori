@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- A health file listed twice, in one health job or across two, is one check: it takes one strike per
+  tick, so the default two strikes need two bad ticks before `health.problem`, and its shortest
+  `max_age` applies.
+
 ## 0.2.14 (2026-12-11)
 
 ### Added

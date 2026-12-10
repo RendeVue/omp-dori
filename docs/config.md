@@ -1327,7 +1327,7 @@ as `host.low` and `host.cleared`; every other check as `health.problem` and `hea
 | Key | Type | Default | Allowed | What it does |
 |---|---|---|---|---|
 | `strikes` | integer | `2` | 1–5 | Consecutive bad ticks before a problem is reported. |
-| `files` | list of tables | `[]` | each `{ path = "<absolute>", max_age = "12h" }`; `max_age` 1m–8760h, default 12h | Files that must have changed within `max_age` (check `file.<path>`). |
+| `files` | list of tables | `[]` | each `{ path = "<absolute>", max_age = "12h" }`; `max_age` 1m–8760h, default 12h | Files that must have changed within `max_age` (check `file.<path>`). A path listed more than once, here or in another health job, is one check against its shortest `max_age`. |
 
 Events: `health.problem` (`check`, `detail`), `health.cleared` (`check`), `host.low` (`cause`:
 `disk`, `memory` or both; `detail`), `host.cleared`.
