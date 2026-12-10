@@ -75,7 +75,17 @@ mod tests {
 
     #[test]
     fn learns_secret_named_values_of_eight_characters_without_blanks() {
-        for name in ["OPENAI_API_KEY", "GH_PAT", "PGPASSWORD", "deploy_token"] {
+        for name in [
+            "OPENAI_API_KEY",
+            "GH_PAT",
+            "PGPASSWORD",
+            "deploy_token",
+            "CLIENT_SECRET",
+            "DB_PASSWD",
+            "SEED_PHRASE",
+            "STRIPE_APIKEY",
+            "SMTP_PASS",
+        ] {
             assert!(secret_name(name), "{name}");
         }
         for name in ["KEY_FILE", "TOKEN_LIMIT", "PATH", "MONKEY"] {
@@ -96,7 +106,7 @@ mod tests {
     }
 
     /// A value stays masked when its source gives another later (a token changed in its file),
-    /// and is kept once however often it is learned.
+    /// and is kept once however often it is learned; a value inside another is masked with it.
     #[test]
     fn keeps_each_value_once_for_the_life_of_the_hub() {
         learn("kept-b1-value");
@@ -104,6 +114,9 @@ mod tests {
         learn("kept-b1-value");
         let shown = mask_known("kept-b1-value kept-b2-value");
         assert_eq!(shown, "[masked] [masked]");
+        learn("kept-c1-value-tail");
+        learn("pt-c1-value");
+        assert_eq!(mask_known("kept-c1-value-tail"), "[masked]");
         let known = KNOWN.read().unwrap();
         assert_eq!(known.iter().filter(|v| *v == "kept-b1-value").count(), 1);
     }

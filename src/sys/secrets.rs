@@ -323,6 +323,8 @@ mod tests {
             "{shown}"
         );
         assert!(!mask_all("my password: Kx9-velvet-77 and Kx9-velvet-77").contains("velvet"));
+        let beside = format!("ghp_{} Kx9-velvet-77", "a1".repeat(18));
+        assert_eq!(mask(&beside), "[masked] [masked]");
     }
 
     #[test]
