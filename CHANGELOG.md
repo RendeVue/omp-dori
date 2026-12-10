@@ -1,9 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.2.13 (2026-12-10)
 
 ### Upgrade notes
 
+- OMP 19.4.8 is still the newest tested release; 19.1.1 is still the minimum. The contract
+  suite also passes on OMP 19.4.10.
 - The 0.2.10 command spellings, kept with a warning in 0.2.11 and 0.2.12, are gone. `cataly lead …`,
   `cataly lane …`, `slot`, `limits`, `stats`, `pr follow|unfollow`, `job enable|disable|list`,
   `voice restart|status`, `worker list`, `lane list|board|status`, `discord|telegram|slack status`,
