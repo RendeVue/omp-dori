@@ -1289,23 +1289,6 @@ impl Reads {
             .optional()
     }
 
-    /// Whether an owner message in `room` was admitted after `since_ms`: a phone escalation for a
-    /// question asked there is dropped once he answers in that room.
-    pub(crate) fn owner_spoke_since(
-        &self,
-        relay: &str,
-        room: &str,
-        since_ms: i64,
-    ) -> rusqlite::Result<bool> {
-        self.0.query_row(
-            "SELECT EXISTS(SELECT 1 FROM owed_replies WHERE relay = ?1 AND room = ?2 \
-             AND admitted_ms > ?3) OR EXISTS(SELECT 1 FROM handoffs WHERE relay = ?1 \
-             AND room = ?2 AND created_ms > ?3 AND target = ?4)",
-            params![relay, room, since_ms, inbox::LEAD],
-            |r| r.get(0),
-        )
-    }
-
     /// Hand-offs to the lead whose answer is still to be read or posted, oldest first. A lane
     /// answers in its own thread, so its hand-offs never get a lead answer. One in doubt counts
     /// only while an answer the lead gave to it is being posted.
@@ -1338,6 +1321,23 @@ impl Reads {
                 handoff_from_row,
             )
             .optional()
+    }
+
+    /// Whether an owner message in `room` was admitted after `since_ms`: a phone escalation for a
+    /// question asked there is dropped once he answers in that room.
+    pub(crate) fn owner_spoke_since(
+        &self,
+        relay: &str,
+        room: &str,
+        since_ms: i64,
+    ) -> rusqlite::Result<bool> {
+        self.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM owed_replies WHERE relay = ?1 AND room = ?2 \
+             AND admitted_ms > ?3) OR EXISTS(SELECT 1 FROM handoffs WHERE relay = ?1 \
+             AND room = ?2 AND created_ms > ?3 AND target = ?4)",
+            params![relay, room, since_ms, inbox::LEAD],
+            |r| r.get(0),
+        )
     }
 
     /// Original transcripts of recently delivered requests, restricted to proven retired leads.
