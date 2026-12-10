@@ -62,6 +62,8 @@ pub(crate) struct StartSpec {
     pub(crate) target: Target,
     /// The OMP session ID a resume must bind (HOST req. 10).
     pub(crate) expected_id: Option<String>,
+    /// The current persisted recovery episode's end on the monotonic clock; absent for a fresh start.
+    pub(crate) recovery_deadline: Option<tokio::time::Instant>,
     pub(crate) instructions: Option<PathBuf>,
     /// The inspection profile of a review lane (OPC-46), rendered by the hosted-tool policy.
     pub(crate) look_only: bool,
@@ -147,6 +149,68 @@ pub(crate) enum Timing {
     Idle,
     Working,
     Any,
+}
+
+/// A managed Superkit workflow selected by the lead, never inferred from delivery text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum Workflow {
+    Super,
+    SuperPlan,
+    SuperRun,
+    SuperResearch,
+    SuperGraph,
+    Superstack,
+    Orchestrate,
+    Workflowz,
+    Jevify,
+}
+
+impl Workflow {
+    pub(crate) const ALL: [Self; 9] = [
+        Self::Super,
+        Self::SuperPlan,
+        Self::SuperRun,
+        Self::SuperResearch,
+        Self::SuperGraph,
+        Self::Superstack,
+        Self::Orchestrate,
+        Self::Workflowz,
+        Self::Jevify,
+    ];
+    pub(crate) const NAMES: &[&str] = &[
+        Self::Super.name(),
+        Self::SuperPlan.name(),
+        Self::SuperRun.name(),
+        Self::SuperResearch.name(),
+        Self::SuperGraph.name(),
+        Self::Superstack.name(),
+        Self::Orchestrate.name(),
+        Self::Workflowz.name(),
+        Self::Jevify.name(),
+    ];
+
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Super => "super",
+            Self::SuperPlan => "super-plan",
+            Self::SuperRun => "super-run",
+            Self::SuperResearch => "super-research",
+            Self::SuperGraph => "super-graph",
+            Self::Superstack => "superstack",
+            Self::Orchestrate => "orchestrate",
+            Self::Workflowz => "workflowz",
+            Self::Jevify => "jevify",
+        }
+    }
+
+    pub(crate) fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|w| w.name() == name)
+    }
+
+    pub(crate) fn requires_skill(self) -> bool {
+        !matches!(self, Self::Orchestrate | Self::Workflowz | Self::Jevify)
+    }
 }
 
 /// One delivery into a session (HOST req. 49-53).
@@ -496,6 +560,19 @@ pub(crate) trait Control: Send + Sync + 'static {
         std::future::ready(Err("subagent status requires a headless OMP session".into()))
     }
     fn deliver(&self, delivery: Delivery) -> impl Future<Output = DeliverOutcome> + Send;
+    /// The managed selections this session actually advertises.
+    fn workflows(&self) -> impl Future<Output = Vec<Workflow>> + Send {
+        std::future::ready(Vec::new())
+    }
+    fn deliver_workflow(
+        &self,
+        _delivery: Delivery,
+        _workflow: Workflow,
+    ) -> impl Future<Output = DeliverOutcome> + Send {
+        std::future::ready(DeliverOutcome::Refused(
+            "this session does not support managed workflows".into(),
+        ))
+    }
     /// Interrupts the running turn; with `turn`, only while the turn running is still that one
     /// ([`running_turn`]), checked once the state is read back, right before the abort.
     fn interrupt(&self, turn: Option<i64>) -> impl Future<Output = Result<String, String>> + Send;

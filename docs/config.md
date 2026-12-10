@@ -329,6 +329,7 @@ usable by hosted code. See [the safety limits](../DESIGN.md#92-accidental-spend-
 | Key | Type | Default | Allowed | What it does |
 |---|---|---|---|---|
 | `cap` | integer | `8` | 1–32 | Live OMP sessions at most, all roles together. |
+| `superkit_auto_update` | boolean | `true` | | After the owner enables Superkit, fetch and install verified stable releases. `false` keeps the existing installation without making release requests. |
 | `credentials` | list of strings | `[]` | environment variable names: upper-case letters, digits, `_`, not starting with a digit, not starting with `CATALY_` | Variables passed from the hub's environment to OMP (provider keys). Nothing else is passed. A name the hosted policy pins (`PI_PY`, `PI_JS`) gets the overlay's value instead. |
 | `extra_flags` | list of strings | `[]` | `--name` or `--name=value` only | Extra OMP command-line flags. Refused: flags the hub sets itself (`--mode`, `--session-dir`, `--resume`/`-r`, `--continue`/`-c`, `--restore`, `--fork`, `--print`/`-p`, `--goal`, `--plan`, `--approval-mode`, `--auto-approve`, `--yolo`, `--cwd`, `--config`, `--model`, `--thinking`, `--append-system-prompt`, `--system-prompt`, `--tools`, `--no-session`), `--extension`, and anything starting with `approval` or containing `approve`. |
 | `spend_phrases` | list of strings | `[]` | any; matched case-insensitively, blanks dropped | Extra phrases that mark an OMP dialog as an offer to spend money, beside the built-in ones. Such dialogs are never accepted for you. |
@@ -342,6 +343,49 @@ cap = 6
 credentials = ["ANTHROPIC_API_KEY"]
 extra_flags = ["--no-skills"]
 ```
+
+### Managed Superkit
+
+The gateway checks the [official Superkit releases](https://github.com/dbc-hbin/omp-superkit/releases)
+at startup and every ten minutes while managed Superkit and `superkit_auto_update` are on.
+Cataly verifies the release, extracts it with a 64 MiB limit, and tests loading it in stock OMP
+without a model request before switching versions. The hub log records
+the installed version or why a candidate was refused. If no compatible release has been
+installed, Cataly starts sessions without managed Superkit.
+An SSH worker needs access to official GitHub release and source endpoints to fill its cache.
+Cataly accepts [GitHub immutable releases](https://docs.github.com/en/code-security/concepts/supply-chain-security/immutable-releases)
+and the publisher's mutable releases that name an exact Git commit. For a mutable release, Cataly
+compares tracked files against that commit, checks generated Python against its pinned upstream
+source, and rechecks the tag and ZIP digest before loading and again before activating. Generated
+frontend references and data, including model-readable instructions, are trusted as official
+publisher content covered by the ZIP digest; Cataly does not independently reproduce them.
+A failed verification does not replace the last verified version.
+
+Send `/superkit on` or `/superkit off` in a watched Discord room or an admitted Telegram
+conversation. Discord offers the command in its command picker when the app takes interactions on
+the Gateway. Telegram also accepts `/superkit@your_bot on`. In Slack, mention the bot with
+`/superkit on` or `/superkit off` in an admitted conversation. For a native Slack slash command,
+configure `/superkit` on the Slack app, grant the `commands` bot scope, and reinstall the app in
+the workspace. You can also ask the lead directly, for example, “Turn off Superkit for Cataly” or
+“카탈리 슈퍼킷 꺼 줘.” Only the configured owner can change the setting, even on a relay that
+admits messages from other members.
+
+Managed Superkit is off until the owner enables it. Upgrading an unchanged installation does
+not contact GitHub for Superkit or load a cached copy. An explicit on or off choice survives
+upgrades and restarts. Changes take effect the next time Cataly starts
+an OMP process, including a resumed session. Existing sessions keep their loaded revision.
+The switch does not change independently installed OMP extensions, and look-only work sessions do
+not load managed Superkit. Loading the package does not activate `/super` or `/superstack`.
+
+With Superkit on, the lead can select a workflow for authorized work in a compatible headless lane.
+Examples include `super-plan` for a plan and `super-research` for an investigation that needs
+independent sources. You do not have to type either command. The lead uses the `workflow` field of
+`work.open` or `work.send`; ordinary messenger text does not execute an OMP command. An existing
+lane lists the workflows it can accept in `work.status`. The selection does not change what it
+may do or approve.
+The same field can select a one-turn magic keyword: `superstack` for procedure selection,
+`orchestrate` for coordinated implementation, `workflowz` for independent batches, or `jevify`
+for rubric-based bulk classification. A quoted keyword is not a request to activate it.
 
 ## `[cataly]`
 

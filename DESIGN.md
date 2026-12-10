@@ -247,6 +247,11 @@ time with immediate "busy" refusal; delivery receipts keyed by request ID (HOST-
   may not touch any of these.
 - The bridge is found through OMP's global extension folder (11.2), not passed with `-e`. Passing `-e` as
   well would load it twice. Health fails, and starts are refused, if the extension link is missing or stale.
+- Managed Superkit is independent of the bridge. Headless and Tern pass the verified package root with `-e`
+  for new or resumed chat and ordinary work sessions, not look-only sessions. Compatible workers fetch the
+  same pinned release directly and probe it using their own OMP before passing it to their child. A missing or incompatible
+  package never stops a session from starting. Cataly's role skills accompany the hosted session even
+  when the managed extension is off.
 - Overlay file (written once per hub run, mode 0600): `ask.timeout: 0`; `goal.continuationModes` including
   `rpc`; all five saved-reset keys `no`; `retry.modelFallback: true` and `retry.fallbackRevertPolicy:
   cooldown-expiry` (both OMP's defaults, pinned so an owner config cannot silently differ); `retry.fallbackOn`
@@ -821,6 +826,7 @@ checked on crates.io on 2026-11-25.
 | jiff | Unlicense OR MIT | IANA time zones, DST gaps and repeats (WS req. 52), ISO instants |
 | regex | MIT OR Apache-2.0 | A linear-time engine for owner-supplied patterns: shell rules, stream filters, secret patterns, spend phrases |
 | unicode-width | MIT OR Apache-2.0 | Unicode tables for display width |
+| zip (`deflate-flate2-zlib-rs`, no defaults) | MIT | Reads stored and deflated Superkit ZIPs while Cataly caps extracted bytes; no system unzip |
 | rustix (fs, process) | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | Safe `statvfs`, `getrusage` and `kill(SIGTERM)` to own children without `unsafe` |
 | sysctl (macOS only) | MIT | Safe in-process reads of host memory, memory level and load average; brings byteorder, enum-as-inner and heck |
 
@@ -986,6 +992,20 @@ rest on the registry's own integrity check, not on the release signature (11.4).
 
 ### 11.3 Update check and rollback
 
+- Managed Superkit is opt-in. Without an explicit owner choice the gateway neither fetches nor
+  loads it. While enabled, the gateway checks stable releases on startup and every ten minutes
+  without holding up stock session startup. It
+  verifies the official ZIP digest and licence, enforces a 64 MiB extraction limit, and checks ancestry
+  from the installed pin after the compiled seed. GitHub immutable releases lock the tag and asset.
+  A mutable release must name the exact tag commit; Cataly compares tracked files to its Git tree, checks
+  generated Python against its pinned upstream source, and rechecks the release and tag before loading
+  and again before activation, even when reusing an earlier staged copy.
+  Generated frontend references and data (including model-readable instructions) rely on publisher
+  trust and the official ZIP digest, not an independently reproduced build. Cataly admits the staged
+  package only if an isolated stock OMP loads it without extension errors.
+  Installation makes no model request. The owner-only `/superkit on|off` and the lead's owner-bound
+  `superkit.set` share a durable launch policy. The gateway leaves running OMP processes and old package
+  directories untouched; the next process start observes the new policy and active revision.
 - The hub checks GitHub's newest stable Cataly release once per 24 h (first check 10 min after start, 15 s,
   1 MiB) and posts one owner notice per new version, never for a version the owner rolled back from. The
   release repository also holds prereleases and releases of other software: the check reads the list of the

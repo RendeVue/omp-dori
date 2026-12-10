@@ -449,6 +449,7 @@ impl<R: Relay, T: Runtime> Round<R, T> {
                 .read(|r| {
                     Ok(r.queue_waiting(R::NAME)?
                         || !r.answers_open(R::NAME)?.is_empty()
+                        || !r.controls_posting(R::NAME)?.is_empty()
                         || !r.restart_results_pending(R::NAME)?.is_empty())
                 })
                 .await
@@ -536,6 +537,9 @@ impl<R: Relay, T: Runtime> Round<R, T> {
             }
         };
         if let Some(step) = self.pipeline.core.resume(row, &inbound, read_at).await? {
+            return Ok(step);
+        }
+        if let Some(step) = self.pipeline.superkit(row, &inbound).await? {
             return Ok(step);
         }
         self.pipeline

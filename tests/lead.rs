@@ -1830,8 +1830,7 @@ fn a_failed_fresh_start_keeps_the_old_conversation_held_for_the_owner() {
 }
 
 /// Rewrites a stopped hub's store as 0.2.7 left a 0.2.6 history: the anchored conversation also
-/// bound earlier in another folder on `file`, 0011's ambiguity hold, schema 12 (without 0014's
-/// `outbox_parts.files` and 0015's lane run indexes).
+/// bound earlier in another folder on `file`, 0011's ambiguity hold, and the schema at version 12.
 fn as_0_2_7_held(hub: &TestHub, file: &str) {
     let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
     db.busy_timeout(Duration::from_secs(10)).unwrap();
@@ -1858,6 +1857,8 @@ fn as_0_2_7_held(hub: &TestHub, file: &str) {
          ALTER TABLE outbox_parts DROP COLUMN attempted_ms; \
          ALTER TABLE event_deliveries DROP COLUMN retry_done; \
          ALTER TABLE event_deliveries DROP COLUMN attempted_ms; DROP TABLE restart_follow_ups; \
+         ALTER TABLE owed_replies DROP COLUMN original_owner_sent_ms; \
+         ALTER TABLE owed_replies DROP COLUMN superkit_text; \
          PRAGMA user_version = 12;",
     )
     .unwrap();

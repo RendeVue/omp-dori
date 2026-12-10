@@ -607,6 +607,12 @@ async fn serve(paths: &Paths, config: Config, store: Store) -> u8 {
     if crate::sys::fault::named("people_late") {
         jobs.ctx().ops.asked().await;
     }
+    {
+        let (jobs, state, stop) = (jobs.clone(), paths.state_dir.clone(), shutdown_rx.clone());
+        supervisor.spawn("superkit", move || {
+            crate::omp::superkit::run(jobs.clone(), state.clone(), stop.clone())
+        });
+    }
     let (lead, lanes, agent_start, relays) = sessions(
         paths,
         &jobs,
@@ -761,7 +767,7 @@ fn sessions(
         events: Arc::clone(&events),
         store: store.clone(),
         state_dir: paths.state_dir.clone(),
-        make: runtime(paths, &agent_start, links),
+        make: runtime(paths, &agent_start, links, store),
     });
     {
         let (lead, stop) = (Arc::clone(&lead), shutdown.clone());
@@ -890,6 +896,7 @@ fn runtime(
     paths: &Paths,
     agent_start: &Latency,
     links: &Arc<crate::host::bridge::Links>,
+    store: &Store,
 ) -> crate::host::lead::Factory<Hosted> {
     let (state, socket, logs, spill) = (
         paths.state_dir.clone(),
@@ -899,6 +906,7 @@ fn runtime(
     );
     let agent_start = agent_start.clone();
     let links = Arc::clone(links);
+    let store = store.clone();
     Box::new(move |config: &Config, exe: &Path, kind: RuntimeKind| {
         if kind == RuntimeKind::Tern {
             return Hosted::Tern(crate::host::tern::Tern {
@@ -911,6 +919,7 @@ fn runtime(
                 extra_flags: config.sessions.extra_flags.clone(),
                 agent_start: agent_start.clone(),
                 links: Arc::clone(&links),
+                store: store.clone(),
             });
         }
         Hosted::Headless(Headless {
@@ -923,6 +932,7 @@ fn runtime(
             spend_phrases: config.sessions.spend_phrases.clone(),
             agent_start: agent_start.clone(),
             links: Arc::clone(&links),
+            store: store.clone(),
         })
     })
 }
@@ -948,7 +958,7 @@ fn lanes(
         state_dir: paths.state_dir.clone(),
         events: Arc::clone(events),
         event_stream: jobs.stream().clone(),
-        make: runtime(paths, agent_start, links),
+        make: runtime(paths, agent_start, links, store),
         bridge_link: Arc::new(crate::omp::extension::check),
         lead_live: Arc::new(move || lead.snapshot().is_some()),
         lead_nudge: Arc::new(move || nudged.nudge()),

@@ -40,7 +40,11 @@ const HEARTBEAT: Duration = Duration::from_secs(15);
 const SILENT: Duration = Duration::from_secs(45);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// The guidance appended to the lead's system prompt (EXT req. 36-37, OPC list).
-pub(crate) const LEAD_GUIDANCE: &str = include_str!("../../assets/lead.md");
+pub(crate) const LEAD_GUIDANCE: &str = concat!(
+    include_str!("../../assets/lead.md"),
+    "\n\n",
+    include_str!("../../assets/skills/superkit-lead/SKILL.md"),
+);
 /// Obligations listed in one stop notice (DISC-OUT req. 35).
 const STOP_LIST: usize = 5;
 /// What the lead sees when rule 0 refuses its shell command (DESIGN 9.2): what, why, what to say.
@@ -69,12 +73,18 @@ struct Hello {
     marker: bool,
     /// Newer extensions can execute the renamed tools; older peers require their original names.
     renamed_tools: bool,
+    /// Prompt hint from the launch environment. Tool authorization does not use it.
+    managed_superkit: bool,
     /// A separate-realm subagent names its parent session (EXT req. 9).
     parent: String,
 }
 
 /// The guidance appended to a lane's system prompt (EXT req. 36-37, OPC lane part).
-pub(crate) const LANE_GUIDANCE: &str = include_str!("../../assets/lane.md");
+pub(crate) const LANE_GUIDANCE: &str = concat!(
+    include_str!("../../assets/lane.md"),
+    "\n\n",
+    include_str!("../../assets/skills/superkit-work/SKILL.md"),
+);
 /// The guidance appended to a subagent's system prompt, lead's or lane's (EXT req. 36): what it
 /// never does through any tool. Its parent's guidance never reaches it.
 pub(crate) const SUB_GUIDANCE: &str = include_str!("../../assets/sub.md");
@@ -660,6 +670,12 @@ fn welcome(key: &str, hello: &Hello, lane: Option<&(String, String)>) -> Value {
     };
     let guidance = if sub {
         SUB_GUIDANCE
+    } else if !hello.managed_superkit {
+        if lane.is_some() {
+            include_str!("../../assets/lane.md")
+        } else {
+            include_str!("../../assets/lead.md")
+        }
     } else if lane.is_some() {
         LANE_GUIDANCE
     } else {

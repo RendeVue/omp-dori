@@ -414,6 +414,7 @@ fn lead_spec(
         thinking: settings.thinking.clone(),
         target,
         expected_id,
+        recovery_deadline: None,
         instructions: settings.instructions.clone(),
         look_only: false,
         worker: None,
@@ -970,7 +971,8 @@ impl<R: Runtime> Lead<R> {
         *self.restarts() = Restarts::default();
         self.recovery().end("bound", None).await?;
         self.keep_restart_hold("").await?;
-        self.launch(fresh, true, None).await
+        // Keep the startup state machine out of the common control request's future.
+        Box::pin(self.launch(fresh, true, None)).await
     }
 
     /// Under the start lock; `again` is the session an already scheduled restart resumes. `owner`
@@ -1011,15 +1013,21 @@ impl<R: Runtime> Lead<R> {
         } = self.target(&settings, fresh, owner, set, again).await?;
         self.overlay(&config)?;
         // Last before the attempt: a refusal above never spends the recovery episode.
-        if let Some(id) = &expected
-            && let Err(reason) = self
+        let recovery_deadline = if let Some(id) = &expected {
+            match self
                 .recovery()
                 .admit(id, self.startup_cancel.subscribe())
                 .await
-        {
-            self.set_phase(Phase::Held, Some(reason.clone()));
-            return Err(reason);
-        }
+            {
+                Ok(episode) => Some(super::startup::episode_deadline(episode.deadline_ms)),
+                Err(reason) => {
+                    self.set_phase(Phase::Held, Some(reason.clone()));
+                    return Err(reason);
+                }
+            }
+        } else {
+            None
+        };
         let kind = runtime.unwrap_or(config.sessions.runtime);
         if kind != config.sessions.runtime {
             log::info(
@@ -1033,7 +1041,8 @@ impl<R: Runtime> Lead<R> {
         let quota = self.kept_quota().await?;
         let handle = super::random_hex(8);
         let runtime = (self.env.make)(&config, &exe, kind);
-        let spec = lead_spec(handle.clone(), &settings, cwd, target, expected, quota);
+        let mut spec = lead_spec(handle.clone(), &settings, cwd, target, expected, quota);
+        spec.recovery_deadline = recovery_deadline;
         self.record_attempt(&spec, runtime.kind()).await?;
         self.set_phase(Phase::Starting, None);
         self.attempt().started_ms = Some(now_ms());
@@ -1965,6 +1974,7 @@ impl<R: Runtime> Lead<R> {
                     delivery,
                     rows,
                     reason,
+                    ..
                 } => {
                     log::warn(
                         "delivery failed",

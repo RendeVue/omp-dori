@@ -6,6 +6,7 @@ pub(crate) mod extension;
 pub(crate) mod launch;
 pub(crate) mod probe;
 pub(crate) mod rpc;
+pub(crate) mod superkit;
 pub(crate) mod tools;
 pub(crate) mod transcript;
 pub(crate) mod usage;
@@ -91,12 +92,15 @@ fn child_env_with(lookup: impl Fn(&str) -> Option<String>) -> Vec<(&'static str,
 
 /// Resolves the configured executable: an absolute path as it is, a bare name on `PATH`.
 pub(crate) fn resolve(setting: &str) -> Option<PathBuf> {
+    resolve_with_path(setting, std::env::var_os("PATH").as_deref())
+}
+
+pub(crate) fn resolve_with_path(setting: &str, path: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
     let candidate = Path::new(setting);
     if candidate.is_absolute() {
         return candidate.is_file().then(|| candidate.to_path_buf());
     }
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
+    std::env::split_paths(path?)
         .map(|dir| dir.join(setting))
         .find(|p| is_executable(p))
 }

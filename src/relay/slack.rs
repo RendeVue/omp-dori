@@ -38,15 +38,17 @@ use tokio_tungstenite::tungstenite::Message as Frame;
 
 use super::http::{self, Base, Kind, Outcome, Policy, Request};
 use super::intake::{self, Env, Round, Shared, Stop};
-use super::pipeline::Pipeline;
+use super::pipeline::{Pipeline, superkit_notice};
+use super::superkit::Command;
 use super::text::{self, Checks};
 use super::{Facts, Inbound, PartOutcome, Relay};
 use crate::config::Config;
 use crate::config::relays::slack_channel;
 use crate::host::Runtime;
 use crate::log;
-use crate::store::Store;
+use crate::store::lead::{LeadDone, LeadWrite, SuperkitSource};
 use crate::store::relay::{Arrived, PositionRow, QueueRow, RelayWrite, slack_mpim_flag};
+use crate::store::{Store, StoreError};
 use crate::sys::backoff::Backoff;
 use crate::sys::now_ms;
 
@@ -645,6 +647,8 @@ async fn transfer(api: &Api, url: &str, bytes: Vec<u8>) -> Result<(), ApiError> 
 pub(crate) struct SlackRelay {
     pub(crate) api: Arc<Api>,
     store: Store,
+    owner: String,
+    mention: String,
     checks: Checks,
     shared: Arc<Shared>,
     /// Cleared when the app lacks the reactions scope (SLACK req. 48).
@@ -735,13 +739,23 @@ impl Relay for SlackRelay {
             seq: row.seq,
             reply_to: None,
             plain: attachments.is_empty(),
-            // `message_changed` is dropped before this (DISC-IN req. 43a).
-            edited: false,
+            authenticated_owner: m.get("user").and_then(Value::as_str) == Some(self.owner.as_str())
+                && m.get("bot_id").is_none(),
+            // Live `message_changed` events are dropped; history returns the edited message.
+            edited: m.get("edited").is_some_and(|edit| !edit.is_null()),
             stable: format!("{}|{text}|{attachments:?}", row.message),
             text,
             data: Vec::new(),
             attachments,
         })
+    }
+
+    fn control_text<'a>(&self, _row: &QueueRow, text: &'a str) -> Option<&'a str> {
+        Some(
+            text.trim_start()
+                .strip_prefix(self.mention.as_str())
+                .unwrap_or(text),
+        )
     }
 
     /// A request at the top of a channel is answered in its own thread, every part and every
@@ -897,6 +911,8 @@ async fn start<T: Runtime>(
     let relay = Arc::new(SlackRelay {
         api: Arc::clone(&api),
         store: env.store.clone(),
+        owner,
+        mention: format!("<@{account}>"),
         checks: config.outgoing.clone(),
         shared: Arc::clone(&shared),
         receipts: AtomicBool::new(true),
@@ -911,6 +927,7 @@ async fn start<T: Runtime>(
     round.recovering(None).await;
     let socket = Socket {
         api,
+        team,
         account,
         senders: settings.senders(),
         shared: Arc::clone(&shared),
@@ -958,9 +975,18 @@ fn socket_url(url: &str, loopback: bool) -> Option<(bool, String, u16)> {
 
 /// Acknowledges an admitted or dropped envelope. On failure the caller drops the connection,
 /// keeping the admitted message even if Slack has to redeliver its envelope.
-async fn acknowledge(ws: &mut http::WebSocket, envelope: &str) -> Result<(), String> {
-    let ack = json!({"envelope_id": envelope}).to_string();
-    match tokio::time::timeout(ACK_WITHIN, ws.send(Frame::text(ack))).await {
+async fn acknowledge(
+    ws: &mut http::WebSocket,
+    envelope: &str,
+    text: Option<&str>,
+) -> Result<(), String> {
+    let ack = match text {
+        Some(text) => {
+            json!({"envelope_id": envelope, "payload": {"response_type": "ephemeral", "text": text}})
+        }
+        None => json!({"envelope_id": envelope}),
+    };
+    match tokio::time::timeout(ACK_WITHIN, ws.send(Frame::text(ack.to_string()))).await {
         Ok(Ok(())) => Ok(()),
         Ok(Err(e)) => Err(format!("acknowledgement not sent: {e}")),
         Err(_) => Err("acknowledgement not sent within 500 ms".into()),
@@ -977,6 +1003,7 @@ enum Down {
 /// The Socket Mode connection and its catch-up reads.
 struct Socket<T: Runtime> {
     api: Arc<Api>,
+    team: String,
     account: String,
     senders: Vec<String>,
     shared: Arc<Shared>,
@@ -1107,26 +1134,119 @@ impl<T: Runtime> Socket<T> {
                 }
                 _ => {}
             }
-            if let Some(envelope) = v.get("envelope_id").and_then(Value::as_str) {
-                if let Some(event) = v
-                    .get("payload")
-                    .and_then(|p| p.get("event"))
-                    .filter(|_| v.get("type").and_then(Value::as_str) == Some("events_api"))
-                {
-                    // Only admitted or deliberately dropped events are safe to acknowledge.
-                    // A failed or timed-out admission must remain eligible for redelivery.
-                    if !matches!(
-                        tokio::time::timeout(ADMIT_WITHIN, self.event(event, read_at)).await,
-                        Ok(true)
-                    ) {
-                        continue;
-                    }
-                }
-                if let Err(e) = acknowledge(&mut ws, envelope).await {
-                    return Down::Again(e);
-                }
+            let Some(envelope) = v.get("envelope_id").and_then(Value::as_str) else {
+                continue;
+            };
+            let Ok(reply) = self.admit_envelope(&v, read_at).await else {
+                continue;
+            };
+            if let Err(e) = acknowledge(&mut ws, envelope, reply.as_deref()).await {
+                return Down::Again(e);
             }
         }
+    }
+
+    /// Returns a response to acknowledge, or leaves a failed admission eligible for redelivery.
+    async fn admit_envelope(
+        &self,
+        envelope: &Value,
+        read_at: Instant,
+    ) -> Result<Option<String>, ()> {
+        match envelope.get("type").and_then(Value::as_str) {
+            Some("events_api") => {
+                if let Some(event) = envelope.get("payload").and_then(|p| p.get("event"))
+                    && !matches!(
+                        tokio::time::timeout(ADMIT_WITHIN, self.event(event, read_at)).await,
+                        Ok(true)
+                    )
+                {
+                    return Err(());
+                }
+                Ok(None)
+            }
+            Some("slash_commands")
+                if envelope
+                    .get("accepts_response_payload")
+                    .and_then(Value::as_bool)
+                    == Some(true) =>
+            {
+                let reply =
+                    tokio::time::timeout(ADMIT_WITHIN, self.slash_command(envelope, now_ms()))
+                        .await
+                        .map_err(|_| ())?;
+                reply.transpose().map_err(|e| {
+                    log::warn(
+                        "Slack command admission failed",
+                        &[("error", &e.to_string())],
+                    );
+                })
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// A native `/superkit` configured on the Slack app is delivered on the authenticated socket.
+    /// Its short-lived Slack trigger ID is independent of the envelope's delivery attempts.
+    async fn slash_command(
+        &self,
+        envelope: &Value,
+        received_ms: i64,
+    ) -> Option<Result<String, StoreError>> {
+        let envelope_id = envelope
+            .get("envelope_id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty() && id.len() <= 512)?;
+        let payload = envelope.get("payload")?;
+        let field = |key| payload.get(key).and_then(Value::as_str);
+        if field("command") != Some("/superkit") || field("team_id") != Some(self.team.as_str()) {
+            return None;
+        }
+        let room = field("channel_id").filter(|c| slack_channel(c))?;
+        let id = field("trigger_id").filter(|s| {
+            !s.is_empty()
+                && s.len() <= 512
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        })?;
+        let user = field("user_id")?;
+        let command = if user == self.round.pipeline.relay.owner.as_str() {
+            Command::arguments(field("text").unwrap_or(""))
+        } else {
+            Command::OwnerOnly
+        };
+        intake::touched(&self.shared);
+        let language = self.round.pipeline.core.superkit_language();
+        let Command::Set(enabled) = command else {
+            return Some(Ok(superkit_notice(command, language).into()));
+        };
+        // Slack's documented slash envelope has neither an issue timestamp nor retry metadata.
+        // The writer uses the first observation of its opaque IDs; an envelope marked as a retry
+        // cannot supply a new admission time, and a known trigger or envelope is never re-admitted.
+        let first = envelope
+            .get("retry_attempt")
+            .is_none_or(|n| n.as_u64() == Some(0))
+            && envelope
+                .get("retry_reason")
+                .is_none_or(|why| why.as_str() == Some(""));
+        Some(
+            self.store
+                .lead(LeadWrite::SlackSuperkit {
+                    source: SuperkitSource {
+                        relay: NAME.into(),
+                        room: room.into(),
+                        message: id.into(),
+                    },
+                    envelope_id: envelope_id.into(),
+                    first_received_ms: first.then_some(received_ms),
+                    enabled,
+                })
+                .await
+                .map(|done| match done {
+                    LeadDone::Done => superkit_notice(command, language).into(),
+                    LeadDone::Refused(why) => why,
+                    LeadDone::Count(_) => "the store did not confirm the Superkit setting".into(),
+                }),
+        )
     }
 
     /// One live event: gate, then the durable queue (SLACK req. 41-44). True means safe to ack.
@@ -1394,6 +1514,8 @@ mod tests {
         let relay = Arc::new(SlackRelay {
             api: Arc::clone(&api),
             store: store.clone(),
+            owner: "U0OWNER".into(),
+            mention: "<@U0SELF>".into(),
             checks: Checks::default(),
             shared: Arc::clone(&shared),
             receipts: AtomicBool::new(true),
@@ -1413,6 +1535,7 @@ mod tests {
         ));
         let socket = Socket {
             api,
+            team: "T0TEAM".into(),
             account: "U0SELF".into(),
             senders: vec!["U0OWNER".into()],
             shared,
@@ -1453,6 +1576,111 @@ mod tests {
             .unwrap();
         drop(stream);
         listener.accept().await.unwrap().0
+    }
+
+    #[tokio::test]
+    async fn a_slack_superkit_retry_cannot_replace_a_newer_setting() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = Base::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let (socket, writer, _dir) = socket(base);
+        let store = socket.store.clone();
+        let newer = now_ms() - 100;
+        assert_eq!(
+            store
+                .lead(LeadWrite::Superkit {
+                    source: SuperkitSource {
+                        relay: "discord".into(),
+                        room: "room".into(),
+                        message: "newer-command".into(),
+                    },
+                    sent_ms: newer,
+                    enabled: true,
+                    cited: false,
+                })
+                .await
+                .unwrap(),
+            LeadDone::Done
+        );
+        let mut envelope = json!({
+            "type": "slash_commands", "accepts_response_payload": true, "envelope_id": "original",
+            "payload": {"team_id": "T0TEAM", "channel_id": "C1", "user_id": "U0OWNER",
+                "command": "/superkit", "trigger_id": "superseded.1.hash", "text": "off"}
+        });
+        let original = socket
+            .slash_command(&envelope, newer - 1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(original.contains("superseded"), "{original}");
+
+        let (halt, halted) = watch::channel(false);
+        {
+            let run = socket.run(halted);
+            tokio::pin!(run);
+            let exchange = async {
+                let mut ws = tokio_tungstenite::accept_async(open_socket(&listener).await)
+                    .await
+                    .unwrap();
+                for (id, trigger, attempt, setting, reply) in [
+                    (
+                        "retry",
+                        "old.1.hash",
+                        Some(1),
+                        "on",
+                        Some("could not order"),
+                    ),
+                    (
+                        "retry-as-first",
+                        "old.1.hash",
+                        None,
+                        "on",
+                        Some("already used"),
+                    ),
+                    (
+                        "new-envelope",
+                        "superseded.1.hash",
+                        None,
+                        "on",
+                        Some("already used"),
+                    ),
+                    (
+                        "original",
+                        "different-trigger.1.hash",
+                        None,
+                        "on",
+                        Some("already used"),
+                    ),
+                    ("first", "new.1.hash", None, "off", None),
+                ] {
+                    envelope["envelope_id"] = json!(id);
+                    envelope["payload"]["trigger_id"] = json!(trigger);
+                    if let Some(attempt) = attempt {
+                        envelope["retry_attempt"] = json!(attempt);
+                    } else {
+                        envelope.as_object_mut().unwrap().remove("retry_attempt");
+                    }
+                    ws.send(Frame::text(envelope.to_string())).await.unwrap();
+                    let ack = ws.next().await.unwrap().unwrap();
+                    let ack: Value = serde_json::from_str(ack.to_text().unwrap()).unwrap();
+                    assert_eq!(ack["envelope_id"], id);
+                    assert_eq!(ack["payload"]["response_type"], "ephemeral");
+                    if let Some(reply) = reply {
+                        let text = ack["payload"]["text"].as_str().unwrap();
+                        assert!(text.contains(reply), "{ack}");
+                    }
+                    let saved = store.read(|r| r.meta("superkit.enabled")).await.unwrap();
+                    assert_eq!(saved.as_deref(), Some(setting), "{id}: {ack}");
+                }
+                halt.send(true).unwrap();
+            };
+            tokio::select! {
+                _ = &mut run => panic!("socket stopped before answering the commands"),
+                result = tokio::time::timeout(Duration::from_secs(5), exchange) => result.unwrap(),
+            }
+            assert!(matches!((&mut run).await, Stop::Shutdown));
+        }
+        drop(store);
+        writer.join().unwrap().unwrap();
     }
 
     #[tokio::test]
@@ -1713,7 +1941,7 @@ mod tests {
         let started = tokio::time::Instant::now();
         // The peer stays open but never drains its one-byte buffer. The outer deadline makes
         // removing the send timeout fail rather than leaving the test hung as well.
-        let why = tokio::time::timeout(Duration::from_secs(1), acknowledge(&mut ws, "read"))
+        let why = tokio::time::timeout(Duration::from_secs(1), acknowledge(&mut ws, "read", None))
             .await
             .unwrap()
             .unwrap_err();

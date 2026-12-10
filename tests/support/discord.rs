@@ -1081,6 +1081,7 @@ fn respond(
     let mut held = false;
     let response = match (method, parts.as_slice()) {
         ("GET", ["applications", "@me"]) => reply(200, &application(&s)),
+        ("POST", ["applications", APP, "commands"]) => reply(201, body),
         ("GET", ["files", name]) => served(&s, name),
         ("GET", ["gateway"]) => {
             let url = s
@@ -1336,13 +1337,18 @@ fn patched_message(message: &Value, body: &Value) -> Value {
 }
 
 fn remember_interaction(s: &mut State, raw: &Value) {
-    if let (Some(token), Some(id), Some(application), Some(channel), Some(source)) = (
+    if let (Some(token), Some(id), Some(application), Some(channel)) = (
         raw["token"].as_str(),
         raw["id"].as_str(),
         raw["application_id"].as_str(),
         raw["channel_id"].as_str(),
-        raw["message"]["id"].as_str(),
     ) {
+        let Some(source) = raw["message"]["id"]
+            .as_str()
+            .or_else(|| (raw["type"] == 2).then_some(""))
+        else {
+            return;
+        };
         s.interactions.insert(
             token.into(),
             Interaction {

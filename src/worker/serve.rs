@@ -25,6 +25,7 @@ use super::{
     FILE_MAX, Hello, LINE_MAX, MARKER, PROTOCOL, Probed, WorkspaceIdentity, method, workspace,
 };
 use crate::host::lead::Lease;
+use crate::omp::superkit;
 use crate::proto::{self, Line, Response, code};
 use crate::sys::backoff::Backoff;
 use crate::sys::command::{self, KILL_GRACE, Output, Spec};
@@ -42,6 +43,8 @@ const EXEC_CAP: u64 = 4 * 1024 * 1024;
 const EXEC_MAX: Duration = Duration::from_hours(2);
 /// File access bound (design 2.2).
 const FILE_TIMEOUT: Duration = Duration::from_secs(10);
+/// The managed package must finish verifying before it can be returned for a launch.
+const SUPERKIT_TIMEOUT: Duration = Duration::from_secs(20);
 /// Children of one hub connection at once.
 const CHILDREN_MAX: usize = 16;
 /// `attempts` answers within this time; a token not checked by then is unknown.
@@ -510,6 +513,13 @@ struct FileParams {
     workspace: Option<WorkspaceIdentity>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SuperkitParams {
+    id: String,
+    tag: String,
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct SignalParams {
@@ -524,10 +534,10 @@ fn parse<T: serde::de::DeserializeOwned + Default>(params: Value) -> Result<T, S
     serde_json::from_value(params).map_err(|e| format!("bad parameters: {e}"))
 }
 
-async fn blocking_file(
+async fn blocking_file<T: Send + 'static>(
     timeout_error: &str,
-    operation: impl FnOnce() -> Result<Value, String> + Send + 'static,
-) -> Result<Value, String> {
+    operation: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
     tokio::time::timeout(FILE_TIMEOUT, tokio::task::spawn_blocking(operation))
         .await
         .map_err(|_| timeout_error.to_string())?
@@ -546,6 +556,11 @@ async fn handle(
         method::STATUS => status(worker).await,
         method::EXEC => exec(worker, image, parse(params)?).await,
         method::SPAWN => spawn(worker, image, mux, parse(params)?).await,
+        method::SUPERKIT_PREPARE => {
+            let params =
+                serde_json::from_value(params).map_err(|e| format!("bad parameters: {e}"))?;
+            prepare_superkit(worker, params).await
+        }
         method::SIGNAL => signal(worker, &parse(params)?),
         method::ATTEMPTS => attempts(worker, parse(params)?).await,
         method::FORGET_ATTEMPTS => {
@@ -609,6 +624,38 @@ async fn handle(
     }
 }
 
+/// Report a verified cache hit or fetch the exact hub-selected release on this machine.
+async fn prepare_superkit(worker: &Arc<Worker>, p: SuperkitParams) -> Result<Value, String> {
+    let omp = superkit_omp(worker)?;
+    let path = tokio::time::timeout(
+        SUPERKIT_TIMEOUT,
+        superkit::prepare_worker(&worker.root, &p.tag, &p.id, &omp, worker.path.as_deref()),
+    )
+    .await
+    .map_err(|_| "managed Superkit verification took longer than 20 s".to_string())??;
+    Ok(json!({ "path": path }))
+}
+
+/// Resolve against the same captured PATH as `spawn`, without changing the configured symlink.
+fn superkit_omp(worker: &Worker) -> Result<PathBuf, String> {
+    let path = worker
+        .path
+        .as_deref()
+        .map(std::ffi::OsString::from)
+        .or_else(|| std::env::var_os("PATH"));
+    // A relative `PATH` entry may pick a different executable in the lane's working directory.
+    if !Path::new(&worker.omp).is_absolute()
+        && path
+            .as_deref()
+            .is_some_and(|path| std::env::split_paths(path).any(|dir| !dir.is_absolute()))
+    {
+        return Err("the worker's OMP needs an absolute path or an absolute PATH".into());
+    }
+    let omp = crate::omp::resolve_with_path(&worker.omp, path.as_deref());
+    omp.filter(|path| path.is_absolute())
+        .ok_or_else(|| "could not resolve the worker's OMP to an absolute path".into())
+}
+
 /// The first line of `<program> --version`, bounded to 5 s.
 async fn version_of(argv: Vec<String>, worker: &Worker) -> Probed {
     let env = worker.env(&HashMap::new());
@@ -659,6 +706,7 @@ async fn hello(worker: &Worker, image: &workspace::Image) -> Hello {
         arch: std::env::consts::ARCH.to_string(),
         root: worker.root.display().to_string(),
         empty_workspace: current && image.capture_error().is_none(),
+        managed_superkit: current,
         omp,
         git,
         bridge_link: crate::omp::extension::check().err(),

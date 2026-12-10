@@ -24,6 +24,7 @@ repository. Allowed by `DESIGN.md` 10.2.
 | tokio-tungstenite | 0.30 | MIT | https://crates.io/crates/tokio-tungstenite | `handshake` only: WebSocket framing for the Discord Gateway (`DESIGN.md` 10.2). TLS comes from the existing tokio-rustls (ring) connector in `relay::http`, so no TLS feature is enabled. Brings tungstenite 0.30 (MIT OR Apache-2.0) with sha1, rand, data-encoding, thiserror, utf-8 |
 | futures-util | 0.3 | MIT OR Apache-2.0 | https://crates.io/crates/futures-util | `sink`: the stream and sink traits of the WebSocket stream; already a dependency of tokio-tungstenite |
 | unicode-width | 0.2 | MIT OR Apache-2.0 | https://crates.io/crates/unicode-width | defaults off: display width for table rendering in `relay::text` (DISC-OUT req. 43) |
+| zip | 9.9 | MIT | https://crates.io/crates/zip | defaults off; `deflate-flate2-zlib-rs` reads the Superkit publisher's stored/deflated ZIP members and lets Cataly cap bytes actually written. Brings flate2 (MIT OR Apache-2.0), zlib-rs (Zlib), and crc32fast (MIT OR Apache-2.0); no system unzip or native zlib. |
 | sysctl | 0.7 | MIT | https://crates.io/crates/sysctl | macOS only, defaults off: host memory, memory level (`kern.memorystatus_level`) and load average read in process. Brings byteorder (Unlicense OR MIT), enum-as-inner and heck (MIT OR Apache-2.0); its thiserror, bitflags and libc are already in the tree |
 
 Transitive crates come only through these (for example `libsqlite3-sys`, `cc` at build time, `mio`,
@@ -67,6 +68,10 @@ An OMP extension from another project that Cataly installs on the owner's machin
 files are fetched from its own repository at the pinned commit when Cataly installs it; none is in this
 repository or in a release, and none links into the binary. The pull request that adds one adds its row
 here: name, pinned commit, licence, source, and what it gives the hosted sessions.
+
+| Extension | Initial pin | Licence | Source and purpose |
+|---|---|---|---|
+| Superkit | [`v0.5.4` / `c02ee5f`](https://github.com/dbc-hbin/omp-superkit/tree/c02ee5fdb324fd66aa8265f102cd9f8eb655341c) | [MIT grant at `24b58d4`](https://github.com/dbc-hbin/omp-superkit/blob/24b58d4ed1b97102287efde584636d4c5c210220/LICENSE); no runtime source changed between these commits | [Official release ZIP](https://github.com/dbc-hbin/omp-superkit/releases/tag/v0.5.4). Supplies OMP model guidance and optional workflows. Cataly pins later compatible releases by commit and SHA-256. |
 
 ## Notices shipped with a release
 

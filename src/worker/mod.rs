@@ -49,7 +49,7 @@ pub(crate) const PROTOCOL: u32 = 2;
 /// The command the hub asks for. It does not exist: a server that applies the forced command
 /// ignores it, one that runs it instead fails with "not found" (design 2.2).
 pub(crate) const MARKER: &str = "cataly-worker-v1";
-/// Longest channel-0 line: a `read` or `write` carries up to 8 MiB as base64.
+/// Longest channel-0 line: up to 8 MiB as base64, plus the managed package licence when uploading.
 pub(crate) const LINE_MAX: usize = 12 * 1024 * 1024;
 /// Largest file `read` returns and `write` accepts.
 pub(crate) const FILE_MAX: u64 = 8 * 1024 * 1024;
@@ -67,6 +67,7 @@ pub(crate) mod method {
     pub(crate) const STAT: &str = "stat";
     pub(crate) const WRITE: &str = "write";
     pub(crate) const WORKSPACE: &str = "workspace";
+    pub(crate) const SUPERKIT_PREPARE: &str = "superkit_prepare";
     pub(crate) const FORGET: &str = "forget";
     /// A delivery marker in a session file, searched by the same parser on the worker: the hub
     /// confirms every delivery this way, and moving an 8 MiB tail each time would not be light.
@@ -150,6 +151,8 @@ pub(crate) struct Hello {
     pub(crate) root: String,
     /// The worker supports creating and verifying empty lane workspaces.
     pub(crate) empty_workspace: bool,
+    /// The worker can prepare and verify the hub's managed Superkit package.
+    pub(crate) managed_superkit: bool,
     /// `omp --version`'s first line, or why it failed.
     pub(crate) omp: Probed,
     /// `git --version`'s first line, or why it failed.

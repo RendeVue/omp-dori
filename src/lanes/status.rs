@@ -29,13 +29,16 @@ impl<R: Runtime> Lanes<R> {
                 .map_err(|e| e.to_string())?,
         };
         let language = self.cfg().hub.language;
+        let offer_workflows =
+            key.is_some() && crate::omp::superkit::enabled(&self.env.store).await == Ok(true);
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
             let Ok(rec) = serde_json::from_str::<Record>(&row.record) else {
                 out.push(json!({ "key": row.key, "state": "damaged" }));
                 continue;
             };
-            let snap = self.session(&rec.key).map(|s| s.snapshot());
+            let session = self.session(&rec.key);
+            let snap = session.as_ref().map(|s| s.snapshot());
             let agent = snap.as_ref().map_or("gone".to_string(), |s| {
                 format!("{:?}", s.status).to_lowercase()
             });
@@ -98,6 +101,9 @@ impl<R: Runtime> Lanes<R> {
                 "delivery_doubt": delivery,
             });
             mark_empty(&mut entry, &rec, queue_error);
+            if offer_workflows {
+                mark_workflows(&mut entry, &rec, session.as_deref()).await;
+            }
             if let (Some(error), Some(object)) = (report_error, entry.as_object_mut()) {
                 object.insert("report_error".into(), json!(error));
             }
@@ -161,6 +167,20 @@ impl<R: Runtime> Lanes<R> {
             .find(|dialog| dialog.id == id)
             .ok_or_else(|| format!("no such pending dialog '{id}'"))?;
         serde_json::to_string(dialog).map_err(|e| e.to_string())
+    }
+}
+
+async fn mark_workflows<S: Control>(entry: &mut Value, rec: &Record, session: Option<&S>) {
+    if rec.open()
+        && rec.state != State::Held
+        && rec.intent.is_none()
+        && let Some(session) = session
+        && let Some(object) = entry.as_object_mut()
+    {
+        let workflows = session.workflows().await;
+        if !workflows.is_empty() {
+            object.insert("workflows".into(), json!(workflows));
+        }
     }
 }
 

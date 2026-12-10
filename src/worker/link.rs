@@ -21,6 +21,7 @@ use crate::config::workers::WorkerSettings;
 use crate::config::{Config, Language};
 use crate::jobs::event::{Emit, EventKind, Severity};
 use crate::log;
+use crate::omp::superkit::Package;
 use crate::proto::{Line, Request, Response};
 use crate::store::Store;
 use crate::store::coord::CoordWrite;
@@ -390,6 +391,8 @@ pub(crate) struct Link {
     pending: AtomicUsize,
     /// Remote lanes running on it; a [`LaneHold`] counts one.
     pub(crate) lanes: AtomicUsize,
+    /// A concurrent launch waits for the first preparation of that worker.
+    superkit: tokio::sync::Mutex<()>,
     /// Active spawn waiters, keyed by attempt, and any channel waiting for its answer. Removing a
     /// waiter drops its channel; a channel arriving without a waiter is dropped by `accept`.
     spawned: Mutex<HashMap<String, Option<Accepted>>>,
@@ -620,6 +623,7 @@ impl Link {
             used: Mutex::new(Instant::now()),
             pending: AtomicUsize::new(0),
             lanes: AtomicUsize::new(0),
+            superkit: tokio::sync::Mutex::new(()),
             spawned: Mutex::new(HashMap::new()),
             spawned_ready: tokio::sync::Notify::new(),
             quiet: tokio::sync::Notify::new(),
@@ -805,6 +809,37 @@ impl Link {
         )
         .await
         .map(|_| ())
+    }
+
+    /// Ask the worker to prepare the exact hub-selected release using its own network and OMP.
+    pub(crate) async fn prepare_superkit(&self, package: &Package) -> Result<PathBuf, String> {
+        if !self.hello.managed_superkit {
+            return Err("this worker does not support managed Superkit preparation".into());
+        }
+        let _preparation = self.superkit.lock().await;
+        let name = package
+            .path
+            .file_name()
+            .ok_or("missing Superkit directory name")?;
+        let expected = Path::new(&self.hello.root)
+            .join("superkit")
+            .join(&package.id)
+            .join(name);
+        let installed = self
+            .call(
+                method::SUPERKIT_PREPARE,
+                json!({ "id": package.id, "tag": package.tag }),
+                Duration::from_secs(20),
+            )
+            .await?;
+        if expected.is_absolute()
+            && installed.get("path").and_then(Value::as_str).map(Path::new)
+                == Some(expected.as_path())
+        {
+            Ok(expected)
+        } else {
+            Err("the worker did not return its managed Superkit path".into())
+        }
     }
 
     /// Starts the worker's OMP with `argv` (the first word `omp`) for the hub's attempt token
@@ -2320,13 +2355,18 @@ pub(crate) mod tests {
         );
     }
 
-    /// A connected link whose peer leaves requests unanswered.
+    /// A connected link to an earlier compatible worker whose peer leaves requests unanswered.
     fn unanswered() -> (Arc<Link>, DuplexStream) {
         let (hub, worker) = tokio::io::duplex(256 * 1024);
         let (read, write) = tokio::io::split(hub);
         let (mux, control, _) = Mux::start(read, write, Timing::STANDARD);
+        let hello = serde_json::from_value(json!({
+            "protocol": PROTOCOL,
+            "bridge": crate::hub::bridge::PROTOCOL,
+        }))
+        .unwrap();
         (
-            Link::assemble("box", Hello::default(), mux, Client::start(control), None),
+            Link::assemble("box", hello, mux, Client::start(control), None),
             worker,
         )
     }
@@ -2457,6 +2497,54 @@ pub(crate) mod tests {
             }
         });
         (link, serving)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_compatible_old_worker_needs_no_superkit_preparation() {
+        let (link, _peer) = unanswered();
+        assert_eq!(link.hello.incompatible("box"), None);
+        let package = Package {
+            path: "/not-present/omp-superkit".into(),
+            id: "0".repeat(64),
+            tag: "v0.5.4".into(),
+        };
+        let mut cx = Context::from_waker(Waker::noop());
+        let preparation = link.prepare_superkit(&package);
+        tokio::pin!(preparation);
+        assert!(matches!(
+            preparation.as_mut().poll(&mut cx),
+            std::task::Poll::Ready(Err(reason)) if reason.contains("does not support")
+        ));
+        link.mux.close();
+    }
+
+    #[tokio::test]
+    async fn worker_refuses_a_seed_pin_with_the_wrong_digest() {
+        let root = crate::sys::fs::tests::scratch("worker-superkit");
+        let (link, serving) = served_with(
+            &root,
+            serde_json::from_value(json!({
+                "protocol": PROTOCOL,
+                "bridge": crate::hub::bridge::PROTOCOL,
+                "managed_superkit": true,
+                "root": root.to_path_buf(),
+            }))
+            .unwrap(),
+        );
+        let package = Package {
+            path: root.join("hub/omp-superkit"),
+            id: "0".repeat(64),
+            tag: "v0.5.4".into(),
+        };
+        assert!(
+            link.prepare_superkit(&package)
+                .await
+                .unwrap_err()
+                .contains("SHA-256")
+        );
+        assert!(!root.join("superkit").join(&package.id).exists());
+        link.mux.close();
+        assert_eq!(serving.await.unwrap(), crate::cli::exit::OK);
     }
 
     /// Each attempt is acknowledged once its OMP is reaped, with its exit code or signal; a drop
