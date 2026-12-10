@@ -386,6 +386,7 @@ pub(crate) fn run(paths: &Paths) -> ExitCode {
             }
         };
     log::set_level(config.hub.log_level);
+    crate::sys::secrets::learn_env(std::env::vars_os());
     // A voice build's voice task reports this itself, with the missing key named too.
     #[cfg(not(feature = "voice"))]
     if let Some(why) = config.voice.refusal() {

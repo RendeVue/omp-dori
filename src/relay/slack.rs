@@ -239,6 +239,10 @@ impl Api {
             "slack-tokens",
         );
         let tokens = tokens(&intake::read_secret(&path)?)?;
+        // The file as a whole holds a line break, so read_secret could not learn its two tokens.
+        for token in [&tokens.app, &tokens.api] {
+            crate::sys::secrets::learn(token);
+        }
         let base = match &config.slack.api_base {
             Some(b) => b.clone(),
             None => Base::parse(API)?,
@@ -1799,5 +1803,23 @@ mod tests {
         assert!(tokens(&format!("app={app}\napi={user}")).is_err());
         assert!(tokens(&format!("api={bot}")).is_err());
         assert_eq!(encode("a b&c"), "a%20b%26c");
+    }
+
+    /// Both tokens of the Slack file are masked once its client is made.
+    #[test]
+    fn the_slack_tokens_read_are_masked() {
+        let dir = crate::sys::fs::tests::scratch("slack-tokens");
+        let file = dir.join("slack-tokens");
+        let (app, bot) = (
+            format!("xapp-{}", "1-Q-fern-9"),
+            format!("xoxb-{}", "7-k-quill-3"),
+        );
+        let text = format!("app={app}\napi={bot}\n");
+        crate::sys::fs::create_atomic(&file, text.as_bytes()).unwrap();
+        let mut config = Config::default();
+        config.slack.token_file = Some(file);
+        assert!(Api::from_config(&config, &dir.join("config.toml")).is_ok());
+        let both = format!("{app} {bot}");
+        assert_eq!(crate::sys::secrets::mask_known(&both), "[masked] [masked]");
     }
 }
