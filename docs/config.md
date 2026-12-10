@@ -802,10 +802,44 @@ runs, and a check that also named a hash or a field waits for your confirmation.
 
 No longer used: `[work] max`, `start_budget`, `ceiling_minutes`, `ceiling_tokens`,
 `ceiling_cost` and the `[work.identities]` table. `cataly config check` warns once for each, and
-they can be deleted. Use `[sessions] cap` to limit sessions. To set a cost or time limit in OMP,
-use its `session.maxCost` setting or pass `--max-cost=…` or `--max-time=…` in
-`[sessions] extra_flags`. If you roll back to 0.2.10, remove `--max-cost` from `extra_flags`;
-that version only accepts the cap from its lane settings.
+they can be deleted. Use `[sessions] cap` to limit sessions.
+
+OMP's own limits apply to every session Cataly hosts: each work session, and Cataly's own chat
+session too, which lives for days. They come from OMP's settings (`session.maxCost`,
+`session.warnCost`) or from flags in `[sessions] extra_flags`, which reach every hosted session
+the same way:
+
+- A cost cap (`session.maxCost`, `--max-cost=1`, a positive USD amount) stops model requests once
+  the session has spent that much. Every later prompt of that session that needs a model request
+  then ends with OMP's `cost_cap` error until the cap is raised; a slash command OMP answers
+  itself still completes.
+- A cost warning (`session.warnCost`, `--warn-cost=1`) only warns once; spending goes on.
+- A time limit (`--max-time=1h`, or positive seconds) ends the session's model turns that long
+  after OMP started it: the session stays up and answers status requests, but runs no more model
+  turns, and a new prompt ends without one.
+
+`cataly config check` warns once when `extra_flags` holds `--max-cost`, `--warn-cost` or
+`--max-time`, by flag name: it names the flags found, says they reach every hosted session,
+Cataly's own chat included, and that only `--max-cost` stops model requests. Cataly does not
+judge the values; OMP itself refuses an invalid one when the session starts. The file stays valid.
+
+When OMP refuses a request at the cost cap, the hub tells you once for that session: in your home
+room for Cataly's chat, which cannot answer until the cap is raised, and as an urgent alert in the
+work session's thread for a work session. It also catches the cap in a work session's own goal
+turns, which answer no message. You hear it again only if the cap is reached after the model
+answered again or after the session started again, which includes Cataly's chat waking from sleep
+and a hub restart. A message OMP refused at the cap may reach the session once more after a
+restart, when its delivery is still being confirmed. To go on:
+
+- If the cap is OMP's `session.maxCost`, raise or remove it in OMP's settings. OMP uses the new
+  value from the session's next request; nothing needs a restart.
+- If it is `--max-cost` in `[sessions] extra_flags`, change it and run `cataly config reload`
+  (a running session keeps the flags it started with), then restart the session: `cataly chat
+  stop` and `cataly chat start` for Cataly's chat; for a work session, ask Cataly to restart it.
+
+A session in the terminal runtime (`runtime = "tern"`) shows the cap in its terminal only; the hub
+does not tell you. If you roll back to 0.2.10, remove `--max-cost` from `extra_flags`; that
+version only accepts the cap from its lane settings.
 
 No longer used: `[work.oversight]` (`enabled`, `first_reminder`, `second_reminder`, `stall`,
 `busy`, `quiet`, `sweep` and `thread_quiet`) belonged to the removed reminders and stall and stuck

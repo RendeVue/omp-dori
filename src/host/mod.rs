@@ -262,6 +262,14 @@ pub(crate) enum SessionEvent {
     QuotaBlocked {
         message: String,
     },
+    /// OMP refused a model request at the session's cost cap (`session.maxCost`, `--max-cost`): a
+    /// prompt's `cost_cap` result, or the error notice of OMP's cost gate, which also comes in a
+    /// goal's own turns, where no prompt is answered. Until the cap is raised OMP sends no request.
+    /// Once per session until a model answer shows requests going out again, or the session
+    /// starts again.
+    CostCapped {
+        message: String,
+    },
     /// The session is faulted or fenced; nothing more is delivered.
     Fault {
         reason: String,

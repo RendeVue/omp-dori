@@ -81,6 +81,9 @@ pub(crate) enum EventKind {
     ModelFallback,
     ModelRestored,
     QuotaBlocked,
+    /// Cataly's chat reached OMP's cost cap; told to the owner directly, as the chat cannot
+    /// answer. Once until a model answer comes after it or the chat starts again.
+    CostCapped,
     DeliveryInDoubt,
     DeliveryFailed,
     RelayHeld,
@@ -131,7 +134,7 @@ type KindRow = (
     &'static str,
 );
 
-const KINDS: [KindRow; 70] = [
+const KINDS: [KindRow; 71] = [
     (
         EventKind::HubStarted,
         "hub.started",
@@ -420,6 +423,12 @@ const KINDS: [KindRow; 70] = [
         "session.quota_blocked",
         &["role", "message"],
         "{role} session is quota-blocked, no fallback left: {message}",
+    ),
+    (
+        EventKind::CostCapped,
+        "session.cost_capped",
+        &["notice", "role", "message"],
+        "{notice}",
     ),
     (
         EventKind::DeliveryInDoubt,

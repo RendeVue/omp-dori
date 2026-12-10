@@ -78,26 +78,46 @@ pub(super) fn lines(results: &[Outcome]) -> Vec<String> {
     marked(results, Language::English)
 }
 
-/// The checks' results, each marked pass, owner or fail in `language`.
+/// The checks' results, each marked pass or fail in `language`; an owner item still to confirm is
+/// named as such, without its signal (which only repeats it).
 fn marked(results: &[Outcome], language: Language) -> Vec<String> {
     results
         .iter()
         .map(|o| {
+            let detail = evidence::thread_text(&o.detail);
             let mark = match (language, o.pass, o.owner) {
+                (Language::English, false, true) => return format!("owner confirmation: {detail}"),
+                (Language::Korean, false, true) => return format!("주인님 확인: {detail}"),
                 (Language::English, true, _) => "pass",
-                (Language::English, false, true) => "owner",
                 (Language::English, false, false) => "fail",
                 (Language::Korean, true, _) => "통과",
-                (Language::Korean, false, true) => "주인님 확인",
                 (Language::Korean, false, false) => "실패",
             };
-            format!(
-                "{mark} {}: {}",
-                evidence::thread_text(&o.signal),
-                evidence::thread_text(&o.detail)
-            )
+            format!("{mark} {}: {detail}", evidence::thread_text(&o.signal))
         })
         .collect()
+}
+
+/// What the owner still has to confirm.
+pub(super) fn owner_items(results: &[Outcome]) -> String {
+    results
+        .iter()
+        .filter(|o| o.owner && !o.pass)
+        .map(|o| evidence::thread_text(&o.detail))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Where the current run's submission stands, for a close by the lead.
+pub(super) enum Standing<'a> {
+    /// No submission of this run is in proof: a close runs the checks.
+    Open,
+    /// The proof is still running, or returning the work.
+    Proving,
+    /// Every command check passed; its owner items wait for his confirmation.
+    Owner(&'a [Outcome]),
+    /// Proved and confirmed: these results stand.
+    Ready(&'a [Outcome]),
 }
 
 impl Submission {
@@ -151,6 +171,20 @@ impl Record {
                 || s.receipt.is_some()
                 || s.attempt_room.is_some()
                 || (s.phase == Phase::Owner && self.current_submission(s)))
+    }
+
+    /// Where the current run's submission stands. A claimed lane is in proof until its submission
+    /// settles; one whose work was returned, or that never submitted, is open.
+    pub(super) fn standing(&self) -> Standing<'_> {
+        if self.state != State::Claimed || self.intent.is_some() {
+            return Standing::Open;
+        }
+        match self.submissions.last().filter(|s| s.run == self.run_id) {
+            Some(s) if s.phase == Phase::Owner => Standing::Owner(&s.results),
+            Some(s) if s.phase == Phase::Ready => Standing::Ready(&s.results),
+            Some(s) if s.phase == Phase::Returned => Standing::Open,
+            _ => Standing::Proving,
+        }
     }
 
     fn submission(&mut self) -> Result<&mut Submission, String> {
@@ -208,7 +242,7 @@ impl<R: Runtime> Lanes<R> {
         Ok("submitted for proof".into())
     }
 
-    async fn unsent_items(&self, rec: &Record) -> Vec<Outcome> {
+    pub(super) async fn unsent_items(&self, rec: &Record) -> Vec<Outcome> {
         // An empty workspace keeps its files on the worker; only its identity must still hold.
         if rec.empty_workspace.is_some() {
             return match self.verify_empty_workspace(rec).await {

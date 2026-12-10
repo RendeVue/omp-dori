@@ -1,12 +1,40 @@
 //! Inherited policy across nested/structured tasks and real session resume.
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::hosted_controls::eval_call;
-use crate::hosted_harness::Hosted;
+use crate::hosted_harness::{Hosted, WAIT};
 use crate::hosted_surface::{Purpose, Surface, execution_violations};
 use crate::optional::{child_surface, main_surface};
 use crate::policy::Role;
 use crate::support::contract::enabled;
+
+/// The result of the child `name`: the `task` tool result itself when the call waited for it, else
+/// (OMP 19.4.10 on, where `task` always runs in the background and returns a spawn receipt) the
+/// output of that child's completed `<task-result>` notice in a later request.
+fn delivered(host: &Hosted, from: usize, name: &str, result: &str) -> String {
+    if !result.contains(&format!("Spawned agent `{name}`")) {
+        return result.to_string();
+    }
+    let open = format!(r#"<task-result id="{name}" "#);
+    host.hub.until(WAIT, || {
+        let bodies = host.model.bodies();
+        let texts = bodies
+            .iter()
+            .skip(from)
+            .flat_map(|body| body["messages"].as_array().into_iter().flatten())
+            .flat_map(|message| match &message["content"] {
+                Value::Array(parts) => parts.iter().filter_map(|p| p["text"].as_str()).collect(),
+                content => content.as_str().into_iter().collect::<Vec<_>>(),
+            });
+        texts.into_iter().find_map(|text| {
+            let notice = &text[text.find(&open)?..];
+            let notice = &notice[..notice.find("</task-result>")?];
+            notice
+                .contains(r#"status="completed""#)
+                .then(|| notice.to_string())
+        })
+    })
+}
 
 #[test]
 fn nested_and_structured_children_keep_the_hosted_surface() {
@@ -51,7 +79,8 @@ fn nested_and_structured_children_keep_the_hosted_surface() {
     let from = host.send("nested-witness", &format!("CALL task {structured}"));
     let child = child_surface(&host, "StructuredPolicy");
     child.witness(Role::Subagent, "structured child");
-    let result = host.result(from, "task", Some("nested-witness"));
+    let receipt = host.result(from, "task", Some("nested-witness"));
+    let result = delivered(&host, from, "StructuredPolicy", &receipt);
     assert!(
         result.contains("structured") && !result.contains("invalid"),
         "structured result refused: {result}"
