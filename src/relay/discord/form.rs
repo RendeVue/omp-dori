@@ -376,7 +376,7 @@ impl Reader {
             "textarea" => {
                 let (name, words, required, limits) =
                     self.textarea.take().ok_or("malformed nesting")?;
-                self.fields.push(Field {
+                self.push_labelled_field(Field {
                     label: String::new(),
                     name,
                     kind: FieldKind::Text,
@@ -419,7 +419,7 @@ impl Reader {
                 let name = field_name(t)?;
                 self.new_field(&name)?;
                 let multiple = t.has("multiple");
-                self.fields.push(Field {
+                self.push_labelled_field(Field {
                     name: name.clone(),
                     label: String::new(),
                     kind: if multiple {
@@ -432,9 +432,6 @@ impl Reader {
                     required: t.has("required"),
                     limits: Limits::default(),
                 });
-                if self.label.is_some() {
-                    self.pending.push((self.fields.len() - 1, None));
-                }
                 self.select = Some(name);
             }
             "option" => {
@@ -453,6 +450,13 @@ impl Reader {
             _ => {}
         }
         Ok(())
+    }
+
+    fn push_labelled_field(&mut self, field: Field) {
+        if self.label.is_some() {
+            self.pending.push((self.fields.len(), None));
+        }
+        self.fields.push(field);
     }
 
     fn new_field(&self, name: &str) -> Result<(), String> {
@@ -510,7 +514,7 @@ impl Reader {
             }
             "text" | "number" | "hidden" => {
                 self.new_field(&name)?;
-                self.fields.push(Field {
+                self.push_labelled_field(Field {
                     name,
                     label: String::new(),
                     kind: if kind == "hidden" {
@@ -523,9 +527,6 @@ impl Reader {
                     required,
                     limits: Limits::of(t, kind == "number", false)?,
                 });
-                if self.label.is_some() {
-                    self.pending.push((self.fields.len() - 1, None));
-                }
             }
             other => return Err(format!("the input type {other} is not supported")),
         }
@@ -735,5 +736,23 @@ mod tests {
             assert!(read(bad).is_err(), "{bad}");
         }
         assert!(read(&"<p>x</p>".repeat(3000)).is_err());
+    }
+
+    /// A label's text names the field inside it, whatever its kind (DISC-OUT req. 63).
+    #[test]
+    fn a_wrapping_label_names_every_kind_of_field() {
+        for field in [
+            r#"<input name="notes">"#,
+            r#"<input type="number" name="notes">"#,
+            r#"<textarea name="notes"></textarea>"#,
+            r#"<textarea name="notes">first draft</textarea>"#,
+            r#"<select name="notes"><option>a</option></select>"#,
+        ] {
+            let f = read(&format!("<form><label>Notes {field}</label></form>")).unwrap();
+            assert_eq!(f.fields[0].label, "Notes", "{field}");
+        }
+        let f = read(r#"<form><label>Notes <textarea name="n">kept</textarea></label></form>"#)
+            .unwrap();
+        assert_eq!(f.fields[0].value, "kept");
     }
 }

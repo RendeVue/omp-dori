@@ -185,6 +185,14 @@ const EVAL_OWNERS: &str = "Not answered: an eval approval is the owner's own. He
 the buttons on its card in the work session's thread (remote approvals on) or with `cataly work answer` \
 at the machine. You may deny it; otherwise tell him it waits.";
 
+/// How this hub startup reports recovery. A version change already has an owner notice.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RestartNotice {
+    Quiet,
+    Restart,
+    VersionChange,
+}
+
 /// Who calls (DESIGN 9.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Caller {
