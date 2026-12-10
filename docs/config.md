@@ -39,10 +39,16 @@ Use `cataly status work [key] --all` to include closed sessions, and `--json` fo
 `cataly health` diagnoses problems; `cataly status --install` checks the installation.
 A work session's line also shows its todo progress and how full its context window is, as OMP last
 reported them (`progress` in `--json`); `cataly status chat` shows the same for Cataly's session.
+The Ops panel and its work-session list show the same TODO counts and context percentage when
+available. The panel uses its normal refresh interval.
 `cataly status work <key>` shows original pending dialog IDs and short titles. Read one complete prompt
 with `cataly status work <key> --dialog <id>` (JSON, read in bounded pages), then answer with
 `cataly work answer <key> <dialog-id> '<JSON answer>'` when a question card is unavailable.
 If the prompt changes during a paged read, the read is refused rather than mixing versions.
+
+Run `cataly work subagents <key>` to see the IDs, agent names and states OMP reports for
+active subagents in a live headless work session. Use `--json` for structured output.
+Only the owner can run this command. It does not start or cancel any agents.
 
 Separate relay status, job/worker list, and stats commands became `cataly status` areas. Ask
 Cataly to manage jobs, follow pull requests, restart voice, or manage a work session. The `cataly chat`
@@ -751,6 +757,8 @@ the same way:
   then ends with OMP's `cost_cap` error until the cap is raised; a slash command OMP answers
   itself still completes.
 - A cost warning (`session.warnCost`, `--warn-cost=1`) only warns once; spending goes on.
+  For headless work sessions, Cataly forwards it as a non-urgent work alert, following
+  `[work] owner_alerts`.
 - A time limit (`--max-time=1h`, or positive seconds) ends the session's model turns that long
   after OMP started it: the session stays up and answers status requests, but runs no more model
   turns, and a new prompt ends without one.

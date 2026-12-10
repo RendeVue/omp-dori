@@ -15,7 +15,7 @@ pub(crate) struct Spec {
     pub(crate) summary: &'static str,
 }
 
-pub(crate) const COMMANDS: [Spec; 42] = [
+pub(crate) const COMMANDS: [Spec; 43] = [
     Spec {
         path: &["work", "interrupt"],
         args: &["key"],
@@ -29,6 +29,13 @@ pub(crate) const COMMANDS: [Spec; 42] = [
         flags: &["--json"],
         values: &[],
         summary: "answer a work session's dialog with JSON when its question card is unavailable",
+    },
+    Spec {
+        path: &["work", "subagents"],
+        args: &["key"],
+        flags: &["--json"],
+        values: &[],
+        summary: "list active OMP subagents in one live headless work session",
     },
     Spec {
         path: &["hub"],

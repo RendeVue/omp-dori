@@ -16,6 +16,9 @@ pub(crate) struct Line {
     pub(crate) run: String,
     pub(crate) title: String,
     pub(crate) status: ThreadStatus,
+    /// Finished and total TODOs, when the live OMP session reports a list.
+    pub(crate) todo_counts: Option<(usize, usize)>,
+    pub(crate) context_percent: Option<u64>,
 }
 
 pub(crate) fn stop(key: &str, run: &str, lang: Language) -> Value {
@@ -35,10 +38,19 @@ pub(crate) fn summary(title: &str, status: ThreadStatus, lang: Language) -> Stri
 }
 
 fn row(line: &Line, lang: Language) -> (String, Value) {
-    (
-        plain(&summary(&line.title, line.status, lang)),
-        stop(&line.key, &line.run, lang),
-    )
+    let mut text = plain(&summary(&line.title, line.status, lang));
+    let todos = line
+        .todo_counts
+        .map(|(done, total)| format!("{} {done}/{total}", t(lang, "할 일", "TODO")));
+    let context = line
+        .context_percent
+        .map(|used| format!("{} {used}%", t(lang, "컨텍스트", "Context")));
+    let facts: Vec<_> = [todos, context].into_iter().flatten().collect();
+    if !facts.is_empty() {
+        text.push('\n');
+        text.push_str(&facts.join(" · "));
+    }
+    (text, stop(&line.key, &line.run, lang))
 }
 
 pub(crate) fn rows(lines: &[Line], error: Option<&str>, lang: Language) -> Vec<(String, Value)> {
@@ -127,6 +139,8 @@ mod tests {
                 run: format!("r{i}"),
                 title: format!("session {i}"),
                 status: ThreadStatus::Working,
+                todo_counts: None,
+                context_percent: None,
             })
             .collect()
     }

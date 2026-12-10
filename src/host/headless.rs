@@ -11,6 +11,7 @@ mod local_cleanup;
 #[cfg(test)]
 #[path = "lead/startup_tests.rs"]
 mod startup_tests;
+mod subagents;
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -57,18 +58,12 @@ const STDERR_CAP: u64 = 1024 * 1024;
 /// Events queued between OMP's reader and the session's event task. A full queue drops frames, which
 /// ends trust in the stream (a dropped frame could hide an approval).
 const EVENT_QUEUE: usize = 4096;
-/// The frame types [`Inner::on_frame`] acts on. They are the session's `set_event_filter`: OMP then
-/// sends no other session event, among them the streamed `message_update`s, each of which carries
-/// the whole message so far, and `tool_execution_update`s, each with the output so far. A type
-/// acted on there must be named here.
-const HANDLED_EVENTS: &[&str] = &[
+/// Session events to keep with `set_event_filter`, leaving out full streaming snapshots.
+/// OMP sends command output, UI requests, prompt results and settlement outside this filter.
+const SESSION_EVENTS: &[&str] = &[
     "agent_start",
     "agent_end",
     "message_end",
-    "command_output",
-    "extension_ui_request",
-    "prompt_result",
-    "session_settled",
     "retry_fallback_applied",
     "model_changed",
     "rpc_frame_error",
@@ -904,7 +899,7 @@ impl Session {
         };
         let _ = call("set_ask_dialog", &[("enabled", json!(true))]).await;
         // An OMP that refuses the filter keeps sending every event, which the session ignores.
-        let _ = call("set_event_filter", &[("events", json!(HANDLED_EVENTS))]).await;
+        let _ = call("set_event_filter", &[("events", json!(SESSION_EVENTS))]).await;
         let state = async || {
             let reply = call("get_state", &[]).await.map_err(BindFailure::Rpc)?;
             if !reply.success {
@@ -1729,7 +1724,6 @@ impl Inner {
             .get("type")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        // A type acted on here must be in HANDLED_EVENTS, else OMP does not send it.
         match kind {
             "agent_start" => {
                 let mut st = self.lock();
@@ -1944,14 +1938,24 @@ impl Inner {
         }
     }
 
-    /// OMP's cost gate refused a request, in a prompt's turn or a goal's own turn (which answers
-    /// no prompt). Its warnings and every other notice are not a cap.
+    /// OMP's cost gate warns separately from a refusal, including in a goal's own turn.
     fn on_notice(&self, frame: &Value) {
-        if frame.get("source").and_then(Value::as_str) == Some(COST_GATE)
-            && frame.get("level").and_then(Value::as_str) == Some("error")
-        {
-            let message = frame.get("message").and_then(Value::as_str);
-            self.cost_capped(&mut self.lock(), message);
+        if frame.get("source").and_then(Value::as_str) != Some(COST_GATE) {
+            return;
+        }
+        let message = frame.get("message").and_then(Value::as_str);
+        match frame.get("level").and_then(Value::as_str) {
+            Some("error") => self.cost_capped(&mut self.lock(), message),
+            Some("warning") if self.role == Role::Lane => {
+                if let Some(text) = message {
+                    let message = crate::jobs::event::one_line(
+                        &crate::sys::secrets::mask(text),
+                        crate::jobs::event::TEXT_MAX,
+                    );
+                    self.emit(&mut self.lock(), SessionEvent::CostWarning { message });
+                }
+            }
+            _ => {}
         }
     }
 
@@ -2108,6 +2112,10 @@ impl Control for Session {
 
     async fn refresh(&self) -> Result<(), String> {
         self.inner.readback().await
+    }
+
+    async fn subagents(&self) -> Result<Vec<crate::proto::WorkSubagent>, String> {
+        self.inner.read_subagents().await
     }
 
     async fn deliver(&self, delivery: Delivery) -> DeliverOutcome {
@@ -2532,12 +2540,12 @@ mod tests {
         let fake = Fake::start();
         let session = started(&fake).await;
         assert_eq!(session.snapshot().status, Status::Idle);
-        // The handshake asks OMP for the events the session acts on.
+        // The handshake asks OMP to filter the session subscription.
         assert_eq!(
             fake.seen("set_event_filter")
                 .first()
                 .map(|f| f["events"].clone()),
-            Some(json!(HANDLED_EVENTS))
+            Some(json!(SESSION_EVENTS))
         );
         let outcome = session
             .deliver(Delivery {
