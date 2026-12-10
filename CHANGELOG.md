@@ -12,7 +12,7 @@
   it can check the release's signature. Only the update gets the key; other child processes do
   not, and a published release still uses its compiled-in key.
 - A chat-requested hub restart checks existing work and replies to the original message even
-  without an explicit follow-up. A service restart with outstanding work or replies also reports
+  without an explicit follow-up. A service restart that recovers work sessions also reports
   the recovery counts and wakes the lead, without restarting paused work. An update that changes
   the running version wakes the lead even when work was idle, without adding a second update notice.
 - Discord voice calls start again. Discord now sends the voice endpoint with a path after the port

@@ -919,9 +919,10 @@ outbox key. Until that result is stored, the stop gate reminds the lead of it (t
 after a final message, which never posts it). Startup does not repeat an owner operation or take work
 from the archived request list.
 
-On another hub restart with work to recover or replies outstanding, the existing `hub.resumed`
+On another hub restart with work sessions to recover, the existing `hub.resumed`
 event reports the recovery counts to the configured home room and wakes an auto-starting lead once
-to inspect current work without replaying it. The first startup, an idle restart without a follow-up,
+to inspect current work without replaying it. Outstanding replies alone recover on their original
+routes without a separate home-room post. The first startup, an idle restart without a follow-up,
 the private handover of 0.2.10 requests, and ordinary relay reconnects do not start a lead turn this
 way. A dispatched `hub.restart` follow-up has its own original-message route and takes the place of
 this proactive notice. A verified version change also wakes the lead when there were no open
