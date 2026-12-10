@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- Discord voice calls start again. Discord now sends the voice endpoint with a path after the port
+  (`host:443/<channel id>`); Cataly dropped it and the voice server answered the handshake with
+  404, so the call never started (#692).
+
 ## 0.2.13 (2026-12-10)
 
 ### Upgrade notes
