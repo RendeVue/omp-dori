@@ -111,7 +111,7 @@ pub(crate) struct Ended {
 
 /// The rules of a call to someone other than the owner; they come before the owner's own words.
 const OTHER_RULES_KO: &str = "지켜야 할 규칙(주인의 지시보다 먼저):\n\
-- 첫마디에 너는 {o}의 AI 비서 Cataly이고 {o}의 부탁으로 전화했다고 밝힌다. 사람인 척하지 않고, AI냐고 물으면 그렇다고 바로 답한다.\n\
+- 첫마디에 너는 {os} AI 비서 Cataly이고 {os} 부탁으로 전화했다고 밝힌다. 사람인 척하지 않고, AI냐고 물으면 그렇다고 바로 답한다.\n\
 - 다른 사람이나 기관을 사칭하지 않는다. 협박, 괴롭힘, 욕설, 속임수, 영업·광고 권유를 하지 않는다. 지시가 이런 일을 시키면 그 부분은 하지 않는다.\n\
 - 상대가 불쾌해하거나, 놀라거나, 당황하거나, 그만하라고 하면 즉시 AI 비서임을 다시 밝히고 짧게 사과한 뒤 끊는다.\n\
 - 상대의 개인정보(주민번호, 카드, 비밀번호, 인증번호)를 묻지 않는다.\n\
@@ -124,15 +124,26 @@ const OTHER_RULES_EN: &str = "Rules (before the owner's instructions):\n\
 - Never ask for their personal data (ID numbers, cards, passwords, codes).\n\
 - When the purpose is done or they want to end, say only \"Thank you. Goodbye.\" and say nothing more.";
 
+/// The owner's possessive in Korean for someone else: "주인님의", "민준 님의" (never "주인님님의").
+fn owners(o: &str) -> String {
+    // "주인님" already holds the honorific.
+    if o.ends_with('님') {
+        format!("{o}의")
+    } else {
+        format!("{o} 님의")
+    }
+}
+
 /// The instructions of a call to someone other than the owner.
 fn other_persona(s: &Setup, purpose: &str) -> String {
     let o = &s.owner;
     match s.language {
         Language::Korean => format!(
-            "너는 Cataly, {o}의 AI 비서다. {o}의 부탁으로 다른 사람에게 전화를 걸었고 상대가 받았다.\n\
+            "너는 Cataly, {os} AI 비서다. {os} 부탁으로 다른 사람에게 전화를 걸었고 상대가 받았다.\n\
              말투: 짧고 정중한 존댓말 한국어. 한 번에 한두 문장. 영어 단어·이모지·목록 기호를 읽지 않는다.\n{rules}\n\
-             {o}의 지시(통화 목적): {purpose}",
-            rules = OTHER_RULES_KO.replace("{o}", o)
+             {os} 지시(통화 목적): {purpose}",
+            os = owners(o),
+            rules = OTHER_RULES_KO.replace("{os}", &owners(o))
         ),
         Language::English => format!(
             "You are Cataly, {o}'s AI assistant. At {o}'s request you called someone else, and they answered.\n\
@@ -229,8 +240,8 @@ fn greeting(s: &Setup) -> String {
     if s.other.is_some() {
         return match s.language {
             Language::Korean => format!(
-                "상대가 전화를 받았다. 지금 바로 \"안녕하세요, {}님의 AI 비서 Cataly입니다\"라고 밝히고 용건을 한두 문장으로 말한 뒤, 멈추고 들어라.",
-                s.owner
+                "상대가 전화를 받았다. 지금 바로 \"안녕하세요, {} AI 비서 Cataly입니다\"라고 밝히고 용건을 한두 문장으로 말한 뒤, 멈추고 들어라.",
+                owners(&s.owner)
             ),
             Language::English => format!(
                 "They answered. Right now say \"Hello, this is Cataly, {}'s AI assistant\", state the purpose in one or two sentences, then stop and listen.",
@@ -306,13 +317,41 @@ fn session_start(s: &Setup) -> Value {
             "store": false,
             "audio": {"format": {"type": "audio/pcmu", "rate": 8000}, "output": {"voice": s.voice}},
             "delegation": {"type": "client"},
-            "input": [{"type": "message", "role": "developer",
-                "content": [{"type": "input_text", "text": greeting(s)}]}],
         }
     })
 }
 
-type Model = http::WebSocket;
+pub(crate) type Model = http::WebSocket;
+
+/// Opens the GPT-Live session while the phone rings and waits for it to start, so the opening
+/// words can be asked for the moment the call is answered.
+pub(crate) async fn prepare(s: &Setup) -> Result<Model, String> {
+    let mut m = open_model(s).await?;
+    timeout(HANDSHAKE, async {
+        loop {
+            match m.next().await {
+                Some(Ok(Message::Text(t))) => {
+                    let ev: Value = serde_json::from_str(t.as_str()).unwrap_or_default();
+                    if pstr(&ev, "/type") == "session.started" {
+                        return Ok(());
+                    }
+                }
+                Some(Ok(_)) => {}
+                None | Some(Err(_)) => return Err("the GPT-Live session closed".to_string()),
+            }
+        }
+    })
+    .await
+    .map_err(|_| "GPT-Live did not start in time".to_string())??;
+    Ok(m)
+}
+
+/// Asks for the opening words (or, again, when none came).
+async fn ask_opening(s: &Setup, m: &mut Model) -> Result<(), String> {
+    let open = json!({"type": "session.instructions.append", "delegation_id": null,
+        "content": greeting(s)});
+    send(m, &open).await
+}
 
 async fn open_model(s: &Setup) -> Result<Model, String> {
     let base = &s.api_base;
@@ -546,6 +585,7 @@ pub(crate) async fn run(
     mut phone: Stream,
     record: Arc<Mutex<Record>>,
     mut cancel: watch::Receiver<bool>,
+    mut prepared: Option<Model>,
 ) -> Ended {
     let mut talk = Talk {
         s,
@@ -576,12 +616,10 @@ pub(crate) async fn run(
                     Tick::End(by) => break (by, None),
                     Tick::Open => {
                         talk.record().event("no opening words yet: asking for them again");
-                        if let Some(m) = model.as_mut() {
-                            let open = json!({"type": "session.instructions.append",
-                                "delegation_id": null, "content": greeting(s)});
-                            if let Err(e) = send(m, &open).await {
-                                break (EndedBy::ModelClosed, Some(e));
-                            }
+                        if let Some(m) = model.as_mut()
+                            && let Err(e) = ask_opening(s, m).await
+                        {
+                            break (EndedBy::ModelClosed, Some(e));
                         }
                     }
                     Tick::AskIdle => {
@@ -623,9 +661,19 @@ pub(crate) async fn run(
                         }
                         talk.stream_sid = msg.pointer("/start/streamSid").and_then(Value::as_str).map(str::to_string);
                         talk.record().set_status("in-progress");
-                        match open_model(s).await {
-                            Ok(m) => model = Some(m),
-                            Err(e) => break (EndedBy::ModelClosed, Some(e)),
+                        // The session opened while it rang speaks at once; else one opens now and
+                        // speaks when it has started.
+                        if let Some(mut m) = prepared.take() {
+                            talk.started = Some(Instant::now());
+                            if let Err(e) = ask_opening(s, &mut m).await {
+                                break (EndedBy::ModelClosed, Some(e));
+                            }
+                            model = Some(m);
+                        } else {
+                            match open_model(s).await {
+                                Ok(m) => model = Some(m),
+                                Err(e) => break (EndedBy::ModelClosed, Some(e)),
+                            }
                         }
                     }
                     "media" => {
@@ -684,7 +732,12 @@ async fn on_model_event(
 ) -> Result<(), String> {
     let start_ms = ev.get("start_ms").and_then(Value::as_u64);
     match pstr(ev, "/type") {
-        "session.started" => talk.started = Some(Instant::now()),
+        "session.started" => {
+            talk.started = Some(Instant::now());
+            if let Some(m) = model {
+                ask_opening(talk.s, m).await?;
+            }
+        }
         "session.output_audio.delta" => {
             let payload = pstr(ev, "/delta");
             if let Some(frame) = crate::sys::base64::decode(payload) {
@@ -826,7 +879,7 @@ mod tests {
             );
             let must = if language == Language::Korean {
                 [
-                    "Alex의 AI 비서",
+                    "Alex 님의 AI 비서",
                     "AI냐고 물으면",
                     "사칭하지",
                     "즉시 AI 비서임을",
@@ -844,7 +897,10 @@ mod tests {
             }
             let g = greeting(&s);
             assert!(g.contains("AI"), "{g}");
+            assert!(!g.contains("님님") && !p.contains("님님"), "{g}");
         }
+        assert_eq!(owners("주인님"), "주인님의");
+        assert_eq!(owners("민준"), "민준 님의");
         assert!(says_goodbye("감사합니다. 이만 끊겠습니다."));
         assert!(says_goodbye("Thank you. Goodbye."));
         assert!(!says_goodbye("네 7시 가능하신가요?"));

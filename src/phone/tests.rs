@@ -779,8 +779,8 @@ async fn silence_asks_once_then_ends_the_call() {
             .iter()
             .filter(|e| *e == "session.instructions.append")
             .count(),
-        1,
-        "the hang-up question is asked once: {:?}",
+        2,
+        "the opening, then the hang-up question once: {:?}",
         seen.model_events
     );
     assert!(seen.hung_up);
@@ -1015,7 +1015,7 @@ async fn a_call_to_someone_else_ends_when_they_say_goodbye() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn cataly_speaks_first_when_someone_else_answers_in_silence() {
+async fn cataly_speaks_at_once_when_someone_else_answers_in_silence() {
     let run = other_call(vec![
         Step::AwaitInstruction,
         Step::Say("안녕하세요, 주인님님의 AI 비서 Cataly입니다. 오늘 저녁 7시 두 명 예약 되나요?"),
@@ -1028,12 +1028,31 @@ async fn cataly_speaks_first_when_someone_else_answers_in_silence() {
     assert_eq!(v["ended_by"], "cataly-ended", "{v:#}");
     let journal = file(&run, "journal");
     assert!(
-        journal.contains("no opening words yet"),
-        "the opening is asked for again: {journal}"
+        !journal.contains("no opening words yet") && !journal.contains("idle"),
+        "the opening is asked for on the answer, not after a wait: {journal}"
     );
+    // The first words follow the answer at once (the session started while it rang).
+    let at = |line: &str| {
+        let v: Value = serde_json::from_str(line).unwrap();
+        v["at"]
+            .as_str()
+            .unwrap()
+            .parse::<jiff::Timestamp>()
+            .unwrap()
+    };
+    let answered = journal
+        .lines()
+        .find(|l| l.contains("in-progress"))
+        .map(at)
+        .unwrap();
+    let first = journal
+        .lines()
+        .find(|l| l.contains(r#""who":"cataly""#))
+        .map(at)
+        .unwrap();
     assert!(
-        !journal.contains("idle"),
-        "the opening comes long before the idle question: {journal}"
+        first.duration_since(answered).as_secs_f64() < 2.0,
+        "{answered} -> {first}"
     );
     let seen = run.seen.lock().unwrap();
     assert_eq!(

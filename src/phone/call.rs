@@ -212,6 +212,11 @@ pub(crate) async fn run(plan: Plan, cancel: watch::Receiver<bool>) -> Outcome {
         r.call_sid = Some(sid.clone());
         r.set_status("ringing");
     }
+    // GPT-Live starts while it rings, so Cataly speaks as soon as the call is answered.
+    let mut prepared = Some(tokio::spawn({
+        let talk = talk.clone();
+        async move { bridge::prepare(&talk).await }
+    }));
     let live = Live::start(Arc::new(plan.reader.clone()), Arc::clone(&record));
     let deadline = Instant::now() + plan.ring + plan.max_call + GRACE;
     let mut cancel_wait = cancel.clone();
@@ -228,8 +233,14 @@ pub(crate) async fn run(plan: Plan, cancel: watch::Receiver<bool>) -> Outcome {
                 match arrival {
                     Some(Ok(stream)) => {
                         let (talk, record, cancel) = (talk.clone(), Arc::clone(&record), cancel.clone());
+                        let ready = prepared.take();
                         conversation = Some(tokio::spawn(async move {
-                            bridge::run(&talk, stream, record, cancel).await
+                            // A session that failed to start is opened again on the answer.
+                            let model = match ready {
+                                Some(opening) => opening.await.ok().and_then(Result::ok),
+                                None => None,
+                            };
+                            bridge::run(&talk, stream, record, cancel, model).await
                         }));
                     }
                     Some(Err(e)) => error = Some(e),
@@ -263,6 +274,9 @@ pub(crate) async fn run(plan: Plan, cancel: watch::Receiver<bool>) -> Outcome {
                 break;
             }
         }
+    }
+    if let Some(task) = prepared {
+        task.abort();
     }
     let mut by = None;
     let mut latency = Vec::new();
