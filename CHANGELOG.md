@@ -222,6 +222,9 @@
 
 ### Internal
 
+- `DESIGN.md` 9.1 states that another OMP extension can replace a bash call's input after
+  Cataly's shell veto judged it, and that Cataly cannot refuse or detect that through OMP's public
+  surfaces: extensions are trusted code, outside the veto's accidental-command boundary.
 - New tests: a new lead without `[cataly] cwd` works in `~/cataly-lead` (owner-only); a lead
   started in the home folder resumes there without making that folder, and only a fresh one
   moves; stream jobs run in the set folder, else the anchored session's, else the new default.
