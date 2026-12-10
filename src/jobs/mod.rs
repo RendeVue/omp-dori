@@ -617,11 +617,15 @@ impl Jobs {
         }
     }
 
-    /// Follows a PR (WS req. 40): following again keeps the original start.
+    /// Follows a PR (WS req. 40), linked to the open work session `lane` when given, which then
+    /// hears its events in `thread` (`discord:<thread>`, or `none` for no thread; by default the
+    /// session's own). Following again keeps the original start and replaces the link.
     pub(crate) async fn pr_follow(
         &self,
         reference: &str,
         job: Option<&str>,
+        lane: Option<&str>,
+        thread: Option<&str>,
     ) -> Result<String, JobsError> {
         let pr = owner::pr::parse_ref(reference).ok_or_else(|| {
             JobsError::Refused(format!(
@@ -629,19 +633,71 @@ impl Jobs {
             ))
         })?;
         let job = self.pr_job(job)?;
+        let lane = self.pr_lane(lane, thread).await?;
         let (j, p) = (job.clone(), pr.clone());
         let known = self
             .ctx
             .store
-            .read(move |r| r.memory(&j, false))
-            .await?
-            .into_iter()
-            .any(|(s, c, _)| s == p && c == owner::pr::FOLLOW);
-        if !known {
-            self.write_memory(&job, &pr, owner::pr::FOLLOW, Some(now_ms().to_string()))
-                .await?;
+            .read(move |r| r.memory_value(&j, &p, owner::pr::FOLLOW, false))
+            .await?;
+        let since = known.clone().unwrap_or_else(|| now_ms().to_string());
+        let link = lane
+            .map(|(lane, thread)| {
+                let link = owner::pr::Link {
+                    lane,
+                    thread,
+                    since: since.clone(),
+                };
+                serde_json::to_string(&link)
+            })
+            .transpose()
+            .map_err(|e| JobsError::Refused(format!("link not recorded: {e}")))?;
+        let write = |condition: &str, value| MemoryWrite {
+            job: job.clone(),
+            subject: pr.clone(),
+            condition: condition.into(),
+            dry: false,
+            value,
+        };
+        let mut memory = vec![write(owner::pr::LINK, link)];
+        if known.is_none() {
+            memory.push(write(owner::pr::FOLLOW, Some(since)));
         }
+        self.ctx
+            .store
+            .apply(Apply {
+                memory,
+                ..Apply::default()
+            })
+            .await?;
         Ok(pr)
+    }
+
+    /// The work session and thread a follow links to: the session must be open, and a thread
+    /// names a Discord thread or `none`.
+    async fn pr_lane(
+        &self,
+        lane: Option<&str>,
+        thread: Option<&str>,
+    ) -> Result<Option<(String, Option<String>)>, JobsError> {
+        let thread = match thread.map(str::trim).filter(|t| !t.is_empty()) {
+            Some(owner::pr::NO_THREAD) => Some(owner::pr::NO_THREAD.to_string()),
+            given => crate::lanes::record::thread(given).map_err(JobsError::Refused)?,
+        };
+        let Some(lane) = lane.map(str::trim).filter(|l| !l.is_empty()) else {
+            return match thread {
+                Some(_) => Err(JobsError::Refused(
+                    "a thread needs the work session (key) it belongs to".into(),
+                )),
+                None => Ok(None),
+            };
+        };
+        let key = lane.to_string();
+        let row = self.ctx.store.read(move |r| r.lane(&key)).await?;
+        if row.is_none_or(|r| r.state == "closed") {
+            return Err(JobsError::Refused(format!("no open work session '{lane}'")));
+        }
+        Ok(Some((lane.to_string(), thread)))
     }
 
     /// Stops following a PR; a later follow starts afresh.
@@ -659,6 +715,7 @@ impl Jobs {
         self.write_memory(&job, &pr, owner::pr::FOLLOW, None)
             .await?;
         self.write_memory(&job, &pr, "cursor", None).await?;
+        self.write_memory(&job, &pr, owner::pr::LINK, None).await?;
         Ok(pr)
     }
 
@@ -678,12 +735,18 @@ impl Jobs {
                     .get(&pr, "cursor")
                     .and_then(|c| serde_json::from_str::<owner::pr::Cursor>(c).ok())
                     .map_or_else(|| "not read yet".to_string(), |c| c.state);
+                let link = memory
+                    .get(&pr, owner::pr::LINK)
+                    .and_then(|l| serde_json::from_str::<owner::pr::Link>(l).ok())
+                    .filter(|l| l.since == since);
                 out.push(crate::proto::PrView {
                     pr: pr.clone(),
                     job: name.clone(),
                     since_ms: since.parse().unwrap_or(0),
                     state,
                     error: memory.get(&pr, "error").map(str::to_string),
+                    lane: link.as_ref().map(|l| l.lane.clone()),
+                    thread: link.and_then(|l| l.thread),
                 });
             }
         }
@@ -854,5 +917,55 @@ pub(crate) mod tests {
             Err(JobsError::Refused(_))
         ));
         assert!(matches!(jobs.hold("x").await, Err(JobsError::NotFound(_))));
+    }
+
+    /// WS req. 40: a thread needs a work session, a thread is a Discord one or `none`, the work
+    /// session must exist; a refused follow records nothing, and following again keeps the start.
+    #[tokio::test]
+    async fn a_follow_checks_its_work_session_and_keeps_its_start() {
+        let config = "[jobs.prs]\nkind = \"pr\"\nenabled = false\nlogin = \"me\"\n";
+        let (ctx, _stop, _dir) = ctx_with(config, "jobs-pr-follow");
+        let jobs = jobs_of(&ctx);
+        for (lane, thread, why) in [
+            (None, Some("none"), "a thread needs the work session (key)"),
+            (
+                Some("w-1"),
+                Some("slack:1"),
+                "thread must be discord:<thread id>",
+            ),
+            (Some("w-1"), None, "no open work session 'w-1'"),
+        ] {
+            match jobs.pr_follow("o/r#1", None, lane, thread).await {
+                Err(JobsError::Refused(said)) => assert!(said.contains(why), "{said}"),
+                other => panic!("{lane:?} {thread:?}: {other:?}"),
+            }
+        }
+        let rows = || ctx.store.read(|r| r.memory("prs", false));
+        assert_eq!(
+            rows().await.unwrap(),
+            [],
+            "a refused follow records nothing"
+        );
+        jobs.write_memory("prs", "o/r#1", owner::pr::FOLLOW, Some("1000".into()))
+            .await
+            .unwrap();
+        let pr = jobs.pr_follow("https://github.com/O/R/pull/1", None, None, Some(" "));
+        assert_eq!(pr.await.unwrap(), "o/r#1");
+        let kept = (
+            "o/r#1".to_string(),
+            "follow".to_string(),
+            "1000".to_string(),
+        );
+        assert_eq!(rows().await.unwrap(), [kept]);
+        // A link an earlier version left behind after its unfollow belongs to another follow.
+        for (since, lane) in [("999", None), ("1000", Some("w-1"))] {
+            let link = format!(r#"{{"lane":"w-1","since":"{since}"}}"#);
+            jobs.write_memory("prs", "o/r#1", owner::pr::LINK, Some(link))
+                .await
+                .unwrap();
+            let listed = jobs.pr_list().await.unwrap();
+            assert_eq!(listed.len(), 1);
+            assert_eq!(listed[0].lane.as_deref(), lane, "since {since}");
+        }
     }
 }

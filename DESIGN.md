@@ -605,13 +605,19 @@ inviting the bot.
 
 The shell veto is an accidental-command guard, not a sandbox. It inspects submitted shell lines for
 recognizable spend commands (rule 0, `hub::shell_rule`: the command word past shell keywords, the
-words after a command that runs its arguments (`env`, `sudo`, `xargs`, `timeout`, `nohup`, `nice`,
-`exec`, `command`, `time`, `stdbuf`, `setsid`, `eval`, `ssh` or a shell), the command lines given to
-`eval`, `ssh` and shells, and command substitutions; other words are text), but cannot contain
+words after a command that runs its arguments (`env`, `sudo`, `doas`, `xargs`, `timeout`, `nohup`,
+`nice`, `exec`, `command`, `time`, `stdbuf`, `setsid`, `eval`, `ssh` or a shell), the command lines
+given to `eval`, `ssh` and shells and in an `env -S` string, the commands `find -exec`, `-execdir`,
+`-ok` and `-okdir` run, and command substitutions; other words are text), but cannot contain
 arbitrary scripts, decoded commands, inherited variables or later subprocesses. It does not judge
 `cataly` commands; the role checks above refuse a session's owner verbs. Debug adapters and
 language servers can execute without a bash call. Owner-installed MCP and extensions are trusted
-executable integrations, not isolated plugins. The hub's role checks remain necessary, but same-UID
+executable integrations, not isolated plugins. One consequence: the bridge judges the command in
+the `tool_call` event, and OMP runs the input the last `tool_call` handler returned, so another
+extension that replaces a bash call's `input` runs its own command past the veto, whatever the load
+order. No public OMP surface shows a handler the merged input before execution, and
+`tool_execution_start` does not wait for handlers, so Cataly cannot refuse it there. Cataly does not
+try to detect it. The hub's role checks remain necessary, but same-UID
 code and external brokers are outside this accidental-command threat model (section 8).
 
 ### 9.2 Accidental-spend guards (fallback allowed)

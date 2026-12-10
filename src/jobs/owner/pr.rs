@@ -12,14 +12,21 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{Tick, pr_probe};
+use crate::config::DISCORD_DESTINATION_PREFIX;
 use crate::config::owner::{Own, Pr};
 use crate::jobs::event::{Emit, EventKind, Severity, one_line};
+use crate::lanes::record::Record;
 
 const GH_TIMEOUT: Duration = Duration::from_secs(60);
 const GH_CAP: u64 = 8 * 1024 * 1024;
 const EXCERPT: usize = 160;
 /// Memory condition of a followed PR (value: start time).
 pub(crate) const FOLLOW: &str = "follow";
+/// Memory condition of a followed PR linked to a work session (value: a [`Link`] as JSON), apart
+/// from [`FOLLOW`], whose value earlier versions read as the start time.
+pub(crate) const LINK: &str = "link";
+/// The thread of a link that posts in no thread.
+pub(crate) const NO_THREAD: &str = "none";
 const CURSOR: &str = "cursor";
 const ERROR: &str = "error";
 /// Failures in a row of one followed PR.
@@ -51,6 +58,19 @@ pub(crate) struct Cursor {
     /// When the pull request was last read in full.
     #[serde(default)]
     pub(crate) read_ms: i64,
+}
+
+/// The work session a followed PR also reports to (WS req. 40).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Link {
+    /// The work session's key.
+    pub(crate) lane: String,
+    /// `discord:<thread>` or [`NO_THREAD`]; absent: the work session's own thread, else its room.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) thread: Option<String>,
+    /// The start of the follow that made it. A link an earlier version left after its unfollow
+    /// does not apply to a later follow.
+    pub(crate) since: String,
 }
 
 /// How one pull request is visited this tick.
@@ -552,8 +572,10 @@ pub(super) async fn follow_all(
             listed_closed: listed_closed(&pr),
             print: print.map(String::as_str),
         };
+        let from = t.emits.len();
         let Err(reason) = follow_one(t, gh, &login, own, &pr, &visit).await else {
             t.memory.clear(&pr, FAILURES);
+            tell_lane(t, &pr, from).await;
             continue;
         };
         let failures = t
@@ -573,6 +595,52 @@ pub(super) async fn follow_all(
         }
     }
     Ok(())
+}
+
+/// The emits of `pr` from `from` on name the work session it is linked to and that session's
+/// thread, and the urgent ones also go there: to the thread the follow named, else the session's
+/// own thread, else the room it started from, as its alerts do ([`Record::room`]). An unlinked PR,
+/// a link to no thread, and a work session closed or gone change nothing.
+async fn tell_lane(t: &mut Tick<'_>, pr: &str, from: usize) {
+    let link = t
+        .memory
+        .get(pr, LINK)
+        .and_then(|v| serde_json::from_str::<Link>(v).ok());
+    let Some(link) = link.filter(|l| t.memory.get(pr, FOLLOW) == Some(l.since.as_str())) else {
+        return;
+    };
+    if t.emits.len() <= from {
+        return;
+    }
+    let key = link.lane.clone();
+    let rec = match t.ctx.store.read(move |r| r.lane(&key)).await {
+        Ok(row) => row.and_then(|row| serde_json::from_str::<Record>(&row.record).ok()),
+        Err(e) => {
+            crate::log::warn(
+                "work session of a followed PR not read; its events go to the job's destinations only",
+                &[("pr", &pr), ("lane", &link.lane), ("error", &e)],
+            );
+            return;
+        }
+    };
+    let Some(rec) = rec.filter(Record::open) else {
+        return;
+    };
+    let (thread, room) = match link.thread.as_deref() {
+        Some(NO_THREAD) => (None, None),
+        Some(given) => (Some(given), given.strip_prefix("discord:")),
+        None => (rec.thread.as_deref(), rec.room()),
+    };
+    for emit in t.emits.iter_mut().skip(from) {
+        emit.values.push(("lane", link.lane.clone()));
+        if let Some(thread) = thread {
+            emit.values.push(("thread", thread.to_string()));
+        }
+        if let Some(room) = room.filter(|_| emit.urgent) {
+            emit.also
+                .push(format!("{DISCORD_DESTINATION_PREFIX}{room}"));
+        }
+    }
 }
 
 /// What the change probe sees of the pull requests a full read is due for: those never read and

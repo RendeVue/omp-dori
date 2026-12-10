@@ -736,6 +736,8 @@ pub(crate) struct Emit {
     pub(crate) body_path: Option<String>,
     /// A hub event worded for the owner and sent to the home room ([`owner_post`]).
     pub(crate) owner: bool,
+    /// Destinations beyond the job's own, such as the thread of a work session the event is about.
+    pub(crate) also: Vec<String>,
 }
 
 impl Emit {
@@ -749,6 +751,7 @@ impl Emit {
             body: None,
             body_path: None,
             owner: false,
+            also: Vec::new(),
         }
     }
 
@@ -782,6 +785,12 @@ pub(crate) fn build(
             |t| t.render(&emit.values),
         ),
     };
+    let mut to = destinations.to_vec();
+    for more in emit.also {
+        if !to.contains(&more) {
+            to.push(more);
+        }
+    }
     NewEvent {
         at_ms,
         job: job.to_string(),
@@ -794,11 +803,7 @@ pub(crate) fn build(
         fields: fields_json(&emit.values),
         urgent: emit.urgent,
         dry,
-        destinations: if dry {
-            Vec::new()
-        } else {
-            destinations.to_vec()
-        },
+        destinations: if dry { Vec::new() } else { to },
     }
 }
 
