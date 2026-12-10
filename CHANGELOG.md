@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `cataly work subagents <key>` shows the owner which subagents OMP is running in a live headless
+  work session.
+- Headless work sessions forward OMP's cost warning through the existing work-alert route without
+  stopping work.
+- The Ops panel and its work-session list show the TODO counts and context use reported by OMP.
+
+### Internal
+
+- The headless session's OMP event filter no longer lists completion, approval and command output
+  frames that OMP always sends outside the filter. Cataly still handles all of them.
+
 ## 0.2.13 (2026-12-10)
 
 ### Upgrade notes

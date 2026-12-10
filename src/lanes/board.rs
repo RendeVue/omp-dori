@@ -309,11 +309,20 @@ impl<R: Runtime> Lanes<R> {
                 continue;
             };
             let status = ThreadStatus::of(rec.state);
+            let snapshot = self.session(&rec.key).map(|session| session.snapshot());
+            let progress = snapshot
+                .as_deref()
+                .filter(|s| s.session_id.is_some() && s.session_id == rec.session_id)
+                .and_then(|s| s.progress.as_ref());
             counts.work.push(crate::jobs::ops::render::work::Line {
                 key: rec.key,
                 run: rec.run_id,
                 title: rec.title,
                 status,
+                todo_counts: progress
+                    .and_then(|p| p.todos.as_ref())
+                    .map(|todos| (todos.done, todos.total)),
+                context_percent: progress.and_then(|p| p.context_percent),
             });
             if status == ThreadStatus::Working {
                 counts.running += 1;

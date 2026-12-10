@@ -765,6 +765,25 @@ fn lane_recovery(hub: &mut Client, p: &Parsed, op: &str, as_json: bool) -> Resul
     show(value, as_json, |text: String| out::line(&text))
 }
 
+fn work_subagents(hub: &mut Client, p: &Parsed, as_json: bool) -> Result<(), Failure> {
+    let reply = hub.call(
+        method::LANE,
+        json!({ "op": "subagents", "key": p.args.first() }),
+        CALL_TIMEOUT,
+    )?;
+    show(reply, as_json, |roster: Vec<proto::WorkSubagent>| {
+        if roster.is_empty() {
+            out::line("no active subagents");
+        }
+        for subagent in roster {
+            out::line(&crate::jobs::event::one_line(
+                &format!("{}  {}  {}", subagent.id, subagent.agent, subagent.status),
+                240,
+            ));
+        }
+    })
+}
+
 fn voice_reply(hub: &mut Client, p: &Parsed, as_json: bool) -> Result<(), Failure> {
     let reply = hub.call(
         method::VOICE_REPLY,
@@ -824,6 +843,7 @@ fn owner_verbs(p: &Parsed, hub: &mut Client, as_json: bool) -> Option<Result<(),
     let result = match p.spec.path {
         ["health"] => health(hub, as_json),
         ["work", op @ ("interrupt" | "answer")] => lane_recovery(hub, p, op, as_json),
+        ["work", "subagents"] => work_subagents(hub, p, as_json),
         ["voice", "reply"] => voice_reply(hub, p, as_json),
         ["pr", "list"] => hub
             .call(method::PR_LIST, json!({}), CALL_TIMEOUT)

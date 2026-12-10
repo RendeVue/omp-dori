@@ -10,6 +10,8 @@
 )]
 
 mod support;
+#[path = "ops/work_progress.rs"]
+mod work_progress;
 
 use std::os::unix::fs::PermissionsExt as _;
 use std::time::{Duration, Instant};

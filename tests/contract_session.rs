@@ -20,6 +20,10 @@
     clippy::indexing_slicing
 )]
 
+#[path = "contract_session/cost_warning.rs"]
+mod cost_warning;
+#[path = "contract_session/subagents.rs"]
+mod subagents;
 mod support;
 
 use std::io::{BufRead, BufReader, Write};
@@ -51,16 +55,15 @@ impl Drop for Sandbox {
 
 impl Sandbox {
     fn new(tag: &str) -> Self {
+        Self::with_model(tag, FakeModel::start(), &["primary", "backup", "limited"])
+    }
+
+    fn with_model(tag: &str, model: FakeModel, ids: &[&str]) -> Self {
         let root = support::unique_root(&format!("cataly-omp-{tag}"));
         for dir in ["agent", "home", "work", "sessions"] {
             std::fs::create_dir_all(root.join(dir)).unwrap();
         }
-        let model = FakeModel::start();
-        std::fs::write(
-            root.join("agent/models.yml"),
-            models_yml(model.port, &["primary", "backup", "limited"]),
-        )
-        .unwrap();
+        std::fs::write(root.join("agent/models.yml"), models_yml(model.port, ids)).unwrap();
         Self { root, model }
     }
 
@@ -341,10 +344,9 @@ fn streamed_turn(omp: &mut Rpc) -> Vec<String> {
         .collect()
 }
 
-/// `set_event_filter`, as each headless session sends it: the events it names still come, the
-/// streamed `message_update`s (each with the whole message so far) and the turn events do not.
+/// Filtering session events keeps completion, approval and command output on the wire.
 #[test]
-fn the_event_filter_keeps_named_events_only() {
+fn the_event_filter_keeps_named_events_and_unfiltered_frames() {
     if !enabled() {
         return;
     }
@@ -353,7 +355,7 @@ fn the_event_filter_keeps_named_events_only() {
     let all = streamed_turn(&mut omp);
     assert!(all.iter().any(|t| t == "message_update"), "{all:?}");
     let filter = omp.call(json!({"type": "set_event_filter", "events": [
-        "agent_start", "agent_end", "message_end", "prompt_result", "session_settled"]}));
+        "agent_start", "agent_end", "message_end"]}));
     assert_eq!(filter["success"], true, "{filter}");
     let kept = streamed_turn(&mut omp);
     for t in [
@@ -368,6 +370,27 @@ fn the_event_filter_keeps_named_events_only() {
     for t in ["message_update", "message_start", "turn_start", "turn_end"] {
         assert!(!kept.iter().any(|k| k == t), "{t} sent: {kept:?}");
     }
+
+    omp.frames.clear();
+    let tool = omp
+        .send(json!({"type": "prompt", "message": "TOOL please", "streamingBehavior": "followUp"}));
+    let dialog = omp.until(|f| f["type"] == "extension_ui_request" && f["method"] == "select");
+    omp.send(json!({"type": "extension_ui_response", "id": dialog["id"], "value": "Deny"}));
+    assert_eq!(omp.result_of(&tool)["status"], "completed");
+    omp.until(|f| f["type"] == "session_settled");
+
+    let session = omp.state();
+    omp.send(
+        json!({"type": "prompt", "message": "/session info", "streamingBehavior": "followUp"}),
+    );
+    let output = omp.until(|f| f["type"] == "command_output");
+    assert!(
+        output["text"]
+            .as_str()
+            .unwrap()
+            .contains(session["sessionId"].as_str().unwrap()),
+        "{output}"
+    );
     omp.close();
 }
 
