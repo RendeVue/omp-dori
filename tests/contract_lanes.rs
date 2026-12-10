@@ -15,11 +15,15 @@
 
 mod support;
 
+use std::collections::BTreeSet;
+use std::os::unix::fs::DirBuilderExt as _;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use support::contract::{enabled, installed_omp};
-use support::model::{FakeModel, models_yml};
+use support::model::{FakeModel, ModelHold, models_yml};
 use support::release::{
     V1, bump, command_link, hub_version, installed_hub, release, run, stop_hub, text,
     trust_test_key, variant,
@@ -47,17 +51,16 @@ impl Lanes {
 
     /// The sandbox with `lanes` added to its `[lanes]` table and `extra` appended to the config.
     fn with(lanes: &str, extra: &str) -> Self {
+        Self::with_provider(lanes, extra, FakeModel::start(), &["primary"])
+    }
+
+    fn with_provider(lanes: &str, extra: &str, model: FakeModel, ids: &[&str]) -> Self {
         let hub = TestHub::new("");
         let agent = hub.root.join("agent");
         let work = hub.root.join("work");
         std::fs::create_dir_all(&agent).unwrap();
         std::fs::create_dir_all(&work).unwrap();
-        let model = FakeModel::start();
-        std::fs::write(
-            agent.join("models.yml"),
-            models_yml(model.port, &["primary"]),
-        )
-        .unwrap();
+        std::fs::write(agent.join("models.yml"), models_yml(model.port, ids)).unwrap();
         let mut hub = hub;
         hub.env.push(("PI_CODING_AGENT_DIR".into(), agent));
         let extra = extra.replace("{work}", &work.display().to_string());
@@ -118,6 +121,436 @@ impl Lanes {
         self.hub.json(&["status", "stats", "--json"])["rss_bytes"]
             .as_u64()
             .unwrap()
+    }
+}
+
+fn stage_superkit(cache: &Path, hub: &TestHub) {
+    let pointer = std::fs::read(cache.join("active.json")).unwrap();
+    let active: Value = serde_json::from_slice(&pointer).unwrap();
+    let digest = active["digest"].as_str().unwrap();
+    let source = cache.join(digest);
+    let target = hub.state().join("superkit");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(target.join(digest))
+        .unwrap();
+    for file in ["package.zip", "LICENSE"] {
+        std::fs::copy(source.join(file), target.join(digest).join(file)).unwrap();
+    }
+    assert!(
+        std::process::Command::new("unzip")
+            .args(["-q", "-d"])
+            .arg(target.join(digest))
+            .arg(source.join("package.zip"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::fs::copy(cache.join("active.json"), target.join("active.json")).unwrap();
+}
+
+fn content(message: &Value) -> String {
+    match &message["content"] {
+        Value::String(text) => text.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(|part| part["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+fn latest(body: &Value, role: &str) -> String {
+    body["messages"]
+        .as_array()
+        .and_then(|messages| messages.iter().rev().find(|m| m["role"] == role))
+        .map_or_else(String::new, content)
+}
+
+fn role_prompt(body: &Value) -> String {
+    body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| matches!(m["role"].as_str(), Some("system" | "developer")))
+        .map(content)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn lead_call(l: &Lanes, input: &Value) -> String {
+    let prompt = format!("Delegate the authorized task.\nCALL cataly {input}");
+    let start = l.model.bodies().len();
+    assert!(l.hub.cli(&["chat", "send", &prompt]).status.success());
+    l.hub.until(WAIT, || {
+        l.model.bodies().iter().skip(start).find_map(|body| {
+            let tail = body["messages"].as_array()?.last()?;
+            (latest(body, "user").contains(&prompt) && tail["role"] == "tool")
+                .then(|| content(tail))
+        })
+    })
+}
+
+fn work_body(l: &Lanes, marker: &str) -> Value {
+    let guidance = include_str!("../assets/skills/superkit-work/SKILL.md").trim();
+    let body = l.hub.until(Duration::from_secs(15), || {
+        l.model.bodies().into_iter().find(|body| {
+            body["messages"].as_array().is_some_and(|messages| {
+                messages.iter().any(|m| {
+                    if m["role"] != "user" {
+                        return false;
+                    }
+                    let text = content(m);
+                    text.contains(marker) && !text.contains("CALL cataly ")
+                })
+            })
+        })
+    });
+    assert!(
+        role_prompt(&body).contains(guidance),
+        "the provider's system/developer message omitted the complete lane role skill: {marker}"
+    );
+    body
+}
+
+fn work_status(l: &Lanes, key: &str) -> Value {
+    l.lane("status", &json!({"key": key})).unwrap()[0].clone()
+}
+
+fn transcript(l: &Lanes, key: &str) -> Vec<Value> {
+    let lane = work_status(l, key);
+    let file = lane["session_file"].as_str().unwrap();
+    std::fs::read_to_string(file)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect()
+}
+
+fn goal_ids(entries: &[Value]) -> BTreeSet<&str> {
+    entries
+        .iter()
+        .filter(|entry| entry["type"] == "mode_change")
+        .filter_map(|entry| entry["data"]["goal"]["id"].as_str())
+        .collect()
+}
+
+/// The real lead chooses methods through its tool, then real stock OMP and the official release
+/// activate them in the lane against the fake provider. No network or user installation writes.
+#[test]
+fn lead_selects_managed_lane_workflows_in_stock_omp() {
+    if !enabled() {
+        return;
+    }
+    let Some(cache) = std::env::var_os("CATALY_CONTRACT_SUPERKIT_CACHE").map(PathBuf::from) else {
+        eprintln!("Skipping installed Superkit contract: set CATALY_CONTRACT_SUPERKIT_CACHE.");
+        return;
+    };
+    let gate = Arc::new(ModelHold::default());
+    let mut l = Lanes::with_provider(
+        "",
+        "[lead]\nmodel = \"fake/primary\"\ncwd = \"{work}\"\n",
+        FakeModel::start_with_hold(Some(Arc::clone(&gate))),
+        &["primary", "held"],
+    );
+    let cfg = std::fs::read_to_string(l.hub.config_path()).unwrap();
+    l.hub.write_config(&cfg.replace("\"--no-skills\", ", ""));
+    std::fs::write(
+        l.hub.root.join("agent/config.yml"),
+        "skills:\n  enableSkillCommands: false\n",
+    )
+    .unwrap();
+    stage_superkit(&cache, &l.hub);
+    l.start();
+    assert!(
+        l.hub
+            .cli(&["chat", "send", "LEAD-GUIDANCE-CONTRACT"])
+            .status
+            .success()
+    );
+    let lead = l.hub.until(WAIT, || {
+        l.model
+            .bodies()
+            .into_iter()
+            .find(|body| latest(body, "user").contains("LEAD-GUIDANCE-CONTRACT"))
+    });
+    assert!(
+        role_prompt(&lead).contains(include_str!("../assets/skills/superkit-lead/SKILL.md").trim())
+    );
+
+    let chosen = lead_call(
+        &l,
+        &json!({
+            "op": "work.open", "key": "scoped-plan", "title": "Scoped plan",
+            "request": "Plan the witness only: PLAN-START-CONTRACT.", "workflow": "super-plan",
+            "checks": [{"kind": "command", "argv": ["true"]}]
+        }),
+    );
+    assert!(chosen.contains("started"), "{chosen}");
+    let plan = work_body(&l, "PLAN-START-CONTRACT");
+    assert!(
+        plan.to_string().contains("<omp-super-plan-pointer>"),
+        "{plan}"
+    );
+
+    l.open("keyword-lane");
+    exercise_native_keywords(&l);
+    check_busy_lane(&l, &gate);
+    check_off_sessions(&l);
+    assert!(l.hub.stop().success());
+}
+
+fn check_busy_lane(l: &Lanes, gate: &ModelHold) {
+    let key = "keyword-lane";
+    l.hub.until(WAIT, || {
+        (work_status(l, key)["agent"] == "idle").then_some(())
+    });
+    l.lane("model", &json!({"key": key, "model": "fake/held"}))
+        .unwrap();
+    l.lane("send", &json!({"key": key, "text": "BUSY-STEER-CONTRACT"}))
+        .unwrap();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap()
+        .block_on(async {
+            tokio::time::timeout(Duration::from_secs(10), gate.requested.notified()).await
+        })
+        .expect("the lane did not reach the held fake provider");
+    assert_eq!(work_status(l, key)["agent"], "working");
+    let steer = lead_call(
+        l,
+        &json!({ "op": "work.send", "key": key, "steer": true, "text": "SuPeRsTaCk" }),
+    );
+    assert!(steer.starts_with("Delivered"), "{steer}");
+    let queued = json!({"op": "work.send", "key": key, "workflow": "jevify",
+        "id": "switch-off-queued", "text": "DO-NOT-DELIVER-AFTER-SWITCH"});
+    assert_eq!(lead_call(l, &queued), "waiting");
+    let chat = l.hub.json(&["chat", "status", "--json"]);
+    let lead_file = chat["session"]["session_file"].as_str().unwrap();
+    let judge_notices = || {
+        std::fs::read_to_string(lead_file)
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|entry| entry["customType"] == "jevify-notice")
+            .count()
+    };
+    let before_notice = judge_notices();
+    let db = rusqlite::Connection::open(l.hub.state().join("cataly.db")).unwrap();
+    db.execute(
+        "INSERT INTO meta VALUES ('superkit.enabled', 'off') \
+         ON CONFLICT(key) DO UPDATE SET value='off'",
+        [],
+    )
+    .unwrap();
+    gate.release.notify_one();
+    l.hub.until(WAIT, || {
+        l.model.bodies().into_iter().find(|body| {
+            let latest = latest(body, "user");
+            latest.contains("[workflow delivery failed]")
+                && latest.contains("managed jevify did not run")
+                && latest.contains("managed Superkit is not enabled for this session")
+        })
+    });
+    assert_eq!(
+        judge_notices(),
+        before_notice,
+        "a failure notice activated jevify on the lead"
+    );
+    // The literal steer was delivered and did not enable branch-local Superstack.
+    let steer = work_body(l, "SuPeRsTaCk");
+    assert!(!steer.to_string().contains("<omp-superstack-policy>"));
+    let entries = transcript(l, key);
+    assert!(
+        !entries
+            .iter()
+            .any(|entry| entry["customType"] == "omp-superstack:state")
+    );
+    assert!(
+        !entries
+            .iter()
+            .filter(|entry| entry["message"]["role"] == "user")
+            .any(|entry| content(&entry["message"]).contains("DO-NOT-DELIVER-AFTER-SWITCH"))
+    );
+    let repeat = lead_call(l, &queued);
+    assert!(repeat.contains("earlier: Failed"), "{repeat}");
+}
+
+fn check_off_sessions(l: &Lanes) {
+    assert!(work_status(l, "keyword-lane").get("workflows").is_none());
+    let refused = lead_call(
+        l,
+        &json!({
+            "op": "work.send", "key": "keyword-lane", "workflow": "jevify",
+            "text": "OFF-REJECTION-CONTRACT"
+        }),
+    );
+    assert!(refused.contains("Superkit is off"), "{refused}");
+    l.open("off-lane");
+    assert!(work_status(l, "off-lane").get("workflows").is_none());
+    l.lane(
+        "send",
+        &json!({"key": "off-lane", "text": "OFF-ORDINARY-CONTRACT"}),
+    )
+    .unwrap();
+    let off = l.hub.until(WAIT, || {
+        l.model
+            .bodies()
+            .into_iter()
+            .find(|body| latest(body, "user").contains("OFF-ORDINARY-CONTRACT"))
+    });
+    assert!(
+        !role_prompt(&off).contains(include_str!("../assets/skills/superkit-work/SKILL.md").trim())
+    );
+    assert!(!off.to_string().contains("<omp-super-policy>"));
+    assert!(!off.to_string().contains("<omp-superstack-policy>"));
+
+    assert_eq!(l.hub.json(&["chat", "stop", "--json"])["phase"], "stopped");
+    assert_eq!(l.hub.json(&["chat", "start", "--json"])["phase"], "live");
+    assert!(
+        l.hub
+            .cli(&["chat", "send", "LEAD-OFF-GUIDANCE-CONTRACT"])
+            .status
+            .success()
+    );
+    let lead_off = l.hub.until(WAIT, || {
+        l.model
+            .bodies()
+            .into_iter()
+            .find(|body| latest(body, "user").contains("LEAD-OFF-GUIDANCE-CONTRACT"))
+    });
+    assert!(
+        !role_prompt(&lead_off)
+            .contains(include_str!("../assets/skills/superkit-lead/SKILL.md").trim())
+    );
+}
+
+#[test]
+fn stock_lane_omits_disabled_keywords_and_unloaded_skills() {
+    if !enabled() {
+        return;
+    }
+    let Some(cache) = std::env::var_os("CATALY_CONTRACT_SUPERKIT_CACHE").map(PathBuf::from) else {
+        return;
+    };
+    let mut l = Lanes::new(); // Retain --no-skills.
+    std::fs::write(
+        l.hub.root.join("agent/config.yml"),
+        "magicKeywords:\n  workflow: false\n",
+    )
+    .unwrap();
+    stage_superkit(&cache, &l.hub);
+    l.start();
+    l.open("no-skills");
+    let state = work_status(&l, "no-skills");
+    assert_eq!(
+        state["workflows"],
+        json!(["orchestrate", "jevify"]),
+        "{state}"
+    );
+    assert!(l.hub.stop().success());
+}
+
+fn send_work(l: &Lanes, input: &Value) {
+    let result = lead_call(l, input);
+    assert!(
+        matches!(result.as_str(), "waiting" | "sent" | "delivered"),
+        "{result}"
+    );
+}
+
+fn exercise_native_keywords(l: &Lanes) {
+    let key = "keyword-lane";
+    let status = work_status(l, key);
+    let entries = transcript(l, key);
+    let initial_goal = goal_ids(&entries);
+    assert_eq!(initial_goal.len(), 1);
+    for (workflow, marker, notice) in [
+        (
+            "orchestrate",
+            "ORCHESTRATE-CONTRACT",
+            Some(("orchestrate-notice", "orchestration request")),
+        ),
+        (
+            "workflowz",
+            "WORKFLOWZ-CONTRACT",
+            Some(("workflow-notice", "deterministic multi-subagent workflow")),
+        ),
+        (
+            "jevify",
+            "JEVIFY-CONTRACT",
+            Some(("jevify-notice", "bulk classification through")),
+        ),
+        ("superstack", "SUPERSTACK-CONTRACT", None),
+    ] {
+        assert!(
+            status["workflows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w == workflow),
+            "{status}"
+        );
+        let args = json!({
+            "op": "work.send", "key": key, "workflow": workflow, "id": marker,
+            "text": format!("Only inspect the witness, no actions: {marker}")
+        });
+        send_work(l, &args);
+        let body = work_body(l, marker);
+        if let Some((notice, provider_text)) = notice {
+            assert!(body.to_string().contains(provider_text), "{body}");
+            l.hub.until(WAIT, || {
+                transcript(l, key)
+                    .iter()
+                    .any(|e| e["customType"] == notice)
+                    .then_some(())
+            });
+        } else {
+            assert!(
+                body.to_string().contains("<omp-superstack-policy>"),
+                "{body}"
+            );
+            assert!(
+                !transcript(l, key)
+                    .iter()
+                    .any(|e| e["customType"] == "omp-superstack:state")
+            );
+        }
+        let replay = lead_call(l, &args);
+        assert!(replay.contains("earlier"), "{replay}");
+        assert_eq!(
+            transcript(l, key)
+                .iter()
+                .filter(|e| {
+                    e["message"]["role"] == "user" && content(&e["message"]).contains(marker)
+                })
+                .count(),
+            1
+        );
+    }
+    send_work(
+        l,
+        &json!({
+            "op": "work.send", "key": key, "text":
+                "Explain superstack and mention orchestrate, workflowz, jevify, and /super-plan. ORDINARY-CONTRACT"
+        }),
+    );
+    let body = work_body(l, "ORDINARY-CONTRACT");
+    assert!(
+        !body.to_string().contains("<omp-superstack-policy>"),
+        "{body}"
+    );
+    let entries = transcript(l, key);
+    assert_eq!(goal_ids(&entries), initial_goal);
+    for notice in ["orchestrate-notice", "workflow-notice", "jevify-notice"] {
+        assert_eq!(
+            entries.iter().filter(|e| e["customType"] == notice).count(),
+            1,
+            "{notice}"
+        );
     }
 }
 

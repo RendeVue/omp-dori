@@ -35,6 +35,8 @@ struct State {
     scripted: VecDeque<(u16, Value)>,
     /// Statuses for the next sends; the message is created all the same (an uncertain outcome).
     send_scripted: VecDeque<u16>,
+    /// Text fragments whose sends get a definite, permanent refusal.
+    refused_text: Vec<String>,
     /// HTML sends still to refuse as unparsable.
     markup_refusals: usize,
     hang: bool,
@@ -145,6 +147,14 @@ impl FakeTelegram {
     /// The next send creates its message but answers `status`, as a reply lost on the way.
     pub fn script_send(&self, status: u16) {
         self.state.lock().unwrap().send_scripted.push_back(status);
+    }
+
+    pub fn refuse_text(&self, fragment: &str) {
+        self.state
+            .lock()
+            .unwrap()
+            .refused_text
+            .push(fragment.into());
     }
 
     /// The next HTML send is refused as Telegram refuses markup it cannot parse: 400, nothing made.
@@ -278,6 +288,15 @@ async fn answer(
         "sendMessage" => {
             let refuse = {
                 let mut s = state.lock().unwrap();
+                if body["text"]
+                    .as_str()
+                    .is_some_and(|text| s.refused_text.iter().any(|f| text.contains(f)))
+                {
+                    return Ok(reply(
+                        400,
+                        &json!({"ok": false, "error_code": 400, "description": "Bad Request: message can't be sent"}),
+                    ));
+                }
                 let refuse = body["parse_mode"] == "HTML" && s.markup_refusals > 0;
                 s.markup_refusals -= usize::from(refuse);
                 refuse

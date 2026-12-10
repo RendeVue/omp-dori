@@ -513,17 +513,11 @@ struct FileParams {
     workspace: Option<WorkspaceIdentity>,
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SuperkitParams {
     id: String,
-    bundle: Option<SuperkitBundle>,
-}
-
-#[derive(Debug, Deserialize)]
-struct SuperkitBundle {
-    archive: String,
-    license: String,
+    tag: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -562,7 +556,11 @@ async fn handle(
         method::STATUS => status(worker).await,
         method::EXEC => exec(worker, image, parse(params)?).await,
         method::SPAWN => spawn(worker, image, mux, parse(params)?).await,
-        method::SUPERKIT_PREPARE => prepare_superkit(worker, parse(params)?).await,
+        method::SUPERKIT_PREPARE => {
+            let params =
+                serde_json::from_value(params).map_err(|e| format!("bad parameters: {e}"))?;
+            prepare_superkit(worker, params).await
+        }
         method::SIGNAL => signal(worker, &parse(params)?),
         method::ATTEMPTS => attempts(worker, parse(params)?).await,
         method::FORGET_ATTEMPTS => {
@@ -626,53 +624,16 @@ async fn handle(
     }
 }
 
-/// Report a verified cache hit or verify an upload with the worker's own OMP.
+/// Report a verified cache hit or fetch the exact hub-selected release on this machine.
 async fn prepare_superkit(worker: &Arc<Worker>, p: SuperkitParams) -> Result<Value, String> {
-    let (omp, bundle) = {
-        let worker = Arc::clone(worker);
-        blocking_file(
-            "the managed Superkit request could not be prepared within 10 s",
-            move || {
-                let bundle = p
-                    .bundle
-                    .map(|bundle| {
-                        Ok::<_, String>([
-                            superkit_bytes(&bundle.archive, superkit::ARCHIVE_MAX)?,
-                            superkit_bytes(&bundle.license, superkit::LICENSE_MAX)?,
-                        ])
-                    })
-                    .transpose()?;
-                Ok((superkit_omp(&worker)?, bundle))
-            },
-        )
-        .await?
-    };
-    let path = tokio::time::timeout(SUPERKIT_TIMEOUT, async {
-        let (root, id, path) = (&worker.root, p.id.as_str(), worker.path.as_deref());
-        match bundle {
-            Some([archive, license]) => {
-                superkit::install_remote(root, id, &archive, &license, &omp, path)
-                    .await
-                    .map(Some)
-            }
-            None => superkit::cached_remote(root, id, &omp, path).await,
-        }
-    })
+    let omp = superkit_omp(worker)?;
+    let path = tokio::time::timeout(
+        SUPERKIT_TIMEOUT,
+        superkit::prepare_worker(&worker.root, &p.tag, &p.id, &omp, worker.path.as_deref()),
+    )
     .await
     .map_err(|_| "managed Superkit verification took longer than 20 s".to_string())??;
     Ok(json!({ "path": path }))
-}
-
-fn superkit_bytes(text: &str, max: u64) -> Result<Vec<u8>, String> {
-    if text.len() as u64 > max.div_ceil(3) * 4 {
-        return Err("oversized managed Superkit upload".into());
-    }
-    let bytes =
-        crate::sys::base64::decode(text).ok_or("invalid base64 in managed Superkit upload")?;
-    if bytes.len() as u64 > max {
-        return Err("oversized managed Superkit upload".into());
-    }
-    Ok(bytes)
 }
 
 /// Resolve against the same captured PATH as `spawn`, without changing the configured symlink.

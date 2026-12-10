@@ -160,23 +160,25 @@ impl TestHub {
             .mode(0o600)
             .open(&path)
             .unwrap();
+        f.write_all(Self::sandbox_config(text).as_bytes()).unwrap();
+    }
+
+    /// The exact bytes the fixture writes, also used by rollback's simulated earlier reader.
+    pub fn sandbox_config(text: &str) -> String {
         // Keep release calls out of the loopback suites, including stock OMP tests in release builds.
-        if text.contains("superkit_auto_update") {
-            f.write_all(text.as_bytes()).unwrap();
+        let mut config = if text.contains("superkit_auto_update") {
+            text.to_string()
         } else if let Some((before, after)) = text.split_once("[sessions]")
             && let Some((header_tail, settings)) = after.split_once('\n')
         {
-            write!(
-                f,
-                "{before}[sessions]{header_tail}\nsuperkit_auto_update = false\n{settings}"
-            )
-            .unwrap();
+            format!("{before}[sessions]{header_tail}\nsuperkit_auto_update = false\n{settings}")
         } else {
-            write!(f, "{text}\n[sessions]\nsuperkit_auto_update = false\n").unwrap();
-        }
+            format!("{text}\n[sessions]\nsuperkit_auto_update = false\n")
+        };
         if !text.contains("kind = \"pressure\"") {
-            f.write_all(ADMISSION.as_bytes()).unwrap();
+            config.push_str(ADMISSION);
         }
+        config
     }
 
     pub fn command(&self, args: &[&str]) -> Command {

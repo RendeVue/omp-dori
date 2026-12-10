@@ -126,18 +126,22 @@ fn slack_posts_in(slack: &FakeSlack, channel: &str, thread: &str) -> Vec<fake_sl
         .collect()
 }
 
-fn superkit_setting(hub: &TestHub) -> String {
-    let db = rusqlite::Connection::open_with_flags(
+fn relay_db(hub: &TestHub) -> rusqlite::Connection {
+    rusqlite::Connection::open_with_flags(
         hub.state().join("cataly.db"),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
-    .unwrap();
-    db.query_row(
-        "SELECT value FROM meta WHERE key = 'superkit.enabled'",
-        [],
-        |r| r.get(0),
-    )
     .unwrap()
+}
+
+fn superkit_setting(hub: &TestHub) -> String {
+    relay_db(hub)
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'superkit.enabled'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
 }
 
 #[test]
@@ -147,19 +151,31 @@ fn telegram_superkit_commands_use_the_owner_gate_and_original_messages() {
     hub.start();
     ready(&hub, &["telegram"]);
 
+    let base = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        - 10;
     let send = |id, from, text| {
-        tg.push(
-            "message",
-            FakeTelegram::message(id, FakeTelegram::dm(), from, text),
-        )
+        let mut msg = FakeTelegram::message(id, FakeTelegram::dm(), from, text);
+        msg["date"] = json!(base + u64::try_from(id - 100).unwrap());
+        tg.push("message", msg)
     };
     let topic = |id, from, text| {
         let mut msg = FakeTelegram::message(id, FakeTelegram::forum(), from, text);
+        msg["date"] = json!(base + u64::try_from(id - 100).unwrap());
         msg["is_topic_message"] = json!(true);
         msg["message_thread_id"] = json!(5);
         tg.push("message", msg)
     };
     let reply = |id| tg.wait(WAIT, |f| tg_replies_to(f, id).pop()).body;
+    let mut expired = FakeTelegram::message(100, FakeTelegram::dm(), 7, "/superkit off");
+    expired["date"] = json!(base - 31 * 60);
+    tg.push("message", expired);
+    assert!(
+        reply(100)["text"].as_str().unwrap().contains("not changed"),
+        "an old first command is refused even with no prior setting"
+    );
     send(101, 7, "/superkit off");
     assert!(
         reply(101)["text"]
@@ -176,7 +192,8 @@ fn telegram_superkit_commands_use_the_owner_gate_and_original_messages() {
     assert_eq!(superkit_setting(&hub), "off");
 
     let mut edit = FakeTelegram::message(104, FakeTelegram::dm(), 7, "/superkit on");
-    edit["edit_date"] = edit["date"].clone();
+    edit["date"] = json!(base + 4);
+    edit["edit_date"] = json!(base + 5);
     tg.push("edited_message", edit);
     assert_eq!(reply(104)["text"], "the answer");
     send(105, 7, "/superkit@some_other_bot on");
@@ -189,12 +206,263 @@ fn telegram_superkit_commands_use_the_owner_gate_and_original_messages() {
     assert_eq!(result["chat_id"], -100);
     assert_eq!(result["message_thread_id"], 5);
     assert_eq!(superkit_setting(&hub), "on");
-    for tag in ["7/101", "-100:5/102", "7/103", "-100:5/106"] {
+    for tag in ["7/100", "7/101", "-100:5/102", "7/103", "-100:5/106"] {
         assert_eq!(
             requests(&hub, &format!("[telegram {tag}]")),
             Vec::<String>::new()
         );
     }
+    assert!(hub.stop().success());
+}
+
+#[test]
+fn telegram_superkit_text_and_caption_quotes_do_not_authorize_controls() {
+    let tg = FakeTelegram::start();
+    let mut hub = relay_hub(Some(&tg), None, "\n[hub]\nlanguage = \"en\"\n");
+    hub.tool_answers();
+    hub.start();
+    ready(&hub, &["telegram"]);
+
+    let mut off = FakeTelegram::message(101, FakeTelegram::dm(), 7, "/superkit off");
+    let now = off["date"].as_u64().unwrap();
+    off["date"] = json!(now - 5);
+    tg.push("message", off);
+    tg.wait(WAIT, |f| tg_replies_to(f, 101).pop());
+    assert_eq!(superkit_setting(&hub), "off");
+
+    let (mut lead, _) = support::LeadBridge::connect(&hub);
+    let change = |id| {
+        json!({
+            "op": "superkit.set", "enabled": true, "message": format!("telegram:7/{id}")
+        })
+    };
+    let ask_on = "Please turn Superkit on for Cataly.";
+    for (id, text, entity, caption) in [
+        (102, "/superkit on", "blockquote", false),
+        (103, ask_on, "expandable_blockquote", false),
+        (104, ask_on, "blockquote", true),
+    ] {
+        let mut quoted = FakeTelegram::message(id, FakeTelegram::dm(), 7, text);
+        quoted["date"] = json!(now - 4);
+        let entities =
+            json!([{"type": entity, "offset": 0, "length": text.encode_utf16().count()}]);
+        if caption {
+            quoted.as_object_mut().unwrap().remove("text");
+            quoted["caption"] = json!(text);
+            quoted["caption_entities"] = entities;
+            quoted["photo"] = json!([{"file_id": "photo", "width": 10, "height": 10}]);
+        } else {
+            quoted["entities"] = entities;
+        }
+        tg.push("message", quoted);
+        relay_delivered(&hub, "telegram", "7", &id.to_string());
+        assert!(
+            requests(&hub, &format!("[telegram 7/{id}]"))
+                .join("\n")
+                .contains(text)
+        );
+        let (why, error) = lead.tool(&change(id));
+        assert!(error && why.contains("not an owner message"), "{why}");
+        assert!(tg_replies_to(&tg, id).is_empty());
+        assert_eq!(superkit_setting(&hub), "off");
+        lead_idle(&hub);
+    }
+
+    let mut own = FakeTelegram::message(105, FakeTelegram::dm(), 7, ask_on);
+    own["date"] = json!(now - 3);
+    own["entities"] = json!([{"type": "bold", "offset": 0, "length": 6}]);
+    tg.push("message", own);
+    relay_delivered(&hub, "telegram", "7", "105");
+    let (saved, error) = lead.tool(&change(105));
+    assert!(!error && saved.contains("Superkit is on"), "{saved}");
+    assert_eq!(superkit_setting(&hub), "on");
+    assert!(hub.stop().success());
+}
+
+#[test]
+fn telegram_superkit_only_requires_the_chosen_receipt_to_render() {
+    let tg = FakeTelegram::start();
+    let mut hub = relay_hub(
+        Some(&tg),
+        None,
+        "\n[hub]\nlanguage = \"en\"\n[outgoing]\nbanned_characters = [\",\", \"N\"]\n",
+    );
+    hub.start();
+    ready(&hub, &["telegram"]);
+
+    let mut off = FakeTelegram::message(101, FakeTelegram::dm(), 7, "/superkit off");
+    let now = off["date"].as_u64().unwrap();
+    off["date"] = json!(now - 3);
+    tg.push("message", off);
+    let sent = tg.wait(WAIT, |f| tg_replies_to(f, 101).pop());
+    assert!(
+        sent.body["text"]
+            .as_str()
+            .unwrap()
+            .contains("Superkit is off")
+    );
+    assert_eq!(superkit_setting(&hub), "off");
+
+    // The older command is refused, and its chosen receipt contains a banned comma.
+    // The newer command succeeds, but its chosen receipt also cannot be rendered ("New").
+    let db = relay_db(&hub);
+    for (id, when, setting) in [(102, now - 4, "off"), (103, now - 2, "on")] {
+        let mut on = FakeTelegram::message(id, FakeTelegram::dm(), 7, "/superkit on");
+        on["date"] = json!(when);
+        tg.push("message", on);
+        hub.until(WAIT, || {
+            db.query_row(
+                "SELECT answer FROM handoffs WHERE relay = 'telegram' AND room = '7' AND message = ?1",
+                [id.to_string()],
+                |r| r.get::<_, String>(0),
+            )
+            .ok()
+            .filter(|answer| answer == "dropped")
+        });
+        assert_eq!(superkit_setting(&hub), setting);
+        assert!(tg_replies_to(&tg, id).is_empty());
+    }
+    tg.push(
+        "message",
+        FakeTelegram::message(104, FakeTelegram::dm(), 7, "ordinary request"),
+    );
+    let normal = tg.wait(WAIT, |f| tg_replies_to(f, 104).pop());
+    assert_eq!(normal.body["text"], "the answer");
+    assert!(hub.stop().success());
+}
+
+#[test]
+fn telegram_superkit_receipt_does_not_retry_a_permanent_refusal() {
+    let tg = FakeTelegram::start();
+    let mut hub = relay_hub(Some(&tg), None, "\n[hub]\nlanguage = \"en\"\n");
+    hub.start();
+    ready(&hub, &["telegram"]);
+
+    let mut off = FakeTelegram::message(101, FakeTelegram::dm(), 7, "/superkit off");
+    let now = off["date"].as_u64().unwrap();
+    off["date"] = json!(now - 2);
+    tg.refuse_text("Superkit is off");
+    tg.push("message", off);
+    let db = relay_db(&hub);
+    hub.until(WAIT, || {
+        db.query_row(
+            "SELECT state FROM outbox_parts WHERE relay = 'telegram' AND room = '7' \
+             AND source = '101' AND uncertain = 0",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+        .filter(|state| state == "dropped")
+    });
+    assert_eq!(superkit_setting(&hub), "off");
+
+    let mut on = FakeTelegram::message(102, FakeTelegram::dm(), 7, "/superkit on");
+    on["date"] = json!(now - 1);
+    tg.push("message", on);
+    let sent = tg.wait(WAIT, |f| tg_replies_to(f, 102).pop());
+    assert!(
+        sent.body["text"]
+            .as_str()
+            .unwrap()
+            .contains("Superkit is on")
+    );
+    assert_eq!(superkit_setting(&hub), "on");
+    assert_eq!(tg_replies_to(&tg, 101).len(), 1);
+    assert!(hub.stop().success());
+}
+
+#[test]
+fn telegram_superkit_receipt_ignores_another_chats_cached_answer_room() {
+    let tg = FakeTelegram::start();
+    let mut hub = relay_hub(
+        Some(&tg),
+        None,
+        "chats = [-100]\n\n[hub]\nlanguage = \"en\"\n",
+    );
+    hub.tool_answers();
+    hub.start();
+    ready(&hub, &["telegram"]);
+
+    let mut question = FakeTelegram::message(101, FakeTelegram::forum(), 7, "answer in General");
+    question["is_topic_message"] = json!(true);
+    question["message_thread_id"] = json!(5);
+    tg.push("message", question);
+    relay_delivered(&hub, "telegram", "-100:5", "101");
+    let (mut lead, _) = support::LeadBridge::connect(&hub);
+    // Confirm a part in General, then keep the rest of that lead answer pending so its explicit
+    // destination stays cached while the DM's command (same chat-local ID) is processed.
+    let tail = "Refuse this tail";
+    tg.refuse_text(tail);
+    let (said, error) = lead.tool(&json!({
+        "op": "answer", "message": "telegram:-100:5/101", "room": "-100:1",
+        "text": format!("{}\n\n{tail}", "x".repeat(4080))
+    }));
+    assert!(!error && said.contains("retried by itself"), "{said}");
+    assert!(tg.calls("sendMessage").iter().any(|s| {
+        s.body["chat_id"] == -100 && s.body["text"] == tail && s.body["message_thread_id"].is_null()
+    }));
+
+    tg.push(
+        "message",
+        FakeTelegram::message(101, FakeTelegram::dm(), 7, "/superkit off"),
+    );
+    let receipt = tg.wait(WAIT, |f| {
+        f.calls("sendMessage").into_iter().find(|s| {
+            s.body["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("Superkit is off"))
+        })
+    });
+    assert_eq!(receipt.body["chat_id"], 7);
+    assert_eq!(receipt.body["reply_parameters"]["message_id"], 101);
+    assert_eq!(superkit_setting(&hub), "off");
+    assert!(hub.stop().success());
+}
+
+#[test]
+fn telegram_superkit_receipt_does_not_retry_an_uncertain_send() {
+    let tg = FakeTelegram::start();
+    let mut hub = relay_hub(Some(&tg), None, "\n[hub]\nlanguage = \"en\"\n");
+    hub.start();
+    ready(&hub, &["telegram"]);
+
+    let mut off = FakeTelegram::message(101, FakeTelegram::dm(), 7, "/superkit off");
+    let now = off["date"].as_u64().unwrap();
+    off["date"] = json!(now - 2);
+    tg.script_send(500);
+    tg.push("message", off);
+    let db = rusqlite::Connection::open_with_flags(
+        hub.state().join("cataly.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    hub.until(WAIT, || {
+        db.query_row(
+            "SELECT state FROM outbox_parts WHERE relay = 'telegram' AND room = '7' AND source = '101'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+        .filter(|state| state == "dropped")
+    });
+    assert_eq!(superkit_setting(&hub), "off");
+    assert_eq!(tg_replies_to(&tg, 101).len(), 1);
+    assert!(hub.stop().success());
+
+    hub.start();
+    ready(&hub, &["telegram"]);
+    let mut on = FakeTelegram::message(102, FakeTelegram::dm(), 7, "/superkit on");
+    on["date"] = json!(now - 1);
+    tg.push("message", on);
+    let later = tg.wait(WAIT, |f| tg_replies_to(f, 102).pop());
+    assert!(
+        later.body["text"]
+            .as_str()
+            .unwrap()
+            .contains("Superkit is on")
+    );
+    assert_eq!(superkit_setting(&hub), "on");
+    assert_eq!(tg_replies_to(&tg, 101).len(), 1, "the old send is in doubt");
     assert!(hub.stop().success());
 }
 
@@ -227,6 +495,7 @@ fn slack_superkit_supports_socket_commands_and_mentioned_text_for_the_owner() {
     assert!(slack.slash_reply(&foreign).is_none());
     assert_eq!(superkit_setting(&hub), "off");
 
+    slack.use_current_clock();
     let mention = format!("<@{}> /superkit on", fake_slack::ACCOUNT);
     let member = slack.say(GEN, "U0OTHER", &mention, None);
     let reply = |ts: &str| slack.wait(WAIT, |f| slack_posts_in(f, GEN, ts).pop()).body;
@@ -256,6 +525,115 @@ fn slack_superkit_supports_socket_commands_and_mentioned_text_for_the_owner() {
     let received = requests(&hub, "[slack ");
     assert_eq!(received.len(), 1, "controls must not wake the model");
     assert!(received[0].contains(&format!("[slack {DM}/{ordinary}]")));
+    assert!(hub.stop().success());
+}
+
+fn relay_delivered(hub: &TestHub, relay: &str, room: &str, message: &str) {
+    let db = relay_db(hub);
+    hub.until(WAIT, || {
+        db.query_row(
+            "SELECT EXISTS (SELECT 1 FROM handoffs h JOIN receipts r \
+             ON (r.target, r.request_id) = (h.target, h.request_id) \
+             JOIN inbox i ON i.id = r.inbox_id WHERE h.relay = ?1 \
+             AND h.room = ?2 AND h.message = ?3 AND i.state = 'delivered')",
+            [relay, room, message],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap()
+        .then_some(())
+    });
+}
+
+#[test]
+fn slack_superkit_citations_require_the_owner_and_accept_the_bot_address() {
+    let slack = FakeSlack::start();
+    let mut hub = relay_hub(
+        None,
+        Some(&slack),
+        "allow = [\"U0OTHER\"]\n\n[hub]\nlanguage = \"en\"\n",
+    );
+    hub.tool_answers();
+    hub.start();
+    ready(&hub, &["slack"]);
+    let (mut lead, _) = support::LeadBridge::connect(&hub);
+
+    let ask_off = "Please turn Superkit off for Cataly.";
+    slack.use_current_clock();
+    let allowed = slack.say(DM, "U0OTHER", ask_off, None);
+    relay_delivered(&hub, "slack", DM, &allowed);
+    assert_eq!(requests(&hub, &format!("[slack {DM}/{allowed}]")).len(), 1);
+    let change = |room: &str, ts: &str| {
+        json!({
+            "op": "superkit.set", "enabled": false, "message": format!("slack:{room}/{ts}")
+        })
+    };
+    let (why, error) = lead.tool(&change(DM, &allowed));
+    assert!(error && why.contains("not an owner message"), "{why}");
+
+    lead_idle(&hub);
+    let other_mention = slack.say(
+        DM,
+        fake_slack::OWNER,
+        &format!("<@U0OTHER> {ask_off}"),
+        None,
+    );
+    relay_delivered(&hub, "slack", DM, &other_mention);
+    let (why, error) = lead.tool(&change(DM, &other_mention));
+    assert!(error && why.contains("must directly ask"), "{why}");
+
+    lead_idle(&hub);
+    let own = slack.say(
+        GEN,
+        fake_slack::OWNER,
+        &format!("<@{}> {ask_off}", fake_slack::ACCOUNT),
+        None,
+    );
+    relay_delivered(&hub, "slack", GEN, &own);
+    let (saved, error) = lead.tool(&change(GEN, &own));
+    assert!(!error && saved.contains("Superkit is off"), "{saved}");
+    assert_eq!(superkit_setting(&hub), "off");
+    assert!(hub.stop().success());
+}
+
+#[test]
+fn slack_superkit_edited_history_cannot_authorize_a_change() {
+    let slack = FakeSlack::start();
+    let mut hub = relay_hub(None, Some(&slack), "\n[hub]\nlanguage = \"en\"\n");
+    hub.tool_answers();
+    hub.start();
+    ready(&hub, &["slack"]);
+    slack.use_current_clock();
+    let off = slack.say(DM, fake_slack::OWNER, "/superkit off", None);
+    assert!(
+        slack.wait(WAIT, |f| slack_posts_in(f, DM, &off).pop()).body["text"]
+            .as_str()
+            .unwrap()
+            .contains("Superkit is off")
+    );
+    assert!(hub.stop().success());
+
+    slack.use_current_clock();
+    let edited = |text| {
+        let ts = slack.ts();
+        slack.put(json!({
+            "type": "message", "channel": DM, "user": fake_slack::OWNER, "text": text,
+            "ts": ts, "edited": {"user": fake_slack::OWNER, "ts": slack.ts()}
+        }));
+        ts
+    };
+    let command = edited("/superkit on");
+    let written = edited("Please turn Superkit on for Cataly.");
+    hub.start();
+    ready(&hub, &["slack"]);
+    relay_delivered(&hub, "slack", DM, &command);
+    relay_delivered(&hub, "slack", DM, &written);
+    assert_eq!(superkit_setting(&hub), "off");
+    let (mut lead, _) = support::LeadBridge::connect(&hub);
+    let (why, error) = lead.tool(&json!({
+        "op": "superkit.set", "enabled": true, "message": format!("slack:{DM}/{written}")
+    }));
+    assert!(error && why.contains("unedited hand-off"), "{why}");
+    assert_eq!(superkit_setting(&hub), "off");
     assert!(hub.stop().success());
 }
 

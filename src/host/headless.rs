@@ -31,7 +31,7 @@ use super::model::{ChangeTarget, ModelState, Proof, Resolution, Selection};
 use super::startup::{Cleanup, STARTUP_BUDGET, StartupOutcome, StartupStage};
 use super::{
     Control, DeliverOutcome, Delivery, EventPage, OnFallback, Role, Runtime, SessionEvent,
-    Snapshot, StartError, StartSpec, Started, StopRecord, Timing,
+    Snapshot, StartError, StartSpec, Started, StopRecord, Timing, Workflow,
 };
 use crate::log;
 use crate::omp::launch::{Launch, Target, session_env};
@@ -71,6 +71,82 @@ const SESSION_EVENTS: &[&str] = &[
     "rpc_frame_error",
     "notice",
 ];
+
+fn advertised_workflows(frame: &Value, allowed: &[Workflow]) -> Vec<Workflow> {
+    let Some(commands) = frame.get("commands").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let registered = |w: Workflow| {
+        let name = w.name();
+        let description = match w {
+            Workflow::Super => "Enable SUPER mode".into(),
+            Workflow::Superstack => {
+                "Enable branch-local skill routing for an optional task, or use off to disable it"
+                    .into()
+            }
+            _ => format!("Run the {name} workflow"),
+        };
+        commands.iter().any(|command| {
+            command["name"] == name
+                && command["source"] == "extension"
+                && command["description"] == description
+        })
+    };
+    allowed
+        .iter()
+        .copied()
+        .filter(|w| !w.requires_skill() || registered(*w))
+        .collect()
+}
+
+/// Use OMP's native RPC input (the Superkit input hook accepts this, not extension-originated
+/// sends). Only the typed choice contributes a leading token; the original inbox envelope and
+/// marker remain intact, fenced so their prose cannot select another native mode.
+fn workflow_prompt(workflow: Workflow, text: &str) -> String {
+    let trigger = match workflow {
+        Workflow::Super => "super",
+        Workflow::SuperPlan => "super-plan ultrathink",
+        Workflow::SuperRun => "super-run orchestrate",
+        Workflow::SuperResearch => "super-research workflowz",
+        Workflow::SuperGraph => "super-graph workflowz",
+        // The leading word and slash form would change the branch-local setting.
+        Workflow::Superstack => "Use superstack for this task.",
+        Workflow::Orchestrate => "orchestrate",
+        Workflow::Workflowz => "workflowz",
+        Workflow::Jevify => "jevify",
+    };
+    format!("{trigger}\n\n{}", literal_work(text))
+}
+
+pub(crate) fn literal_work(text: &str) -> String {
+    let mut longest = 2;
+    let mut run = 0;
+    for byte in text.bytes() {
+        if matches!(byte, b'`' | b'~') {
+            run += 1;
+            longest = longest.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    let fence = "`".repeat(longest + 1);
+    format!("{fence}\n{text}\n{fence}")
+}
+
+fn delivery_text(text: String, workflow: Option<Workflow>, managed: bool) -> String {
+    if let Some(workflow) = workflow {
+        return workflow_prompt(workflow, &text);
+    }
+    if managed {
+        return literal_work(&text);
+    }
+    // Text starting with "/" would run as an OMP command (HOST req. 53).
+    if text.trim_start().starts_with('/') {
+        return format!("[message]\n{text}");
+    }
+    text
+}
+
 /// The `source` of OMP's cost-gate notices: `level: "error"` when it refused a request at the cost
 /// cap, `level: "warning"` when spending passed the warning threshold (which refuses nothing).
 const COST_GATE: &str = "cost-gate";
@@ -148,6 +224,7 @@ impl Headless {
         deadline: tokio::time::Instant,
         cancel: watch::Receiver<bool>,
         ownership: Option<super::lead::ownership::Ownership>,
+        workflow_package: Option<PathBuf>,
     ) -> Settings {
         Settings {
             spend_phrases: self.spend_phrases.clone(),
@@ -156,6 +233,25 @@ impl Headless {
             deadline: Some(deadline),
             cancel: Some(cancel),
             ownership,
+            workflow_store: workflow_package.as_ref().map(|_| self.store.clone()),
+            workflow_package,
+            workflow_flags: Workflow::ALL
+                .into_iter()
+                .filter(|w| {
+                    let flag = match w {
+                        Workflow::Super => "super-disabled",
+                        Workflow::Orchestrate | Workflow::Workflowz | Workflow::Jevify => {
+                            return true;
+                        }
+                        _ => "super-workflows-disabled",
+                    };
+                    !self.extra_flags.iter().any(|arg| {
+                        arg.strip_prefix("--").is_some_and(|arg| {
+                            arg == flag || arg.split_once('=').is_some_and(|(key, _)| key == flag)
+                        })
+                    })
+                })
+                .collect(),
         }
     }
 
@@ -170,7 +266,7 @@ impl Headless {
     ) -> Result<(Arc<Session>, Started), StartError> {
         let role = spec.tool_role();
         let overlay = crate::omp::launch::overlay_path(&self.state, role);
-        let pins = crate::omp::launch::policy_env(&overlay).map_err(StartError::Refused)?;
+        let mut pins = crate::omp::launch::policy_env(&overlay).map_err(StartError::Refused)?;
         let package = superkit::selected_for_omp(
             &self.store,
             &self.state,
@@ -180,6 +276,7 @@ impl Headless {
             &mut cancel,
         )
         .await?;
+        pins.push(crate::omp::launch::superkit_pin(package.is_some()));
         let argv = Launch {
             exe: &self.exe,
             model: &spec.model,
@@ -261,7 +358,10 @@ impl Headless {
                 .await);
             }
         };
-        let settings = self.settings(deadline, cancel, Some(ownership));
+        let package = package
+            .filter(|_| role == crate::omp::tools::Role::Lane)
+            .map(|p| p.path);
+        let settings = self.settings(deadline, cancel, Some(ownership), package);
         Session::bind(rpc, rx, Proc::Child(Box::new(child)), spec, settings).await
     }
 
@@ -324,7 +424,12 @@ impl Headless {
                 )))
             }
         };
-        let PreparedRemote { link, argv, env } = prepared?;
+        let PreparedRemote {
+            link,
+            argv,
+            env,
+            workflow_package,
+        } = prepared?;
         let cwd = spec.cwd.display().to_string();
         // Once the request may have reached the worker, a deadline or cancellation is unknown
         // ownership, not a refusal. The durable token remains available for reconciliation.
@@ -375,7 +480,7 @@ impl Headless {
                     .await);
             }
         };
-        let settings = self.settings(deadline, cancel, owner.take());
+        let settings = self.settings(deadline, cancel, owner.take(), workflow_package);
         Session::bind(rpc, rx, Proc::Remote(Box::new(remote)), spec, settings).await
     }
 
@@ -483,8 +588,15 @@ impl Headless {
         .argv();
         // The worker's own OMP profile and logins: nothing of this machine's environment goes along,
         // and the overlay's policy pins outrank the worker's own `.env` files (DESIGN 12.2 A13).
+        let mut pins = pins;
+        pins.push(crate::omp::launch::superkit_pin(superkit_there.is_some()));
         let env = worker_env(token, pins);
-        Ok(PreparedRemote { link, argv, env })
+        Ok(PreparedRemote {
+            link,
+            argv,
+            env,
+            workflow_package: superkit_there.filter(|_| role == crate::omp::tools::Role::Lane),
+        })
     }
 }
 
@@ -494,6 +606,7 @@ struct PreparedRemote {
     link: Arc<crate::worker::link::Link>,
     argv: Vec<String>,
     env: Vec<(String, String)>,
+    workflow_package: Option<PathBuf>,
 }
 
 /// The start error of a `spawn` that gave no attempt to talk to, with what its answer proves about
@@ -536,7 +649,7 @@ fn record_remote_failure(
 }
 
 /// Per-session settings that are not part of the start spec.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(crate) struct Settings {
     pub(crate) spend_phrases: Vec<String>,
     pub(crate) agent_start: Latency,
@@ -545,6 +658,20 @@ pub(crate) struct Settings {
     deadline: Option<tokio::time::Instant>,
     cancel: Option<watch::Receiver<bool>>,
     ownership: Option<super::lead::ownership::Ownership>,
+    workflow_store: Option<Store>,
+    workflow_package: Option<PathBuf>,
+    workflow_flags: Vec<Workflow>,
+}
+
+impl Settings {
+    /// An OMP that refuses the filter keeps sending every event, which the session ignores.
+    fn events(&self) -> Value {
+        let mut events = SESSION_EVENTS.to_vec();
+        if self.workflow_store.is_some() {
+            events.push("available_commands_update");
+        }
+        json!(events)
+    }
 }
 
 #[derive(Default)]
@@ -586,6 +713,7 @@ struct State {
     unexpected: Option<String>,
     /// When the last delivery's line was written, until its turn starts.
     wake_written: Option<Instant>,
+    workflows: Vec<Workflow>,
     seq: u64,
     log: VecDeque<(u64, SessionEvent)>,
     updated_ms: i64,
@@ -935,8 +1063,7 @@ impl Session {
             )
         };
         let _ = call("set_ask_dialog", &[("enabled", json!(true))]).await;
-        // An OMP that refuses the filter keeps sending every event, which the session ignores.
-        let _ = call("set_event_filter", &[("events", json!(SESSION_EVENTS))]).await;
+        let _ = call("set_event_filter", &[("events", inner.settings.events())]).await;
         let state = async || {
             let reply = call("get_state", &[]).await.map_err(BindFailure::Rpc)?;
             if !reply.success {
@@ -1041,7 +1168,7 @@ impl Session {
         Ok(Busy(&self.inner.busy))
     }
 
-    async fn deliver_now(&self, d: Delivery) -> DeliverOutcome {
+    async fn deliver_now(&self, d: Delivery, workflow: Option<Workflow>) -> DeliverOutcome {
         let inner = &self.inner;
         // A readback the caller made after asking stands unless an event made it stale since.
         let fresh = if d.fresh && inner.lock().fresh {
@@ -1070,15 +1197,10 @@ impl Session {
             Timing::Working => status == Status::Working,
             Timing::Any => matches!(status, Status::Idle | Status::Working),
         };
-        if !timing_ok {
+        if !timing_ok || (workflow.is_some() && status != Status::Idle) {
             return DeliverOutcome::wrong_timing(status);
         }
-        // Text starting with "/" would run as an OMP command (HOST req. 53).
-        let text = if d.text.trim_start().starts_with('/') {
-            format!("[message]\n{}", d.text)
-        } else {
-            d.text
-        };
+        let text = delivery_text(d.text, workflow, inner.settings.workflow_store.is_some());
         let idle = status == Status::Idle;
         if idle && !d.steer {
             self.leave_fallback().await;
@@ -1805,6 +1927,9 @@ impl Inner {
                 }
             }
             "message_end" => self.on_message(frame),
+            "available_commands_update" if self.settings.workflow_store.is_some() => {
+                self.lock().workflows = advertised_workflows(frame, &self.settings.workflow_flags);
+            }
             "command_output" => {
                 if let Some(entry) = dialogs::entry_of(frame) {
                     let mut st = self.lock();
@@ -2160,7 +2285,59 @@ impl Control for Session {
             Ok(b) => b,
             Err(reason) => return DeliverOutcome::Refused(reason),
         };
-        self.deliver_now(delivery).await
+        self.deliver_now(delivery, None).await
+    }
+
+    async fn workflows(&self) -> Vec<Workflow> {
+        let inner = &self.inner;
+        let Some(package) = &inner.settings.workflow_package else {
+            return Vec::new();
+        };
+        let (session, registered) = {
+            let st = inner.lock();
+            let Some((session, _)) = st.bound.as_ref().filter(|_| st.stop.is_none()) else {
+                return Vec::new();
+            };
+            (session.clone(), st.workflows.clone())
+        };
+        let proven = inner
+            .settings
+            .links
+            .inspect_workflows(
+                &inner.handle,
+                &session,
+                &inner.requested_model,
+                package,
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            )
+            .await;
+        proven
+            .into_iter()
+            .filter(|w| registered.contains(w))
+            .collect()
+    }
+
+    async fn deliver_workflow(&self, delivery: Delivery, workflow: Workflow) -> DeliverOutcome {
+        let _busy = match self.begin() {
+            Ok(b) => b,
+            Err(reason) => return DeliverOutcome::NotReady(self.snapshot().status, reason),
+        };
+        let enabled = match &self.inner.settings.workflow_store {
+            Some(store) => superkit::enabled(store).await == Ok(true),
+            None => false,
+        };
+        if !enabled {
+            return DeliverOutcome::Refused(
+                "managed Superkit is not enabled for this session".into(),
+            );
+        }
+        if !self.workflows().await.contains(&workflow) {
+            return DeliverOutcome::Refused(format!(
+                "the session does not currently admit managed {}",
+                workflow.name()
+            ));
+        }
+        self.deliver_now(delivery, Some(workflow)).await
     }
 
     async fn interrupt(&self, turn: Option<i64>) -> Result<String, String> {

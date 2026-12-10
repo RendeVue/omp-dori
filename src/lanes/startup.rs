@@ -192,6 +192,20 @@ impl<R: Runtime> Lanes<R> {
         if goal_first && let Err(why) = self.set_goal(rec, session).await {
             return self.unconfirmed(rec, rev, &why).await;
         }
+        if let Some(workflow) = rec.workflow
+            && !session.workflows().await.contains(&workflow)
+        {
+            return self
+                .unconfirmed(
+                    rec,
+                    rev,
+                    &format!(
+                        "the bound session does not advertise managed {}; no kickoff was sent",
+                        workflow.name()
+                    ),
+                )
+                .await;
+        }
         let kickoff = record::kickoff(rec, &[]);
         let delivered = self
             .deliver_wait(
@@ -200,6 +214,7 @@ impl<R: Runtime> Lanes<R> {
                 &kickoff,
                 &format!("kickoff:{}", rec.run_id),
                 deadline,
+                rec.workflow,
             )
             .await;
         let delivered = match delivered {

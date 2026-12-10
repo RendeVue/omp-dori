@@ -104,7 +104,8 @@ impl Tern {
         package: Option<&Path>,
     ) -> Result<Vec<String>, String> {
         let overlay = crate::omp::launch::overlay_path(&self.state, spec.tool_role());
-        let pins = crate::omp::launch::policy_env(&overlay)?;
+        let mut pins = crate::omp::launch::policy_env(&overlay)?;
+        pins.push(crate::omp::launch::superkit_pin(package.is_some()));
         let omp = Launch {
             exe: &self.omp,
             model: &spec.model,

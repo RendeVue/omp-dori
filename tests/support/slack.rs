@@ -195,6 +195,27 @@ impl FakeSlack {
         format!("{}.{:06}", n / 1_000_000, n % 1_000_000)
     }
 
+    /// Make this test's subsequent Slack timestamps close to real event time.
+    pub fn use_current_clock(&self) {
+        let micros = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_micros();
+        self.state.lock().unwrap().next_ts = u64::try_from(micros).unwrap() - 1_000;
+    }
+
+    /// Adds the server's message representation to history without a live event.
+    pub fn put(&self, message: Value) {
+        let channel = message["channel"].as_str().unwrap().to_string();
+        self.state
+            .lock()
+            .unwrap()
+            .history
+            .entry(channel)
+            .or_default()
+            .push(message);
+    }
+
     /// A message from `user`, kept in history and pushed live as an event envelope; its timestamp.
     pub fn say(&self, channel: &str, user: &str, text: &str, thread: Option<&str>) -> String {
         self.say_typed(
@@ -225,13 +246,7 @@ impl FakeSlack {
         if let Some(t) = thread {
             m["thread_ts"] = json!(t);
         }
-        self.state
-            .lock()
-            .unwrap()
-            .history
-            .entry(channel.to_string())
-            .or_default()
-            .push(m.clone());
+        self.put(m.clone());
         m["channel_type"] = json!(channel_type);
         self.push(m);
         ts
@@ -246,6 +261,7 @@ impl FakeSlack {
         self.envelope(json!({"type": "events_api", "payload": payload}))
     }
 
+    /// Slack's documented native slash envelope has no retry fields.
     pub fn slash(&self, team: &str, user: &str, trigger: &str, text: &str) -> String {
         self.envelope(
             json!({"type": "slash_commands", "accepts_response_payload": true,

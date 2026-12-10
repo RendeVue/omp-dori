@@ -150,6 +150,8 @@ pub(crate) struct Record {
     pub(crate) thinking: Option<String>,
     pub(crate) origin: Option<String>,
     pub(crate) look_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) workflow: Option<crate::host::Workflow>,
     /// No longer used; written because the 0.2.11 and 0.2.12 readers fail without it. This reader
     /// does not need it.
     #[serde(default)]
@@ -301,6 +303,7 @@ pub(crate) struct OpenInput {
     pub(crate) model: Option<String>,
     pub(crate) origin: Option<String>,
     pub(crate) look_only: bool,
+    pub(super) workflow: Option<crate::host::Workflow>,
     pub(crate) request_id: Option<String>,
     pub(crate) worktree: Option<Worktree>,
     /// A queued launch expires after this many hours (LANE req. 23).
@@ -356,6 +359,7 @@ pub(crate) struct Validated {
     pub(crate) thinking: Option<String>,
     pub(crate) origin: Option<String>,
     pub(crate) look_only: bool,
+    pub(super) workflow: Option<crate::host::Workflow>,
     pub(crate) worker: Option<String>,
     /// Authenticated for this attempt; never serialized into a lane record.
     pub(super) owner_word: Option<crate::hub::owner::Word>,
@@ -481,6 +485,7 @@ pub(crate) fn validate(input: &OpenInput, settings: &LaneSettings) -> Result<Val
             thinking,
             origin: input.origin.clone(),
             look_only: input.look_only,
+            workflow: input.workflow,
             worker,
             owner_word: None,
         }),
@@ -639,6 +644,9 @@ pub(super) fn open_digest(
                 input.request_id,
                 input.expires_hours
             ]));
+        }
+        if let Some(workflow) = input.workflow {
+            list.push(serde_json::json!({ "workflow": workflow }));
         }
     }
     crate::config::sha256_hex(doc.to_string().as_bytes())

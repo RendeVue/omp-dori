@@ -99,6 +99,14 @@ impl Launch<'_> {
     }
 }
 
+/// A prompt hint for the bridge, not permission to invoke a workflow or change the setting.
+pub(crate) fn superkit_pin(loaded: bool) -> (&'static str, String) {
+    (
+        "CATALY_MANAGED_SUPERKIT",
+        if loaded { "on" } else { "off" }.into(),
+    )
+}
+
 /// The child environment beyond the runner's pass-through list (HOST req. 21-22): the probe's
 /// variables (notifications off, profile overrides), the owner's listed provider credentials that the
 /// hub itself has, the hub socket, the single-use launch token and, last, the overlay's policy pins

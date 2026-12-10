@@ -720,6 +720,11 @@ pub(super) fn maintain(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<()> {
     .map(drop)
 }
 
+/// The current or last input to the target, including an uncertain write that may have reached it.
+pub(super) const NEWEST_DELIVERY: &str = "SELECT id FROM deliveries \
+    WHERE target = ?1 AND state IN ('sent', 'delivered', 'in_doubt') \
+    ORDER BY sent_ms DESC, rowid DESC LIMIT 1";
+
 impl Reads {
     /// Records left starting or live (recovery, HOST req. 85).
     pub(crate) fn open_sessions(&self) -> rusqlite::Result<Vec<SessionRow>> {
@@ -783,9 +788,7 @@ impl Reads {
     /// its current or last turn works on.
     pub(crate) fn newest_delivery_rows(&self, target: &str) -> rusqlite::Result<Vec<InboxRow>> {
         let mut stmt = self.0.prepare(&format!(
-            "SELECT {INBOX_COLUMNS} FROM inbox WHERE delivery_id = (SELECT id FROM deliveries \
-             WHERE target = ?1 AND state IN ('sent', 'delivered', 'in_doubt') \
-             ORDER BY sent_ms DESC, rowid DESC LIMIT 1) ORDER BY id"
+            "SELECT {INBOX_COLUMNS} FROM inbox WHERE delivery_id = ({NEWEST_DELIVERY}) ORDER BY id"
         ))?;
         stmt.query_map([target], inbox_from_row)?.collect()
     }

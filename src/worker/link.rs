@@ -21,7 +21,7 @@ use crate::config::workers::WorkerSettings;
 use crate::config::{Config, Language};
 use crate::jobs::event::{Emit, EventKind, Severity};
 use crate::log;
-use crate::omp::superkit::{ARCHIVE_MAX, LICENSE_MAX, Package};
+use crate::omp::superkit::Package;
 use crate::proto::{Line, Request, Response};
 use crate::store::Store;
 use crate::store::coord::CoordWrite;
@@ -391,7 +391,7 @@ pub(crate) struct Link {
     pending: AtomicUsize,
     /// Remote lanes running on it; a [`LaneHold`] counts one.
     pub(crate) lanes: AtomicUsize,
-    /// A concurrent launch checks the cache after the first finishes its upload.
+    /// A concurrent launch waits for the first preparation of that worker.
     superkit: tokio::sync::Mutex<()>,
     /// Active spawn waiters, keyed by attempt, and any channel waiting for its answer. Removing a
     /// waiter drops its channel; a channel arriving without a waiter is dropped by `accept`.
@@ -811,7 +811,7 @@ impl Link {
         .map(|_| ())
     }
 
-    /// Use this worker's verified digest cache, uploading the selected bundle only on a miss.
+    /// Ask the worker to prepare the exact hub-selected release using its own network and OMP.
     pub(crate) async fn prepare_superkit(&self, package: &Package) -> Result<PathBuf, String> {
         if !self.hello.managed_superkit {
             return Err("this worker does not support managed Superkit preparation".into());
@@ -825,52 +825,21 @@ impl Link {
             .join("superkit")
             .join(&package.id)
             .join(name);
-        let path = |reply: &Value| -> Result<Option<PathBuf>, String> {
-            match reply.get("path") {
-                Some(Value::Null) => Ok(None),
-                Some(Value::String(path))
-                    if expected.is_absolute() && Path::new(path) == expected =>
-                {
-                    Ok(Some(PathBuf::from(path)))
-                }
-                _ => Err("the worker did not return a managed Superkit path".into()),
-            }
-        };
-        let cached = self
-            .call(
-                method::SUPERKIT_PREPARE,
-                json!({ "id": package.id }),
-                Duration::from_secs(20),
-            )
-            .await?;
-        if let Some(path) = path(&cached)? {
-            return Ok(path);
-        }
-        let (archive, license) = (package.archive.clone(), package.license.clone());
-        let [archive, license] = tokio::task::spawn_blocking(move || {
-            let encode = |file: &Path, limit| {
-                crate::sys::fs::read_private(file, limit)
-                    .map_err(|error| error.to_string())?
-                    .map(|bytes| crate::sys::base64::encode(&bytes))
-                    .ok_or_else(|| {
-                        format!("{}: missing managed Superkit package file", file.display())
-                    })
-            };
-            Ok::<_, String>([
-                encode(&archive, ARCHIVE_MAX)?,
-                encode(&license, LICENSE_MAX)?,
-            ])
-        })
-        .await
-        .map_err(|error| error.to_string())??;
         let installed = self
             .call(
                 method::SUPERKIT_PREPARE,
-                json!({ "id": package.id, "bundle": { "archive": archive, "license": license } }),
+                json!({ "id": package.id, "tag": package.tag }),
                 Duration::from_secs(20),
             )
             .await?;
-        path(&installed)?.ok_or_else(|| "the worker did not install managed Superkit".into())
+        if expected.is_absolute()
+            && installed.get("path").and_then(Value::as_str).map(Path::new)
+                == Some(expected.as_path())
+        {
+            Ok(expected)
+        } else {
+            Err("the worker did not return its managed Superkit path".into())
+        }
     }
 
     /// Starts the worker's OMP with `argv` (the first word `omp`) for the hub's attempt token
@@ -2537,8 +2506,7 @@ pub(crate) mod tests {
         let package = Package {
             path: "/not-present/omp-superkit".into(),
             id: "0".repeat(64),
-            archive: "/not-present/package.zip".into(),
-            license: "/not-present/LICENSE".into(),
+            tag: "v0.5.4".into(),
         };
         let mut cx = Context::from_waker(Waker::noop());
         let preparation = link.prepare_superkit(&package);
@@ -2551,7 +2519,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn worker_refuses_an_upload_that_does_not_match_the_selected_digest() {
+    async fn worker_refuses_a_seed_pin_with_the_wrong_digest() {
         let root = crate::sys::fs::tests::scratch("worker-superkit");
         let (link, serving) = served_with(
             &root,
@@ -2566,11 +2534,8 @@ pub(crate) mod tests {
         let package = Package {
             path: root.join("hub/omp-superkit"),
             id: "0".repeat(64),
-            archive: root.join("package.zip"),
-            license: root.join("LICENSE"),
+            tag: "v0.5.4".into(),
         };
-        crate::sys::fs::write_atomic(&package.archive, b"not the selected archive").unwrap();
-        crate::sys::fs::write_atomic(&package.license, b"not used").unwrap();
         assert!(
             link.prepare_superkit(&package)
                 .await

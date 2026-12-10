@@ -76,6 +76,7 @@ pub(crate) struct Env<T: Runtime> {
 pub(crate) struct DiscordRelay {
     pub(crate) rest: Arc<Rest>,
     pub(crate) bot: Snowflake,
+    owner: Snowflake,
     pub(crate) checks: Checks,
     /// `[discord] follow_threads`: only then may an answer go into a thread started from its request.
     pub(crate) follow_threads: bool,
@@ -109,7 +110,7 @@ impl Relay for DiscordRelay {
     fn normalise(&self, row: &QueueRow) -> Result<Inbound, String> {
         let raw: Value = serde_json::from_str(&row.raw).map_err(|e| e.to_string())?;
         let parent = row.parent.as_deref().and_then(Snowflake::parse);
-        types::normalise(&raw, parent)
+        types::normalise(&raw, parent, self.owner)
     }
 
     /// The time in the message's own ID.
@@ -513,6 +514,7 @@ impl<T: Runtime> Intake<T> {
             Arc::new(DiscordRelay {
                 rest: Arc::clone(&rest),
                 bot,
+                owner,
                 checks: config.outgoing.clone(),
                 follow_threads: settings.follow_threads,
                 threadless: Arc::clone(&threadless),
@@ -863,6 +865,7 @@ impl<T: Runtime> Intake<T> {
                 .read(|r| {
                     Ok(r.queue_waiting(NAME)?
                         || !r.answers_open(NAME)?.is_empty()
+                        || !r.controls_posting(NAME)?.is_empty()
                         || r.flag(NAME, "catch_up")?)
                 })
                 .await
@@ -1479,12 +1482,7 @@ impl<T: Runtime> Intake<T> {
         listed(&row.room) || row.parent.as_deref().is_some_and(listed)
     }
 
-    async fn superkit_interaction(
-        &self,
-        interaction: SuperkitInteraction,
-        read_at: Instant,
-        admitted_ms: i64,
-    ) {
+    async fn superkit_interaction(&self, interaction: SuperkitInteraction, read_at: Instant) {
         if !self.buttons || interaction.application != self.application {
             return;
         }
@@ -1513,10 +1511,10 @@ impl<T: Runtime> Intake<T> {
         let message = interaction.id.to_string();
         let room = interaction.channel.to_string();
         let deadline = tokio::time::Instant::from_std(read_at) + CALLBACK_BUDGET;
-        let reply = self
-            .pipeline
-            .core
-            .superkit_reply(command, &room, &message, admitted_ms);
+        let reply =
+            self.pipeline
+                .core
+                .superkit_reply(command, &room, &message, interaction.id.sent_ms());
         let outcome = if matches!(command, Command::Set(_)) {
             // Acknowledge before changing state. Finishing the deferred private reply no longer
             // has to fit within the Gateway interaction's three-second window.
@@ -1719,10 +1717,8 @@ impl<T: Runtime> Handler for Arc<Intake<T>> {
                     tokio::spawn(async move { me.press(press).await });
                 } else if let Some(interaction) = SuperkitInteraction::parse(&data) {
                     let me = Arc::clone(self);
-                    let admitted_ms = now_ms();
                     tokio::spawn(async move {
-                        me.superkit_interaction(interaction, read_at, admitted_ms)
-                            .await;
+                        me.superkit_interaction(interaction, read_at).await;
                     });
                 }
             }

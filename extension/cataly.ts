@@ -5,8 +5,8 @@
 // A Tern session also takes commands, fences switches and offers forms. The hub decides.
 
 import { Buffer } from "node:buffer";
-import { lstatSync } from "node:fs";
-import { dirname } from "node:path";
+import { lstatSync, realpathSync } from "node:fs";
+import { dirname, join } from "node:path";
 import type {
 	AgentToolResult, BeforeAgentStartEvent, BeforeAgentStartEventResult, ExtensionAPI, ExtensionAskDialogQuestion, ExtensionContext,
 	MessageEndEvent, SessionStopEventResult, ToolCallEvent, ToolCallEventResult, ToolDefinition, ToolExecutionEndEvent,
@@ -27,6 +27,20 @@ const UNSURE = "the call may still be running or may be done: check what it woul
 type Json = Record<string, unknown>;
 type Ctx = ExtensionContext;
 type Pi = ExtensionAPI;
+
+/** The published setting handles are optional on older stock hosts. Capture their session
+ * scope from an OMP lifecycle hook, not from a later socket callback with no session scope. */
+async function keywordSettings(ctx: Ctx): Promise<(id: string) => boolean> {
+	try {
+		const [{ lookup }, { findScopedSettings }] = await Promise.all([
+			import("@oh-my-pi/pi-coding-agent/config/registry"),
+			import("@oh-my-pi/pi-coding-agent/config/settings"),
+		]);
+		const scope = findScopedSettings(ctx.cwd);
+		if (scope) return id => safe(() => lookup(`magicKeywords.${id}`)?.get(scope)) === true;
+	} catch { /* No settings proof; ordinary work and extension commands still work. */ }
+	return () => false;
+}
 
 /** One stream connection, as returned by `Deps.connect`. */
 export interface Wire { write(line: string): void; close(): void }
@@ -160,6 +174,7 @@ export class Bridge {
 	private switchTo: Json | undefined;
 	private thinkingStart: string | undefined;
 	private thinkingJournal: { launch?: boolean; saved_auto?: boolean; changed_auto?: boolean } = {};
+	private keywordEnabled = (_id: string): boolean => false;
 
 	constructor(readonly pi: Pi, readonly deps: Deps) {
 		this.token = deps.env.CATALY_LAUNCH || undefined;
@@ -201,6 +216,9 @@ export class Bridge {
 		} else if (!this.token && !marked(ctx)) return;
 		this.ctx = ctx;
 		this.session = id; this.sessionFile = file;
+		if (!sub && ctx.mode === "rpc" && this.deps.env.CATALY_MANAGED_SUPERKIT === "on") {
+			this.keywordEnabled = await keywordSettings(ctx);
+		}
 		await this.anchorThinking(ctx, transition?.reason);
 		await this.connect();
 	}
@@ -254,7 +272,8 @@ export class Bridge {
 		const ids = { version: VERSION, token: this.token, key: this.key, session: this.session, file: this.file(), parent: this.parent,
 			continuation: continuing(this.switchTo?.reason) ? this.switchTo?.reason : undefined };
 		const caps = { model_resolution_version: MODEL_RESOLUTION, model_change_proof: true, renamed_tools: true, hello_id: this.helloId ??= crypto.randomUUID() };
-		const hello = { ext: PROTOCOL, ...ids, ...caps, pid: process.pid, cwd, agent, mode, marker: marked(this.ctx), ...this.facts(this.ctx) };
+		const hello = { ext: PROTOCOL, ...ids, ...caps, pid: process.pid, cwd, agent, mode, marker: marked(this.ctx),
+			managed_superkit: this.deps.env.CATALY_MANAGED_SUPERKIT === "on", ...this.facts(this.ctx) };
 		let answer = await this.request("bridge.hello", hello, TOOL_MS, true);
 		if (!answer) return void (this.wire?.close(), (this.connecting = false), this.retry());
 		this.token = undefined;
@@ -410,6 +429,31 @@ export class Bridge {
 		if (heartbeat) this.send("bridge.ping", {});
 	}
 
+	private managedWorkflows(ctx: Ctx, packagePath: unknown): string[] | undefined {
+		if (typeof packagePath !== "string" || this.role !== "lane" || this.parent || ctx.mode !== "rpc" ||
+			this.deps.env.CATALY_MANAGED_SUPERKIT !== "on") return undefined;
+		// `skills` is the effective readable registry, not the optionally visible /skill aliases.
+		// Older SDK contexts exposed only aliases; absence on those hosts cannot prove a skill.
+		const registry = (ctx as Ctx & { skills?: readonly { name: string; filePath: string }[] }).skills;
+		const commands = registry ? [] : this.pi.getCommands();
+		const admitted = (name: string) => {
+			const file = registry ? registry.find(skill => skill.name === name)?.filePath :
+				commands.find(cmd => cmd.source === "skill" && cmd.name === `skill:${name}`)?.path;
+			const expected = safe(() => realpathSync(join(packagePath, "skills", name, "SKILL.md")));
+			return Boolean(expected && file && safe(() => realpathSync(file)) === expected);
+		};
+		const workflows = ["super", "super-plan", "super-run", "super-research", "super-graph"].filter(admitted);
+		if (!this.keywordEnabled("enabled")) return workflows;
+		const active = new Set(this.pi.getActiveTools());
+		return [
+			...workflows,
+			...(admitted("superstack") && !this.pi.getFlag("super-workflows-disabled") ? ["superstack"] : []),
+			...(this.keywordEnabled("orchestrate") && active.has("task") ? ["orchestrate"] : []),
+			...(this.keywordEnabled("workflow") && active.has("task") && active.has("eval") ? ["workflowz"] : []),
+			...(this.keywordEnabled("jevify") && active.has("eval") ? ["jevify"] : []),
+		];
+	}
+
 	/** Reapply role visibility on every welcome or switch (EXT req. 17); register each tool only once. */
 	set_tools(answer: Json): void {
 		const pi = this.pi;
@@ -531,7 +575,8 @@ export class Bridge {
 				const rows = catalog?.filter(entry => entry.provider === selection.provider && entry.id === selection.id);
 				return { ...this.liveModelFacts(ctx), model_resolution: { version: MODEL_RESOLUTION, ...selection,
 					catalog_upstream: rows?.length === 1 ? upstreamOf(rows[0]) ?? null : undefined,
-					route_collision: Boolean(selection.upstream && catalog?.some(entry => modelId(entry) === `${modelId(model)}@${selection.upstream}`)) } };
+					route_collision: Boolean(selection.upstream && catalog?.some(entry => modelId(entry) === `${modelId(model)}@${selection.upstream}`)) },
+					managed_workflows: this.managedWorkflows(ctx, c.workflow_package) };
 			}
 			if (c.file !== this.file() || c.provider !== selection.provider || c.id !== selection.id || c.upstream !== selection.upstream) return { refused: "OMP's model resolution changed" };
 			if (selection.upstream && typeof ctx.models.current !== "function") return { refused: "OMP does not expose the active model's upstream" };

@@ -10,7 +10,7 @@ use super::headless::{self, Headless};
 use super::tern::{self, Tern};
 use super::{
     Control, DeliverOutcome, Delivery, EventPage, Goal, Runtime, SessionEvent, Snapshot,
-    StartError, StartSpec, Started, StopRecord,
+    StartError, StartSpec, Started, StopRecord, Workflow,
 };
 
 /// The configured runtime of a start.
@@ -98,6 +98,14 @@ impl Control for Hosting {
 
     async fn deliver(&self, delivery: Delivery) -> DeliverOutcome {
         each!(self, s => s.deliver(delivery).await)
+    }
+
+    async fn workflows(&self) -> Vec<Workflow> {
+        each!(self, s => s.workflows().await)
+    }
+
+    async fn deliver_workflow(&self, delivery: Delivery, workflow: Workflow) -> DeliverOutcome {
+        each!(self, s => s.deliver_workflow(delivery, workflow).await)
     }
 
     async fn interrupt(&self, turn: Option<i64>) -> Result<String, String> {

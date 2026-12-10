@@ -1965,6 +1965,7 @@ impl<R: Runtime> Lead<R> {
                     delivery,
                     rows,
                     reason,
+                    ..
                 } => {
                     log::warn(
                         "delivery failed",

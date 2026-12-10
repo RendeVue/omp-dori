@@ -244,8 +244,32 @@ pub(crate) async fn act(hub: &Arc<Hub>, op: &str, input: &Value) -> Result<Strin
 /// Change the global setting only when the authenticated message itself requests that value.
 async fn superkit(hub: &Hub, input: &Value) -> Result<String, String> {
     let args = p::parse::<SuperkitInput>(input).map_err(|e| format!("superkit.set: {e}"))?;
-    let word = word_at(&hub.store, args.message.trim(), CITE).await?;
-    if superkit_intent(&word.text) != Some(args.enabled) {
+    let named = args.message.trim();
+    let (relay, room, message) = cited(named).ok_or(CITE)?;
+    let source = crate::store::lead::SuperkitSource {
+        relay: relay.into(),
+        room: room.into(),
+        message: message.into(),
+    };
+    let proof = {
+        let source = source.clone();
+        hub.store
+            .read(move |r| r.superkit_word(&source))
+            .await
+            .map_err(|e| e.to_string())?
+    };
+    let Some((text, sent_ms)) = proof else {
+        return Err(format!(
+            "{named} is not an owner message with proof of an original, unedited hand-off. \
+             Ask the owner for a new request."
+        ));
+    };
+    if text.trim().is_empty() {
+        return Err(format!(
+            "{named} holds no words of the owner's own (a forward or attachment is data)."
+        ));
+    }
+    if superkit_intent(&text) != Some(args.enabled) {
         return Err(
             "the cited owner message must directly ask for that Superkit setting for Cataly. \
              Use a standalone request such as “Turn off Superkit for Cataly” or “카탈리 슈퍼킷 켜 줘”."
@@ -255,10 +279,19 @@ async fn superkit(hub: &Hub, input: &Value) -> Result<String, String> {
     let done = crate::omp::superkit::set(
         &hub.store,
         args.enabled,
-        word.admission("superkit"),
+        source,
+        sent_ms,
+        true,
         hub.config().hub.language,
     )
     .await?;
+    let word = Word {
+        relay: relay.into(),
+        room: room.into(),
+        message: message.into(),
+        text,
+        admitted_ms: sent_ms,
+    };
     record(hub, "superkit.set", &word, &done, false).await;
     Ok(done)
 }
@@ -765,7 +798,7 @@ mod tests {
             target: target.into(),
             request_id: format!("r{message}"),
             digest: "d".into(),
-            owed: (target == crate::host::inbox::LEAD).then(|| own.to_string()),
+            owed: (target == crate::host::inbox::LEAD).then(|| own.into()),
         };
         store.relay(write).await.unwrap();
     }

@@ -38,7 +38,7 @@ use tokio_tungstenite::tungstenite::Message as Frame;
 
 use super::http::{self, Base, Kind, Outcome, Policy, Request};
 use super::intake::{self, Env, Round, Shared, Stop};
-use super::pipeline::Pipeline;
+use super::pipeline::{Pipeline, superkit_notice};
 use super::superkit::Command;
 use super::text::{self, Checks};
 use super::{Facts, Inbound, PartOutcome, Relay};
@@ -46,8 +46,9 @@ use crate::config::Config;
 use crate::config::relays::slack_channel;
 use crate::host::Runtime;
 use crate::log;
-use crate::store::Store;
+use crate::store::lead::{LeadDone, LeadWrite, SuperkitSource};
 use crate::store::relay::{Arrived, PositionRow, QueueRow, RelayWrite, slack_mpim_flag};
+use crate::store::{Store, StoreError};
 use crate::sys::backoff::Backoff;
 use crate::sys::now_ms;
 
@@ -738,8 +739,10 @@ impl Relay for SlackRelay {
             seq: row.seq,
             reply_to: None,
             plain: attachments.is_empty(),
-            // `message_changed` is dropped before this (DISC-IN req. 43a).
-            edited: false,
+            authenticated_owner: m.get("user").and_then(Value::as_str) == Some(self.owner.as_str())
+                && m.get("bot_id").is_none(),
+            // Live `message_changed` events are dropped; history returns the edited message.
+            edited: m.get("edited").is_some_and(|edit| !edit.is_null()),
             stable: format!("{}|{text}|{attachments:?}", row.message),
             text,
             data: Vec::new(),
@@ -747,21 +750,11 @@ impl Relay for SlackRelay {
         })
     }
 
-    fn superkit_command(&self, row: &QueueRow, inbound: &Inbound) -> Option<Command> {
-        let text = inbound.text.trim_start();
-        let command = Command::message(
-            text.strip_prefix(self.mention.as_str()).unwrap_or(text),
-            None,
-        )?;
-        // Slack's ordinary text gate includes [slack] allow; only the configured owner can set
-        // host-wide controls. Read the persisted platform sender, not the message's words.
-        let raw: Value = serde_json::from_str(&row.raw).ok()?;
+    fn control_text<'a>(&self, _row: &QueueRow, text: &'a str) -> Option<&'a str> {
         Some(
-            if raw.get("user").and_then(Value::as_str) == Some(self.owner.as_str()) {
-                command
-            } else {
-                Command::OwnerOnly
-            },
+            text.trim_start()
+                .strip_prefix(self.mention.as_str())
+                .unwrap_or(text),
         )
     }
 
@@ -1141,50 +1134,69 @@ impl<T: Runtime> Socket<T> {
                 }
                 _ => {}
             }
-            if let Some(envelope) = v.get("envelope_id").and_then(Value::as_str) {
-                let mut reply = None;
-                if let Some(payload) = v.get("payload") {
-                    match v.get("type").and_then(Value::as_str) {
-                        Some("events_api") => {
-                            // A failed or timed-out admission must stay eligible for redelivery.
-                            if let Some(event) = payload.get("event")
-                                && !matches!(
-                                    tokio::time::timeout(ADMIT_WITHIN, self.event(event, read_at))
-                                        .await,
-                                    Ok(true)
-                                )
-                            {
-                                continue;
-                            }
-                        }
-                        Some("slash_commands")
-                            if v.get("accepts_response_payload").and_then(Value::as_bool)
-                                == Some(true) =>
-                        {
-                            let admitted_ms = now_ms();
-                            match tokio::time::timeout(
-                                ADMIT_WITHIN,
-                                self.slash_command(payload, admitted_ms),
-                            )
-                            .await
-                            {
-                                Ok(text) => reply = text,
-                                Err(_) => continue,
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                if let Err(e) = acknowledge(&mut ws, envelope, reply.as_deref()).await {
-                    return Down::Again(e);
-                }
+            let Some(envelope) = v.get("envelope_id").and_then(Value::as_str) else {
+                continue;
+            };
+            let Ok(reply) = self.admit_envelope(&v, read_at).await else {
+                continue;
+            };
+            if let Err(e) = acknowledge(&mut ws, envelope, reply.as_deref()).await {
+                return Down::Again(e);
             }
+        }
+    }
+
+    /// Returns a response to acknowledge, or leaves a failed admission eligible for redelivery.
+    async fn admit_envelope(
+        &self,
+        envelope: &Value,
+        read_at: Instant,
+    ) -> Result<Option<String>, ()> {
+        match envelope.get("type").and_then(Value::as_str) {
+            Some("events_api") => {
+                if let Some(event) = envelope.get("payload").and_then(|p| p.get("event"))
+                    && !matches!(
+                        tokio::time::timeout(ADMIT_WITHIN, self.event(event, read_at)).await,
+                        Ok(true)
+                    )
+                {
+                    return Err(());
+                }
+                Ok(None)
+            }
+            Some("slash_commands")
+                if envelope
+                    .get("accepts_response_payload")
+                    .and_then(Value::as_bool)
+                    == Some(true) =>
+            {
+                let reply =
+                    tokio::time::timeout(ADMIT_WITHIN, self.slash_command(envelope, now_ms()))
+                        .await
+                        .map_err(|_| ())?;
+                reply.transpose().map_err(|e| {
+                    log::warn(
+                        "Slack command admission failed",
+                        &[("error", &e.to_string())],
+                    );
+                })
+            }
+            _ => Ok(None),
         }
     }
 
     /// A native `/superkit` configured on the Slack app is delivered on the authenticated socket.
     /// Its short-lived Slack trigger ID is independent of the envelope's delivery attempts.
-    async fn slash_command(&self, payload: &Value, admitted_ms: i64) -> Option<String> {
+    async fn slash_command(
+        &self,
+        envelope: &Value,
+        received_ms: i64,
+    ) -> Option<Result<String, StoreError>> {
+        let envelope_id = envelope
+            .get("envelope_id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty() && id.len() <= 512)?;
+        let payload = envelope.get("payload")?;
         let field = |key| payload.get(key).and_then(Value::as_str);
         if field("command") != Some("/superkit") || field("team_id") != Some(self.team.as_str()) {
             return None;
@@ -1203,12 +1215,37 @@ impl<T: Runtime> Socket<T> {
             Command::OwnerOnly
         };
         intake::touched(&self.shared);
+        let language = self.round.pipeline.core.superkit_language();
+        let Command::Set(enabled) = command else {
+            return Some(Ok(superkit_notice(command, language).into()));
+        };
+        // Slack's documented slash envelope has neither an issue timestamp nor retry metadata.
+        // The writer uses the first observation of its opaque IDs; an envelope marked as a retry
+        // cannot supply a new admission time, and a known trigger or envelope is never re-admitted.
+        let first = envelope
+            .get("retry_attempt")
+            .is_none_or(|n| n.as_u64() == Some(0))
+            && envelope
+                .get("retry_reason")
+                .is_none_or(|why| why.as_str() == Some(""));
         Some(
-            self.round
-                .pipeline
-                .core
-                .superkit_reply(command, room, id, admitted_ms)
-                .await,
+            self.store
+                .lead(LeadWrite::SlackSuperkit {
+                    source: SuperkitSource {
+                        relay: NAME.into(),
+                        room: room.into(),
+                        message: id.into(),
+                    },
+                    envelope_id: envelope_id.into(),
+                    first_received_ms: first.then_some(received_ms),
+                    enabled,
+                })
+                .await
+                .map(|done| match done {
+                    LeadDone::Done => superkit_notice(command, language).into(),
+                    LeadDone::Refused(why) => why,
+                    LeadDone::Count(_) => "the store did not confirm the Superkit setting".into(),
+                }),
         )
     }
 
@@ -1539,6 +1576,111 @@ mod tests {
             .unwrap();
         drop(stream);
         listener.accept().await.unwrap().0
+    }
+
+    #[tokio::test]
+    async fn a_slack_superkit_retry_cannot_replace_a_newer_setting() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = Base::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let (socket, writer, _dir) = socket(base);
+        let store = socket.store.clone();
+        let newer = now_ms() - 100;
+        assert_eq!(
+            store
+                .lead(LeadWrite::Superkit {
+                    source: SuperkitSource {
+                        relay: "discord".into(),
+                        room: "room".into(),
+                        message: "newer-command".into(),
+                    },
+                    sent_ms: newer,
+                    enabled: true,
+                    cited: false,
+                })
+                .await
+                .unwrap(),
+            LeadDone::Done
+        );
+        let mut envelope = json!({
+            "type": "slash_commands", "accepts_response_payload": true, "envelope_id": "original",
+            "payload": {"team_id": "T0TEAM", "channel_id": "C1", "user_id": "U0OWNER",
+                "command": "/superkit", "trigger_id": "superseded.1.hash", "text": "off"}
+        });
+        let original = socket
+            .slash_command(&envelope, newer - 1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(original.contains("superseded"), "{original}");
+
+        let (halt, halted) = watch::channel(false);
+        {
+            let run = socket.run(halted);
+            tokio::pin!(run);
+            let exchange = async {
+                let mut ws = tokio_tungstenite::accept_async(open_socket(&listener).await)
+                    .await
+                    .unwrap();
+                for (id, trigger, attempt, setting, reply) in [
+                    (
+                        "retry",
+                        "old.1.hash",
+                        Some(1),
+                        "on",
+                        Some("could not order"),
+                    ),
+                    (
+                        "retry-as-first",
+                        "old.1.hash",
+                        None,
+                        "on",
+                        Some("already used"),
+                    ),
+                    (
+                        "new-envelope",
+                        "superseded.1.hash",
+                        None,
+                        "on",
+                        Some("already used"),
+                    ),
+                    (
+                        "original",
+                        "different-trigger.1.hash",
+                        None,
+                        "on",
+                        Some("already used"),
+                    ),
+                    ("first", "new.1.hash", None, "off", None),
+                ] {
+                    envelope["envelope_id"] = json!(id);
+                    envelope["payload"]["trigger_id"] = json!(trigger);
+                    if let Some(attempt) = attempt {
+                        envelope["retry_attempt"] = json!(attempt);
+                    } else {
+                        envelope.as_object_mut().unwrap().remove("retry_attempt");
+                    }
+                    ws.send(Frame::text(envelope.to_string())).await.unwrap();
+                    let ack = ws.next().await.unwrap().unwrap();
+                    let ack: Value = serde_json::from_str(ack.to_text().unwrap()).unwrap();
+                    assert_eq!(ack["envelope_id"], id);
+                    assert_eq!(ack["payload"]["response_type"], "ephemeral");
+                    if let Some(reply) = reply {
+                        let text = ack["payload"]["text"].as_str().unwrap();
+                        assert!(text.contains(reply), "{ack}");
+                    }
+                    let saved = store.read(|r| r.meta("superkit.enabled")).await.unwrap();
+                    assert_eq!(saved.as_deref(), Some(setting), "{id}: {ack}");
+                }
+                halt.send(true).unwrap();
+            };
+            tokio::select! {
+                _ = &mut run => panic!("socket stopped before answering the commands"),
+                result = tokio::time::timeout(Duration::from_secs(5), exchange) => result.unwrap(),
+            }
+            assert!(matches!((&mut run).await, Stop::Shutdown));
+        }
+        drop(store);
+        writer.join().unwrap().unwrap();
     }
 
     #[tokio::test]

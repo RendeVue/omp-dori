@@ -3401,16 +3401,71 @@ fn model_setting_requires_owner_authority_and_preserves_the_live_model() {
     hub.stop();
 }
 
+fn superkit_message_base() -> u64 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    (u64::try_from(now).unwrap() - 1_420_070_400_000 - 100) << 22
+}
+
+fn superkit_delivered(hub: &TestHub, db: &rusqlite::Connection, id: u64) {
+    hub.until(WAIT, || {
+        db.query_row(
+            "SELECT EXISTS (SELECT 1 FROM handoffs h JOIN receipts r \
+             ON (r.target, r.request_id) = (h.target, h.request_id) \
+             JOIN inbox i ON i.id = r.inbox_id WHERE h.relay = 'discord' \
+             AND h.message = ?1 AND i.state = 'delivered')",
+            [id.to_string()],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap()
+        .then_some(())
+    });
+}
+
+fn superkit_lead_idle(hub: &TestHub) {
+    hub.until(WAIT, || {
+        let status = hub.json(&["chat", "status", "--json"]);
+        (status["session"]["status"] == "idle" && status["waiting"] == 0 && status["sent"] == 0)
+            .then_some(())
+    });
+}
+
+fn superkit_receipt_posted(hub: &TestHub, db: &rusqlite::Connection, control: u64) {
+    hub.until(WAIT, || {
+        db.query_row(
+            "SELECT answer FROM handoffs WHERE relay = 'discord' AND room = ?1 \
+             AND message = ?2 AND target = '#superkit'",
+            [CH, control.to_string().as_str()],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+        .filter(|answer| answer == "posted")
+    });
+}
+
+fn superkit_saved_setting(db: &rusqlite::Connection) -> String {
+    db.query_row(
+        "SELECT value FROM meta WHERE key = 'superkit.enabled'",
+        [],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
 #[test]
 fn superkit_set_requires_matching_owner_words_and_cannot_replay() {
-    let (fake, mut hub, _) = discord_lane_hub();
+    let (fake, mut hub, _) = discord_lane_hub_with(|_| "answers = \"tool\"\n".into());
     let (mut bridge, meta) = lead_bridge(&hub);
     let session = &meta["session"];
     let pid = hub.json(&["chat", "status", "--json"])["session"]["pid"]
         .as_u64()
         .unwrap();
-    let base = 800_000_000_000_000_801;
+    let base = superkit_message_base();
+    let db = recovery::db(&hub);
     let said = owner_says(&fake, &hub, base, "Please turn Superkit off for Cataly.");
+    superkit_delivered(&hub, &db, base + 3);
     let off = json!({ "op": "superkit.set", "enabled": false, "message": said.own });
     for (index, (input, reason)) in [
         (json!({ "op": "superkit.set", "enabled": false }), "message"),
@@ -3455,10 +3510,50 @@ fn superkit_set_requires_matching_owner_words_and_cannot_replay() {
     }
     let (saved, error) = lead_tool(&mut bridge, session, "off", off.clone());
     assert!(!error, "{saved}");
+    assert_eq!(superkit_saved_setting(&db), "off");
+    let (why, error) = lead_tool(&mut bridge, session, "off-replay", off);
+    assert!(error && why.contains("already used"), "{why}");
 
-    let next = base + 4;
+    assert_eq!(
+        hub.json(&["chat", "status", "--json"])["session"]["pid"].as_u64(),
+        Some(pid),
+        "changing the setting must not restart the live process"
+    );
+    hub.stop();
+}
+
+#[test]
+fn superkit_set_refuses_older_superseded_and_answered_requests() {
+    let (fake, mut hub, _) = discord_lane_hub_with(|_| "answers = \"tool\"\n".into());
+    let (mut bridge, meta) = lead_bridge(&hub);
+    let session = &meta["session"];
+    let base = superkit_message_base();
+    let db = recovery::db(&hub);
+    let answer_state = |id: u64| {
+        db.query_row(
+            "SELECT answer FROM handoffs WHERE relay = 'discord' AND room = ?1 AND message = ?2",
+            [CH, id.to_string().as_str()],
+            |r| r.get::<_, String>(0),
+        )
+        .unwrap()
+    };
+
+    fake.say(FakeDiscord::message(CH, base, OWNER, "/superkit off"));
+    superkit_receipt_posted(&hub, &db, base);
+    assert_eq!(superkit_saved_setting(&db), "off");
+    superkit_lead_idle(&hub);
+    let pending = base + (1 << 22);
+    fake.say(FakeDiscord::message(
+        CH,
+        pending,
+        OWNER,
+        "Turn off Superkit for Cataly",
+    ));
+    superkit_delivered(&hub, &db, pending);
+    superkit_lead_idle(&hub);
+    let next = base + (2 << 22);
     fake.say(FakeDiscord::message(CH, next, OWNER, "카탈리 슈퍼킷 켜 줘"));
-    hub.until(WAIT, || handed(&hub, next).then_some(()));
+    superkit_delivered(&hub, &db, next);
     let (saved, error) = lead_tool(
         &mut bridge,
         session,
@@ -3466,12 +3561,121 @@ fn superkit_set_requires_matching_owner_words_and_cannot_replay() {
         json!({ "op": "superkit.set", "enabled": true, "message": format!("discord:{CH}/{next}") }),
     );
     assert!(!error, "{saved}");
-    let (why, error) = lead_tool(&mut bridge, session, "off-replay", off);
-    assert!(error && why.contains("already used"), "{why}");
+    assert_eq!(superkit_saved_setting(&db), "on");
+    assert_eq!(answer_state(pending), "waiting");
+    let (why, error) = lead_tool(
+        &mut bridge,
+        session,
+        "off-pending",
+        json!({ "op": "superkit.set", "enabled": false, "message": format!("discord:{CH}/{pending}") }),
+    );
+    assert!(error && why.contains("current input"), "{why}");
+    superkit_lead_idle(&hub);
+    let cited = base + (3 << 22);
+    fake.say(FakeDiscord::message(
+        CH,
+        cited,
+        OWNER,
+        "Turn off Superkit for Cataly",
+    ));
+    superkit_delivered(&hub, &db, cited);
+    let control = base + (4 << 22);
+    fake.say(FakeDiscord::message(CH, control, OWNER, "/superkit on"));
+    superkit_receipt_posted(&hub, &db, control);
+    let cited_off = json!({
+        "op": "superkit.set", "enabled": false, "message": format!("discord:{CH}/{cited}")
+    });
+    let (why, error) = lead_tool(&mut bridge, session, "off-superseded", cited_off);
+    assert!(error && why.contains("superseded"), "{why}");
+
+    superkit_lead_idle(&hub);
+    let answered = base + (5 << 22);
+    fake.say(FakeDiscord::message(
+        CH,
+        answered,
+        OWNER,
+        "Turn off Superkit for Cataly",
+    ));
+    superkit_delivered(&hub, &db, answered);
+    let source = format!("discord:{CH}/{answered}");
+    let (receipt, error) = lead_tool(
+        &mut bridge,
+        session,
+        "answer-off",
+        json!({ "op": "answer", "message": source, "text": "I did not change anything." }),
+    );
+    assert!(!error, "{receipt}");
+    assert_eq!(answer_state(answered), "posted");
+    let (why, error) = lead_tool(
+        &mut bridge,
+        session,
+        "off-answered",
+        json!({ "op": "superkit.set", "enabled": false, "message": source }),
+    );
+    assert!(error && why.contains("current input"), "{why}");
+    assert_eq!(superkit_saved_setting(&db), "on");
+    hub.stop();
+}
+
+#[test]
+fn superkit_citation_follows_the_bound_lead_conversation_not_the_launch() {
+    let (fake, mut hub, _) = discord_lane_hub_with(|_| "answers = \"tool\"\n".into());
+    let (first, original) = lead_bridge(&hub);
+    let say = || {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        let id = (u64::try_from(now).unwrap() - 1_420_070_400_000) << 22;
+        fake.say(FakeDiscord::message(
+            CH,
+            id,
+            OWNER,
+            "Turn off Superkit for Cataly",
+        ));
+        hub.until(WAIT, || {
+            recovery::db(&hub)
+                .query_row(
+                    "SELECT 1 FROM handoffs h JOIN receipts r \
+                     ON (r.target, r.request_id) = (h.target, h.request_id) \
+                     JOIN inbox i ON i.id = r.inbox_id WHERE h.relay = 'discord' \
+                     AND h.room = ?1 AND h.message = ?2 AND h.answer = 'waiting' \
+                     AND i.state = 'delivered'",
+                    (CH, id.to_string()),
+                    |_| Ok(()),
+                )
+                .ok()
+        });
+        json!({"op": "superkit.set", "enabled": false, "message": format!("discord:{CH}/{id}")})
+    };
+    let old = say();
+    drop(first);
+    stop_lead(&hub);
+    let started = hub.cli(&["chat", "start", "--fresh"]);
+    assert!(started.status.success(), "{started:?}");
+    let (mut fresh, current) = lead_bridge(&hub);
+    assert_ne!(current["session"], original["session"]);
+    let (why, error) = lead_tool(&mut fresh, &current["session"], "old-citation", old);
+    assert!(error && why.contains("current input"), "{why}");
+
+    let new = say();
+    drop(fresh);
+    stop_lead(&hub);
+    let started = hub.cli(&["chat", "start"]);
+    assert!(started.status.success(), "{started:?}");
+    let (mut reopened, resumed) = lead_bridge(&hub);
+    assert_eq!(resumed["session"], current["session"]);
+    let (saved, error) = lead_tool(&mut reopened, &resumed["session"], "new-citation", new);
+    assert!(!error, "{saved}");
     assert_eq!(
-        hub.json(&["chat", "status", "--json"])["session"]["pid"].as_u64(),
-        Some(pid),
-        "changing the setting must not restart the live process"
+        recovery::db(&hub)
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'superkit.enabled'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap(),
+        "off",
     );
     hub.stop();
 }

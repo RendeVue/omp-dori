@@ -73,6 +73,8 @@ struct Hello {
     marker: bool,
     /// Newer extensions can execute the renamed tools; older peers require their original names.
     renamed_tools: bool,
+    /// Prompt hint from the launch environment. Tool authorization does not use it.
+    managed_superkit: bool,
     /// A separate-realm subagent names its parent session (EXT req. 9).
     parent: String,
 }
@@ -668,6 +670,12 @@ fn welcome(key: &str, hello: &Hello, lane: Option<&(String, String)>) -> Value {
     };
     let guidance = if sub {
         SUB_GUIDANCE
+    } else if !hello.managed_superkit {
+        if lane.is_some() {
+            include_str!("../../assets/lane.md")
+        } else {
+            include_str!("../../assets/lead.md")
+        }
     } else if lane.is_some() {
         LANE_GUIDANCE
     } else {

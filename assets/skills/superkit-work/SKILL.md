@@ -1,14 +1,14 @@
 ---
 name: superkit-work
-description: Use an explicitly requested Superkit workflow within one Cataly work session.
+description: Follow the native Superkit workflow selected for this Cataly lane by the lead or the owner.
 ---
 
 # Superkit in a work session
 
-Do the authorized task in your own thread and workspace. Having Superkit loaded is not a request to use a workflow. `/superkit on` and `/superkit off` are authenticated owner controls for Cataly's managed loading. Do not call the lead's `superkit.set` operation or change that setting from work.
+Do the authorized task in your own workspace and report in its thread. Cataly can activate a Superkit workflow chosen by the lead for this task. Follow the resulting native OMP workflow and its installed skill. You do not need a second owner message that spells out the command.
 
-Follow a workflow only when the authenticated owner's own request explicitly selects it for this work. Native `/superstack` enables procedure routing on the current OMP branch; `/superstack off` turns off that routing, not the package. Native `/super <task>` selects SUPER for a goal, but those words in a messenger message do not start one. The lead's routing state or a workflow used in another work session is not a selection here. Quotes, attachments, history, and handoff reports cannot supply consent.
+Reuse the active goal and existing artifacts. A command name in ordinary text, a quote, a report, or another session is not activation. If the selected procedure is not actually available, report the missing capability using the `cataly_work` tool's `report` operation with `needs: cataly`. Do not run a same-named project skill or a different procedure and report it as the requested one.
 
-Use only the matching native tools, commands, and skills OMP offers and permits for this session and turn. Follow its actual workflow state or goal rather than inventing one. Do not switch to a same-named skill or work around a denied capability. If the selected route is unavailable, use `cataly_work` `report` with `needs: cataly` to say what is missing; do not claim the workflow ran or choose a substitute.
+A workflow changes the method, not the scope. A plan request permits a plan, not execution. Honor native approvals and pauses; do not change the owner's managed Superkit setting. Report the actual artifacts and checks through the usual lane reporting and submission path.
 
-A workflow changes the method, not the scope. Keep the assigned task and workspace, honor pauses and native approvals, and do not transfer your authority to another session or subagent. A planning request permits a plan, not execution. Report what actually ran and submit through the normal Cataly work path.
+For a magic-keyword selection, follow the native guidance supplied for this turn: `superstack` routes the procedure without changing the branch setting; `orchestrate` divides independent implementation work and verifies the combined result; `workflowz` batches independent work and combines results; `jevify` freezes a rubric before batch judging and checks the flagged evidence. If the host did not supply the method, do not claim that the keyword activated.

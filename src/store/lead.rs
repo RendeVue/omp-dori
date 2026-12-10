@@ -13,6 +13,13 @@ pub(crate) const REMINDERS_MAX: i64 = 3;
 /// target starts with `#`.
 const OWNER_ONCE: &str = "#owner";
 const OWNER_USED: &str = "that owner message was already used for this, or is older than 30 days";
+const SUPERKIT_EXPIRED: &str = "that Superkit request is no longer fresh";
+const SUPERKIT_SUPERSEDED: &str =
+    "that Superkit request was superseded by a newer or simultaneous setting change";
+const SUPERKIT_NOT_CURRENT: &str =
+    "that Superkit request is not an unanswered request in the lead's current input";
+const SUPERKIT_UNORDERABLE: &str =
+    "could not order that Slack command safely; send a new /superkit command";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OwedOpen {
@@ -78,7 +85,17 @@ pub(crate) enum LeadWrite {
     OwnerOnce(OwnerAdmission),
     /// Commits both the owner's one-use identity and the requested launch policy.
     Superkit {
-        owner: OwnerAdmission,
+        source: SuperkitSource,
+        sent_ms: i64,
+        enabled: bool,
+        cited: bool,
+    },
+    /// An opaque Slack native trigger and envelope: an identified retry has no usable issue time.
+    /// Admission is terminal for both IDs, even if it could not change the setting.
+    SlackSuperkit {
+        source: SuperkitSource,
+        envelope_id: String,
+        first_received_ms: Option<i64>,
         enabled: bool,
     },
     ArmRestartFollowUp {
@@ -112,6 +129,14 @@ pub(crate) enum LeadWrite {
 pub(crate) struct OwnerAdmission {
     pub(crate) identity: String,
     pub(crate) admitted_ms: i64,
+}
+
+/// Stable platform coordinates, identical for a direct command and a citation of that message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SuperkitSource {
+    pub(crate) relay: String,
+    pub(crate) room: String,
+    pub(crate) message: String,
 }
 
 impl OwnerAdmission {
@@ -150,17 +175,18 @@ pub(crate) fn write(tx: &Transaction<'_>, w: &LeadWrite, now: i64) -> rusqlite::
             params![key, value],
         )?),
         LeadWrite::OwnerOnce(owner) => spend_once(tx, owner, now)?,
-        LeadWrite::Superkit { owner, enabled } => {
-            let result = spend_once(tx, owner, now)?;
-            if result == LeadDone::Done {
-                tx.execute(
-                    "INSERT INTO meta (key, value) VALUES ('superkit.enabled', ?1) \
-                     ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-                    [if *enabled { "on" } else { "off" }],
-                )?;
-            }
-            result
-        }
+        LeadWrite::Superkit {
+            source,
+            sent_ms,
+            enabled,
+            cited,
+        } => set_superkit(tx, source, *sent_ms, *enabled, *cited, now)?,
+        LeadWrite::SlackSuperkit {
+            source,
+            envelope_id,
+            first_received_ms,
+            enabled,
+        } => set_slack_superkit(tx, source, envelope_id, *first_received_ms, *enabled, now)?,
         LeadWrite::ArmRestartFollowUp {
             relay,
             room,
@@ -250,17 +276,113 @@ fn dispatch_restart_follow_ups(tx: &Transaction<'_>, now: i64) -> rusqlite::Resu
     Ok(dispatched)
 }
 
+/// Use the platform's original time for freshness and cross-relay ordering. Equal timestamps do
+/// not prove an order (e.g. different Telegram rooms within the same second), so reject ties.
+pub(super) fn set_superkit(
+    tx: &Transaction<'_>,
+    source: &SuperkitSource,
+    sent_ms: i64,
+    enabled: bool,
+    cited: bool,
+    now: i64,
+) -> rusqlite::Result<LeadDone> {
+    if !superkit_fresh(sent_ms, now) {
+        return Ok(LeadDone::Refused(SUPERKIT_EXPIRED.into()));
+    }
+    let identity = superkit_identity(source);
+    if owner_remembered(tx, &identity)? {
+        return Ok(LeadDone::Refused(OWNER_USED.into()));
+    }
+    // Both these checks belong in the writer: the lead can answer or be given another input,
+    // and another relay can commit a newer command, while the tool is parsing the citation.
+    if cited && !super::relay::superkit_current(tx, source, sent_ms)? {
+        return Ok(LeadDone::Refused(SUPERKIT_NOT_CURRENT.into()));
+    }
+    let done = apply_superkit(tx, sent_ms, enabled)?;
+    if done == LeadDone::Done {
+        remember_owner(tx, &identity, now)?;
+    }
+    Ok(done)
+}
+
+fn set_slack_superkit(
+    tx: &Transaction<'_>,
+    source: &SuperkitSource,
+    envelope_id: &str,
+    first_received_ms: Option<i64>,
+    enabled: bool,
+    now: i64,
+) -> rusqlite::Result<LeadDone> {
+    let trigger = superkit_identity(source);
+    let envelope = format!("superkit-envelope:slack:{envelope_id}");
+    if owner_remembered(tx, &trigger)? || owner_remembered(tx, &envelope)? {
+        return Ok(LeadDone::Refused(OWNER_USED.into()));
+    }
+    // Record both identities and the decision together, even on refusal. The retry-only fallback
+    // timestamp is for retention, never for ordering setting changes.
+    let admitted_ms = first_received_ms.unwrap_or(now);
+    remember_owner(tx, &trigger, admitted_ms)?;
+    remember_owner(tx, &envelope, admitted_ms)?;
+    match first_received_ms {
+        Some(ms) if superkit_fresh(ms, now) => apply_superkit(tx, ms, enabled),
+        Some(_) => Ok(LeadDone::Refused(SUPERKIT_EXPIRED.into())),
+        None => Ok(LeadDone::Refused(SUPERKIT_UNORDERABLE.into())),
+    }
+}
+
+fn superkit_identity(source: &SuperkitSource) -> String {
+    format!(
+        "superkit:{}:{}/{}",
+        source.relay, source.room, source.message
+    )
+}
+
+fn superkit_fresh(sent_ms: i64, now: i64) -> bool {
+    (now - super::relay::OWED_WINDOW_MS..=now).contains(&sent_ms)
+}
+
+fn apply_superkit(tx: &Transaction<'_>, sent_ms: i64, enabled: bool) -> rusqlite::Result<LeadDone> {
+    let latest: Option<i64> = tx
+        .query_row(
+            "SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'superkit.sent_ms'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if latest.is_some_and(|latest| sent_ms <= latest) {
+        return Ok(LeadDone::Refused(SUPERKIT_SUPERSEDED.into()));
+    }
+    tx.execute(
+        "INSERT INTO meta (key, value) VALUES ('superkit.enabled', ?1), ('superkit.sent_ms', ?2) \
+         ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        params![if enabled { "on" } else { "off" }, sent_ms.to_string()],
+    )?;
+    Ok(LeadDone::Done)
+}
+
+fn owner_remembered(tx: &Transaction<'_>, identity: &str) -> rusqlite::Result<bool> {
+    tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM once_ids WHERE target = ?1 AND identity = ?2)",
+        params![OWNER_ONCE, identity],
+        |r| r.get(0),
+    )
+}
+
+fn remember_owner(tx: &Transaction<'_>, identity: &str, at_ms: i64) -> rusqlite::Result<bool> {
+    tx.execute(
+        "INSERT OR IGNORE INTO once_ids (target, identity, at_ms) VALUES (?1, ?2, ?3)",
+        params![OWNER_ONCE, identity, at_ms],
+    )
+    .map(|inserted| inserted == 1)
+}
+
 /// [`LeadWrite::OwnerOnce`]: remembered with the once-only identities, for as long as they are.
 pub(super) fn spend_once(
     tx: &Transaction<'_>,
     owner: &OwnerAdmission,
     now: i64,
 ) -> rusqlite::Result<LeadDone> {
-    let spent = owner.fresh(now)
-        && tx.execute(
-            "INSERT OR IGNORE INTO once_ids (target, identity, at_ms) VALUES (?1, ?2, ?3)",
-            params![OWNER_ONCE, owner.identity, now],
-        )? == 1;
+    let spent = owner.fresh(now) && remember_owner(tx, &owner.identity, now)?;
     Ok(if spent {
         LeadDone::Done
     } else {
