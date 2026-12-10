@@ -447,6 +447,46 @@ fn steer_request_ids_are_once_only_per_lane() {
     hub.stop();
 }
 
+/// After the turn ends, an explicit steer is not delivered; the same ID can queue one message.
+#[test]
+fn idle_steer_explains_how_to_retry_the_same_id_once() {
+    let (mut hub, _) = lane_hub("");
+    start(&mut hub);
+    let key = "idle-steer";
+    open(&hub, key, &json!({}));
+    hub.until(WAIT, || {
+        (lane(&hub, "read", &json!({ "key": key })).unwrap()["status"] == "idle").then_some(())
+    });
+    let text = "Continue with the next sample";
+    let mut request = json!({ "key": key, "text": text, "steer": true, "id": "next-sample" });
+    let refused = lane(&hub, "send", &request).unwrap_err();
+    assert!(
+        refused.contains("without steer") && refused.contains("same"),
+        "{refused}"
+    );
+    request.as_object_mut().unwrap().remove("steer");
+    lane(&hub, "send", &request).unwrap();
+    assert!(
+        lane(&hub, "send", &request)
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .contains("earlier")
+    );
+    let sent = hub.until(WAIT, || {
+        let log = std::fs::read_to_string(data(&hub).join("prompts")).unwrap_or_default();
+        let sent: Vec<Value> = log
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|cmd| cmd["message"].as_str().is_some_and(|s| s.contains(text)))
+            .collect();
+        (!sent.is_empty()).then_some(sent)
+    });
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_ne!(sent[0]["type"], "steer");
+    hub.stop();
+}
+
 /// A readback that is no longer working, or an explicit refusal, leaves the ID retryable.
 #[test]
 fn steer_request_id_is_retryable_after_definite_refusal() {
@@ -2220,7 +2260,7 @@ fn reports_reach_the_thread_at_once() {
         (None, "halfway"),
         (Some("lead"), stuck.as_str()),
         (Some("owner"), "which photo?"),
-        (None, "all done"),
+        (None, "all done.\n\n- fmt: ok\n- tests: 91 passed"),
     ]
     .into_iter()
     .enumerate()
@@ -2242,7 +2282,10 @@ fn reports_reach_the_thread_at_once() {
         "작업 세션 소식: [Cataly 답 필요] blocked on ~/notes.txt and [path removed], see https://ci.example/run"
     );
     assert_eq!(all[2], "작업 세션 소식: [주인님 답 필요] which photo?");
-    assert_eq!(all[3], "작업 세션 소식: all done");
+    assert_eq!(
+        all[3],
+        "작업 세션 소식: all done.\n\n- fmt: ok\n- tests: 91 passed"
+    );
     hub.until(WAIT, || {
         let reports = lane(&hub, "reports", &json!({ "key": "t-1" })).unwrap();
         reports

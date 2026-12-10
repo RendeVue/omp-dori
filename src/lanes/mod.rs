@@ -1971,7 +1971,9 @@ impl<R: Runtime> Lanes<R> {
         let key = rec.key.as_str();
         let snap = session.snapshot();
         if snap.status != Status::Working {
-            return Err("steering needs a running turn".into());
+            return Err(
+                "steering needs a running turn; send the message again without steer, using the same request ID if supplied".into(),
+            );
         }
         let delivery = id.map_or_else(|| crate::host::random_hex(16), str::to_string);
         let fence = format!("steering {delivery}: outcome not yet confirmed");

@@ -703,7 +703,10 @@ or finished and kept it as its own worktree; remove those with git yourself. Loo
 first. Git also counts as ignored whatever a `.gitignore` written during the work covers, so a
 catch-all pattern there can make new work look like a cache.
 
-A work session's report is text with optional attachments, posted immediately. It may name who needs to
+A work session's report is text with optional attachments, posted immediately. Its thread post keeps
+the report's line breaks and blank lines, with home folder paths as `~`, other local paths removed and
+secret-shaped text masked; a report whose secret-shaped text spans a line break posts on one line.
+It may name who needs to
 reply (`needs: owner` or `needs: cataly`). When a turn ends without a report, the hub posts what the work session last
 said in that turn to its thread, once; home folder paths show as `~` and secret-shaped text is
 masked, as in the hub's other posts. A turn that made a report posts only the report. With
