@@ -1129,6 +1129,60 @@ fn a_quota_block_survives_sleep_and_restart_until_a_turn_completes() {
     assert!(hub.stop().success());
 }
 
+/// The owner events `session.cost_capped` stored so far; read from the store, so also after a stop.
+fn cap_events(hub: &TestHub) -> Vec<String> {
+    let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
+    db.busy_timeout(Duration::from_secs(10)).unwrap();
+    let mut q = db
+        .prepare("SELECT text FROM events WHERE kind = 'session.cost_capped' ORDER BY id")
+        .unwrap();
+    q.query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// A turn reaching OMP's cost cap tells the owner once, directly: every later message that needs
+/// a model request ends there too until the cap is raised, and Cataly cannot answer. A model answer
+/// after the notice re-arms it. The cap is no usage-limit block. Counted after the hub stopped,
+/// every notice raised is stored: three capped turns with one answered between the second and
+/// third make exactly two.
+#[test]
+fn a_cost_cap_tells_the_owner_once_until_the_model_answers_again() {
+    let mut hub = sleepy_hub(&[], "1s", "idle_sleep = \"0s\"\n", "");
+    hub.fixture("omp", "cost-cap", Some("CAP-HIT"));
+    hub.start();
+    let lead = taking_input(&hub, &Value::Null);
+    let file = lead["session"]["session_file"].clone();
+    let send = |text: &str| {
+        assert!(hub.cli(&["chat", "send", text]).status.success());
+        hub.until(Duration::from_secs(20), || {
+            (user_entries(&file, text) == 1).then_some(())
+        });
+    };
+    send("CAP-HIT one");
+    hub.until(Duration::from_secs(20), || {
+        (cap_events(&hub).len() == 1).then_some(())
+    });
+    let first = cap_events(&hub);
+    for said in [
+        "session.maxCost",
+        "cataly config reload",
+        "cataly chat stop",
+    ] {
+        assert!(first[0].contains(said), "{said}: {first:?}");
+    }
+    assert!(lead_view(&hub)["session"]["quota_blocked"].is_null());
+    send("CAP-HIT two");
+    send("PLAIN-1");
+    send("CAP-HIT three");
+    hub.until(Duration::from_secs(20), || {
+        (cap_events(&hub).len() == 2).then_some(())
+    });
+    assert!(hub.stop().success());
+    assert_eq!(cap_events(&hub).len(), 2, "{:?}", cap_events(&hub));
+}
+
 /// `idle_sleep = "0s"` turns sleep off.
 #[test]
 fn zero_idle_sleep_never_sleeps() {
@@ -1167,7 +1221,9 @@ fn wrapped(lead: &str, sleep: Option<&str>) -> Wrapped {
              d='{d}'\n\
              case \" $* \" in\n\
              *' --version '*)\n\
-                 if [ -p \"$d/probe-gate\" ]; then cat \"$d/probe-gate\" > /dev/null; rm -f \"$d/probe-gate\"; fi ;;\n\
+                 if [ -p \"$d/probe-gate\" ] && mv \"$d/probe-gate\" \"$d/probe-gate.used\"; then\n\
+                     IFS= read -r release < \"$d/probe-gate.used\"\n\
+                 fi ;;\n\
              *' --resume='*)\n\
                  echo \"$$ resume\" >> \"$d/starts\"\n\
                  if mv \"$d/withhold\" \"$d/withhold.used\" 2>/dev/null; then cat > /dev/null; exit 1; fi\n\
@@ -1200,6 +1256,24 @@ fn wrapped(lead: &str, sleep: Option<&str>) -> Wrapped {
 }
 
 impl Wrapped {
+    /// Hold both FIFO ends before starting the hub. Releasing a gate never needs to open a writer
+    /// against a reader the version deadline may already have killed.
+    fn probe_gate(&self) -> (std::os::fd::OwnedFd, std::fs::File) {
+        use rustix::fs::{Mode, OFlags, open};
+        let path = self.wrap.join("probe-gate");
+        assert!(
+            Command::new("mkfifo")
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let flags = OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let reader = open(&path, OFlags::RDONLY | flags, Mode::empty()).unwrap();
+        let writer = open(&path, OFlags::WRONLY | flags, Mode::empty()).unwrap();
+        (reader, writer.into())
+    }
+
     fn arm(&self, name: &str, text: &str) {
         std::fs::write(self.wrap.join(name), text).unwrap();
     }
@@ -1249,15 +1323,9 @@ fn original(w: &mut Wrapped) -> Value {
 /// it is no failed fresh start, so the lead is not held and starts by itself after the probe.
 #[test]
 fn a_start_before_the_omp_probe_is_refused_without_holding_the_lead() {
+    use std::io::Write as _;
     let mut w = wrapped("", None);
-    let gate = w.wrap.join("probe-gate");
-    assert!(
-        Command::new("mkfifo")
-            .arg(&gate)
-            .status()
-            .unwrap()
-            .success()
-    );
+    let (_reader, mut release) = w.probe_gate();
     w.hub.start();
     let refused = w.hub.cli(&["chat", "start"]);
     assert!(!refused.status.success(), "{refused:?}");
@@ -1269,7 +1337,27 @@ fn a_start_before_the_omp_probe_is_refused_without_holding_the_lead() {
     assert_ne!(view["phase"], "held", "{view}");
     assert!(view["notice"].is_null(), "{view}");
     // The probe goes on once its `omp --version` may finish.
-    std::fs::write(&gate, "").unwrap();
+    release.write_all(b"go\n").unwrap();
+    live(&w.hub, &Value::Null);
+    assert_eq!(w.starts("fresh").len(), 1);
+    assert!(w.hub.stop().success());
+}
+
+/// If the first version probe expires before the test releases its gate, the next probe must
+/// still reach the fake and start the lead without a second release.
+#[test]
+fn a_timed_out_probe_does_not_gate_its_retry() {
+    let mut w = wrapped("", None);
+    let _unreleased = w.probe_gate();
+    w.hub.start();
+    w.hub.until(Duration::from_secs(20), || {
+        let s = w.hub.json(&["status", "--json"]);
+        (s["omp"]["retry"]["attempt"] == 2
+            && s["omp"]["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("did not answer")))
+        .then_some(())
+    });
     live(&w.hub, &Value::Null);
     assert_eq!(w.starts("fresh").len(), 1);
     assert!(w.hub.stop().success());
