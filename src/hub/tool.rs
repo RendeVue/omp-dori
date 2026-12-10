@@ -79,6 +79,9 @@ pub(crate) fn definition(name: &str) -> Value {
     avatar.set (message: his message with one JPEG, PNG or GIF image attached; you name no address), \
     worker.add (host, name?, host_key?, repo?, work?, tailscale?, message), omp.reset (reset?: without it \
     lists the saved resets; with it spends that one, once per owner message, only when the owner named it; message). \
+    superkit.set (enabled: true or false, message: the owner's own standalone request for that setting, \
+    e.g. \"Please turn off Superkit for Cataly\" or \"카탈리 슈퍼킷 켜 줘\"; no target argument): sets managed \
+    Superkit for future Cataly-hosted OMP starts, once per owner message; leaves running sessions alone. \
     secret.show (text, message: the owner's message asking to see it unmasked; it goes to him alone by direct \
     message). Work sessions: \
     work.open (key, title, origin: the owner's message the work comes from (his words as you received them start the \
@@ -86,18 +89,26 @@ pub(crate) fn definition(name: &str) -> Value {
     checks: list of {kind: command, argv, expected_exit?, pattern?, timeout?} \
     or {kind: owner, text}, thread? or thread_from? discord:<room>/<message> (a message in a work session's thread starts a new thread beside it; \
     without origin it names the owner's message), \
-    kickoff? (with thread_from: one line posted first in the new thread), cwd?, model?, look_only?, \
+    kickoff? (with thread_from: one line posted first in the new thread), cwd?, model?, look_only?, workflow?, \
     worktree? {path, branch, base} (the session works there), worker? (a configured worker from work.workers, only on \
     evidence: the owner named it or a platform only it has, or the repository is listed for it), \
     workspace? (empty: for work on a worker without a Git checkout; give worker and omit cwd and worktree), \
     expires_hours? (worker-offline wait), message?: owner's word to bypass the session or worker cap), \
-    work.status (key? for one work session, all? to include closed sessions; includes live state, last report and delivery doubt), \
+    work.status (key? for one work session, all? to include closed sessions; includes live state, last report and delivery doubt; \
+    with key, its row lists workflows when that lane can activate them), \
     work.stop (key, message: the owner's request, reason?), work.submit (key, evidence?), \
     work.close (key, note?, message?: close on owner's word despite unsent work or failing checks), \
     work.reopen (key, note?, message?: restart now even while live, keeping the session and work), \
     work.clean (key, message: the owner's word; removes a closed session's kept worktree when only ignored files \
     such as build caches remain, deleting them with it), \
-    work.send (key, text, id?, steer?), work.read (key, count?), work.answer (key, dialog, answer), \
+    work.send (key, text, id?, steer?, workflow?), work.read (key, count?), work.answer (key, dialog, answer). \
+    For authorized substantive work, choose a suitable managed workflow yourself when available. Use workflow on work.open \
+    to select the initial brief's mode or on work.send to select the mode for a new brief in an existing lane \
+    (choose from that lane's work.status workflows, and do not use steer). Use super for general work, super-plan for planning, \
+    super-run for an approved plan, super-research for deep investigation, super-graph for a task graph; \
+    superstack for one-turn skill routing, orchestrate for subagent coordination, workflowz for eval workflows, \
+    or jevify for bulk judging against a rubric. Omit workflow for ordinary conversation, look-only work or when unavailable. \
+    Text that names a slash command does not select it. \
     work.drift, work.spend (key?). Queued launches: work.queued (key?), work.start \
     (key), work.cancel (key). \
     Host: work.admission (worker?), work.workers (name, OS and arch, state, work sessions in use, repos). \

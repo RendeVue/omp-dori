@@ -345,18 +345,53 @@ impl Links {
         &self,
         handle: &str,
         selection: Selection<'_>,
-        (connect_by, until): (Instant, Instant),
+        deadlines: (Instant, Instant),
     ) -> Result<Proof, String> {
+        self.query_model(handle, selection, deadlines, None)
+            .await
+            .map(|(proof, _)| proof)
+    }
+
+    /// Inspects the named conversation's current live registry, including after a reconnect.
+    pub(crate) async fn inspect_workflows(
+        &self,
+        handle: &str,
+        session: &str,
+        selector: &str,
+        package: &std::path::Path,
+        until: Instant,
+    ) -> Vec<super::Workflow> {
+        self.query_model(
+            handle,
+            Selection::Resolve {
+                selector,
+                thinking: None,
+            },
+            (Instant::now(), until),
+            Some((session, package)),
+        )
+        .await
+        .map_or_else(|_| Vec::new(), |(_, workflows)| workflows)
+    }
+
+    async fn query_model(
+        &self,
+        handle: &str,
+        selection: Selection<'_>,
+        (connect_by, until): (Instant, Instant),
+        managed: Option<(&str, &std::path::Path)>,
+    ) -> Result<(Proof, Vec<super::Workflow>), String> {
+        let unverified = |why| Ok((Proof::Unverified(why), Vec::new()));
         let (session, key, tx) = loop {
             let arrived = self.arrived.notified();
             tokio::pin!(arrived);
             arrived.as_mut().enable();
             if let Some(q) = self.lock().queries.get(handle) {
                 if let Err(why) = &q.capable {
-                    return Ok(Proof::Unverified(why.clone()));
+                    return unverified(why.clone());
                 }
                 if let Err(why) = selection.check_bridge(q.change_proof) {
-                    return Ok(Proof::Unverified(why));
+                    return unverified(why);
                 }
                 break (q.session.clone(), q.key.clone(), q.tx.clone());
             }
@@ -364,9 +399,12 @@ impl Links {
                 .await
                 .is_err()
             {
-                return Ok(Proof::Unverified(super::model::NO_BRIDGE.into()));
+                return unverified(super::model::NO_BRIDGE.into());
             }
         };
+        if managed.is_some_and(|(expected, _)| expected != session) {
+            return unverified("a different conversation is current".into());
+        }
         let (waiter, answered) = oneshot::channel();
         let n = {
             let mut inner = self.lock();
@@ -379,7 +417,7 @@ impl Links {
                 n,
                 PendingQuery {
                     handle: handle.to_owned(),
-                    key,
+                    key: key.clone(),
                     reply: waiter,
                 },
             );
@@ -389,6 +427,9 @@ impl Links {
         cmd.insert("op".into(), json!("model.resolve"));
         cmd.insert("n".into(), json!(n));
         cmd.insert("session".into(), json!(session));
+        if let Some((_, package)) = managed {
+            cmd.insert("workflow_package".into(), json!(package));
+        }
         let closed = "the session's Cataly bridge closed before answering";
         let reply =
             match tokio::time::timeout_at(until, tx.send(Response::item(0, json!({ "cmd": cmd }))))
@@ -401,8 +442,26 @@ impl Links {
                 },
                 _ => Err(closed),
             };
-        self.lock().asked.remove(&n);
-        selection.proof(&reply?)
+        let mut inner = self.lock();
+        inner.asked.remove(&n);
+        let reply = reply?;
+        let proof = selection.proof(&reply)?;
+        let workflows = if managed.is_some()
+            && matches!(proof, Proof::Resolved(_))
+            && inner
+                .queries
+                .get(handle)
+                .is_some_and(|q| q.key == key && q.session == session)
+            && let Some(names) = reply.get("managed_workflows").and_then(Value::as_array)
+        {
+            super::Workflow::ALL
+                .into_iter()
+                .filter(|w| names.iter().any(|name| name == w.name()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Ok((proof, workflows))
     }
 
     /// Records what a bridge proved about a session's model (also over a terminal port).
@@ -638,6 +697,36 @@ mod tests {
         assert!(links.kept() <= LINKS_MAX, "{} links kept", links.kept());
         assert!(links.view("lead").connected);
         assert_eq!(links.by_key("k-lead"), Some(("lead".into(), Role::Lead)));
+    }
+
+    #[tokio::test]
+    async fn workflow_inspection_reads_the_reconnected_bridge_instead_of_a_cached_list() {
+        let links = Links::default();
+        let package = std::path::Path::new("/managed/omp-superkit");
+        let hello = json!({"session": "s", "model_resolution_version": 2});
+        for (key, current) in [
+            ("old", super::super::Workflow::Jevify),
+            ("new", super::super::Workflow::Orchestrate),
+        ] {
+            let (tx, mut rx) = mpsc::channel(1);
+            links.open_query("h", key, &hello, tx);
+            let until = Instant::now() + std::time::Duration::from_secs(2);
+            let inspected = links.inspect_workflows("h", "s", "p/m", package, until);
+            let live =
+                async {
+                    let cmd = rx.recv().await.unwrap().item.unwrap()["cmd"].clone();
+                    assert_eq!(cmd["workflow_package"], package.to_str().unwrap());
+                    links.answer("h", key, &json!({
+                    "n": cmd["n"],
+                    "model_resolution": { "version": 2, "provider": "p", "id": "m",
+                        "upstream": null, "catalog_upstream": null, "route_collision": false },
+                    "managed_workflows": [current.name()]
+                }));
+                };
+            let (seen, ()) = tokio::join!(inspected, live);
+            assert_eq!(seen, [current]);
+            links.disconnect("h", key);
+        }
     }
 
     /// The model query waits for the session's bridge, goes out on its connection with the

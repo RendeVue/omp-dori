@@ -1683,6 +1683,100 @@ fn a_lane_for_an_offline_worker_waits_and_starts() {
     lane_for_an_offline_worker_waits_and_starts(false);
 }
 
+#[test]
+fn offline_workflow_launch_does_not_become_an_ordinary_brief_on_rollback() {
+    let (mut hub, repo) = lane_hub("");
+    let w = WorkerBox::new(&hub, "box", 22);
+    enrol(&hub, &w, "dev@box", &["--work", "2"]);
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    let configured = format!(
+        "{config}\n[lead]\nmodel = \"fake/primary\"\ncwd = \"{}\"\n",
+        repo.display()
+    );
+    hub.write_config(&format!(
+        "{configured}\n[sessions]\nsuperkit_auto_update = false\n"
+    ));
+    hub.fixture("omp", "bridge", Some(""));
+    hub.fixture("ssh", "down", Some(""));
+    start(&mut hub);
+    rusqlite::Connection::open(hub.state().join("cataly.db"))
+        .unwrap()
+        .execute("INSERT INTO meta VALUES ('superkit.enabled', 'on')", [])
+        .unwrap();
+    let open = |key, brief| {
+        json!({
+            "op": "work.open", "key": key, "title": "Wait for box", "request": brief,
+            "checks": [{ "kind": "command", "argv": ["true"] }],
+            "cwd": repo, "worker": "box"
+        })
+    };
+    let (mut lead, _) = support::LeadBridge::connect(&hub);
+    let mut managed = open("managed", "Plan this, do not implement it.");
+    managed["workflow"] = json!("super-plan");
+    for queued in [managed, open("ordinary", "Ordinary queued work.")] {
+        let (result, error) = lead.tool(&queued);
+        assert!(!error && result.contains("queued"), "{error}: {result}");
+    }
+    drop(lead);
+    assert!(hub.stop().success());
+
+    let prior = std::env::var("CATALY_PRIOR_WORKFLOW_READER").ok();
+    if let Some(prior) = &prior {
+        hub.write_config(&configured);
+        hub.start_as(prior);
+    } else {
+        hub.start();
+    }
+    let queued = lane(&hub, "queued", &json!({})).unwrap();
+    let held = |key: &str| {
+        queued["queued"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|q| q["key"] == key)
+            .unwrap()["held"]
+            .as_str()
+            .unwrap()
+    };
+    assert!(held("ordinary").contains("offline"), "{queued}");
+    if prior.is_some() {
+        assert!(
+            held("managed").contains("unknown field `workflow`"),
+            "{queued}"
+        );
+        eprintln!("prior reader held managed: {}", held("managed"));
+    } else {
+        assert!(held("managed").contains("offline"), "{queued}");
+    }
+    std::fs::remove_file(hub.root.join("bin/ssh-data/down")).unwrap();
+    let doctor = hub.cli(&["worker", "doctor", "box"]);
+    assert!(doctor.status.success(), "{doctor:?}");
+    let ordinary = hub.until(Duration::from_secs(8), || {
+        let row = record(&hub, "ordinary");
+        (row["live"] == true && row["state"] == "running").then_some(row)
+    });
+    assert!(remote_text(&ordinary).contains("Ordinary queued work."));
+    if prior.is_some() {
+        let refused = lane(&hub, "start", &json!({"key": "managed"})).unwrap_err();
+        assert!(refused.contains("unknown field `workflow`"), "{refused}");
+        assert!(record(&hub, "managed").is_null());
+        eprintln!("prior reader delivered only the ordinary queued brief");
+    } else {
+        let managed = hub.until(Duration::from_secs(8), || {
+            let row = record(&hub, "managed");
+            (row["state"] == "held").then_some(row)
+        });
+        assert!(
+            managed["reason"]
+                .as_str()
+                .unwrap()
+                .contains("does not advertise managed super-plan")
+        );
+        assert!(!remote_text(&managed).contains("Plan this, do not implement it."));
+    }
+    assert!(hub.stop().success());
+}
+
 /// The same offline queue drains headless when new local sessions are configured for Tern.
 #[test]
 fn mixed_runtime_lane_for_an_offline_worker_waits_and_starts_headless() {

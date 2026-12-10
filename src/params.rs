@@ -216,6 +216,14 @@ pub(crate) fn parse<T: DeserializeOwned>(input: &Value) -> Result<T, String> {
     serde_json::from_value(value).map_err(|e| e.to_string())
 }
 
+/// `superkit.set` has one global scope: a call naming any other field is refused.
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SuperkitInput {
+    pub(crate) enabled: bool,
+    pub(crate) message: String,
+}
+
 /// The `checks` item: one completion signal; `kind` fixes which fields apply.
 pub(crate) const CHECK_FIELDS: &[Prop] = &[
     Prop {
@@ -311,6 +319,7 @@ params! {
     ALL: "all", Type::Flag, "include closed and inactive ones", [Lead], false;
     /// A message's idempotency key.
     ID: "id", Type::Text, "work.send: a stable message ID; answer: only the occurrence ID a timer.fired event names for that message (each occurrence's follow-up posts once)", [Lead], false;
+    WORKFLOW: "workflow", Type::Choice(crate::host::Workflow::NAMES), "work.open or work.send: one managed Superkit workflow for authorized work; omit for ordinary messages", [Lead], false;
     /// An inbox entry's number.
     INDEX: "index", Type::Int, "inbox.confirm: the entry's number as op inbox lists it", [Lead], false;
     /// A voice reply's subject.
@@ -455,6 +464,8 @@ params! {
     INBOUND: "inbound", Type::Flag, "phone.setup: 한국AI통신 only: keep the number's line and answer the owner's calls to Cataly", [Lead], false;
     /// A saved reset.
     RESET: "reset", Type::Text, "omp.reset: the saved reset to spend, <provider>/<credential id> as listed", [Lead], false;
+    /// The explicit requested setting for Superkit.
+    ENABLED: "enabled", Type::Flag, "superkit.set: true to load managed Superkit, false to omit it from future Cataly-hosted OMP starts", [Lead], false;
 }
 
 /// The `parameters` object of one tool's schema.
@@ -965,6 +976,13 @@ mod tests {
                         .map(|f| (f.clone(), param_for(tool, f).ty()))
                         .collect()
                 }
+                "SuperkitInput" => serde_fields::<SuperkitInput>("SuperkitInput")
+                    .into_iter()
+                    .map(|field| {
+                        let ty = param_for(tool, &field).ty();
+                        (field, ty)
+                    })
+                    .collect(),
                 other => panic!(
                     "{other} is parsed from a tool input but the test does not know its fields; \
                      add it to parsed_types()"
@@ -1170,6 +1188,10 @@ mod tests {
         let report = serde_fields::<crate::lanes::evidence::ReportInput>("ReportInput");
         check_struct::<crate::lanes::evidence::ReportInput>("ReportInput", &report, &|f| {
             param_for(Tool::Lane, f).ty()
+        });
+        let superkit = serde_fields::<SuperkitInput>("SuperkitInput");
+        check_struct::<SuperkitInput>("SuperkitInput", &superkit, &|f| {
+            param_for(Tool::Lead, f).ty()
         });
         let worktree = serde_fields::<crate::lanes::record::Worktree>("Worktree");
         check_props("Worktree", &worktree, WORKTREE_FIELDS);

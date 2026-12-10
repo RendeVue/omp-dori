@@ -443,6 +443,8 @@ fn upgrade(db: &mut Connection, name: &str) {
          ALTER TABLE outbox_parts DROP COLUMN attempted_ms; \
          ALTER TABLE event_deliveries DROP COLUMN retry_done; \
          ALTER TABLE event_deliveries DROP COLUMN attempted_ms; DROP TABLE restart_follow_ups; \
+         ALTER TABLE owed_replies DROP COLUMN original_owner_sent_ms; \
+         ALTER TABLE owed_replies DROP COLUMN superkit_text; \
          PRAGMA user_version = 12",
     )
     .unwrap();

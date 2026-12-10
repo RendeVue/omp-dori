@@ -141,6 +141,7 @@ fn assert_runtime(hub: &TestHub, version: &str) {
 #[test]
 fn install_reinstall_and_refusals() {
     let hub = sandbox("");
+    let original_config = std::fs::read(hub.config_path()).unwrap();
     let r1 = release(&hub.root.join("r1"), &variant(V1, false), V1);
     let started = Instant::now();
     let out = install_sh(&hub, &r1);
@@ -156,11 +157,7 @@ fn install_reinstall_and_refusals() {
     let v: Value = serde_json::from_slice(&version.stdout).unwrap();
     assert_eq!(v["version"], V1);
     assert_eq!(v["target"], target());
-    // Install leaves the config as the sandbox wrote it: empty but for `TestHub`'s admission floors.
-    assert!(
-        !hub.root.join("config/cataly/config.toml").exists()
-            || std::fs::read_to_string(hub.config_path()).unwrap() == ADMISSION
-    );
+    assert_eq!(std::fs::read(hub.config_path()).unwrap(), original_config);
     assert!(
         !hub.root.join("state/cataly").exists(),
         "install creates no state"
@@ -464,7 +461,7 @@ fn rollback_config_layout(hub: &TestHub, current: &str, previous: &str, accepted
     symlink(Path::new("versions").join(current), program.join("current")).unwrap();
     let accepted_file = hub.root.join("accepted.toml");
     if let Some(accepted) = accepted {
-        fs::write(&accepted_file, format!("{accepted}{ADMISSION}")).unwrap();
+        fs::write(&accepted_file, TestHub::sandbox_config(accepted)).unwrap();
     }
     let candidate = versions.join(previous).join("cataly");
     let version = serde_json::json!({

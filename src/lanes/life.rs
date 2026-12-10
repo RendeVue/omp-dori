@@ -166,7 +166,10 @@ pub(super) async fn goal_to<S: Control>(
 /// Whether a message is one a waiting lane waits for: the owner's, or the lead's own (`lane.send`,
 /// an objection). Hub notices and reminders carry an identity and resume nothing (OPC-34).
 pub(super) fn is_answer(sender: &str, urgent: bool, owner: bool, identity: Option<&str>) -> bool {
-    owner || (urgent && sender == LEAD && identity.is_none())
+    owner
+        || (urgent
+            && (sender == LEAD || crate::host::inbox::sender_workflow(sender).is_some())
+            && identity.is_none())
 }
 
 /// A pending inbox row that [`is_answer`].

@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-use super::{Control, DeliverOutcome, Delivery, Snapshot, Status, Timing};
+use super::{Control, DeliverOutcome, Delivery, Snapshot, Status, Timing, Workflow};
 use crate::omp::transcript::{self, Found};
 use crate::store::host::{
     Admit, Admitted, DeliveryRow, HANDOFF_PREFIX, HostDone, HostWrite, IN_DOUBT_NOTICE,
@@ -67,6 +67,23 @@ pub(crate) const QUOTA_PREFIX: &str = "quota-blocked:";
 const TEXT_MAX: usize = 256 * 1024;
 /// A delivery ID as wide as every real one: random and early-wake IDs are 16 hex digits.
 const ID_WIDTH: &str = "0000000000000000";
+// This sender is created only by the trusted lane dispatcher. Relay text is always below
+// the sender line, and lane keys cannot contain a colon.
+const WORKFLOW_SENDER: &str = "lead:workflow:";
+
+pub(crate) fn workflow_sender(workflow: Workflow) -> String {
+    format!("{WORKFLOW_SENDER}{}", workflow.name())
+}
+
+pub(crate) fn sender_workflow(sender: &str) -> Option<Workflow> {
+    Workflow::parse(sender.strip_prefix(WORKFLOW_SENDER)?)
+}
+
+pub(crate) fn batch_workflow(text: &str) -> Option<Workflow> {
+    let header = text.lines().next()?;
+    delivery_id(header)?;
+    sender_workflow(header.split_once("] from ")?.1)
+}
 
 /// A message for a target's inbox.
 #[derive(Clone, Debug)]
@@ -141,6 +158,7 @@ pub(crate) enum Note {
     Failed {
         delivery: String,
         rows: usize,
+        workflow: Option<Workflow>,
         reason: String,
     },
     /// The batch was found in another session's file (PATCH-01 rule 9): never resent, the owner is
@@ -168,6 +186,14 @@ pub(crate) fn digest(kind: &str, text: &str) -> String {
     bytes.push(0);
     bytes.extend_from_slice(text.as_bytes());
     crate::config::sha256_hex(&bytes)
+}
+
+/// The prompt receipt binds the structured selection as well as the lead's prose.
+pub(crate) fn prompt_digest(sender: &str, text: &str) -> String {
+    digest(
+        sender_workflow(sender).map_or("prompt", Workflow::name),
+        text,
+    )
 }
 
 /// The marker that identifies a delivery in the session file.
@@ -587,7 +613,7 @@ impl Mailbox {
         );
         match admitted {
             Ok((receipt, Some(stored))) => {
-                let note = self.conclude(&id, outcome).await;
+                let note = self.conclude(&id, outcome, None).await;
                 let notes = self.stored_anyway(note.map(|n| n.into_iter().collect()));
                 Ok((receipt, Some(stored), notes))
             }
@@ -645,7 +671,7 @@ impl Mailbox {
         Ok(Admit {
             target: self.target.clone(),
             request_id: req.request_id.clone(),
-            digest: digest("prompt", &req.text),
+            digest: prompt_digest(&req.sender, &req.text),
             sender: req.sender.clone(),
             text: req.text.clone(),
             urgent: req.urgent,
@@ -803,6 +829,7 @@ impl Mailbox {
                     notes.push(Note::Failed {
                         delivery: delivery.id.clone(),
                         rows,
+                        workflow: batch_workflow(&delivery.text),
                         reason,
                     });
                 }
@@ -1023,9 +1050,11 @@ impl Mailbox {
         d: &DeliveryRow,
         session: Option<&S>,
     ) -> Result<Option<Note>, StoreError> {
-        let Some(session) =
-            session.filter(|s| matches!(s.snapshot().status, Status::Idle | Status::Working))
-        else {
+        let workflow = batch_workflow(&d.text);
+        let Some(session) = session.filter(|s| {
+            let status = s.snapshot().status;
+            status == Status::Idle || (workflow.is_none() && status == Status::Working)
+        }) else {
             return Ok(None);
         };
         let record = |handle: String, sent_ms: i64, resent: bool| HostWrite::Resend {
@@ -1040,18 +1069,29 @@ impl Mailbox {
             session.refresh()
         );
         done?;
-        let outcome = session
-            .deliver(Delivery {
-                expected_session: d.session_id.clone(),
-                text: d.text.clone(),
-                timing: Timing::Any,
-                // A streaming turn takes it at its next tool boundary, as a first write would.
-                steer: session.snapshot().streaming,
-                fresh: refreshed.is_ok(),
-            })
-            .await;
+        let delivery = Delivery {
+            expected_session: d.session_id.clone(),
+            text: d.text.clone(),
+            timing: if workflow.is_some() {
+                Timing::Idle
+            } else {
+                Timing::Any
+            },
+            // A streaming turn takes an ordinary message at its next tool boundary.
+            steer: workflow.is_none() && session.snapshot().streaming,
+            fresh: refreshed.is_ok(),
+        };
+        let outcome = match workflow {
+            Some(workflow) => session.deliver_workflow(delivery, workflow).await,
+            None => session.deliver(delivery).await,
+        };
         match outcome {
             DeliverOutcome::Delivered { written, .. } => Ok(Some(Note::Sent { written })),
+            refused @ (DeliverOutcome::Refused(_) | DeliverOutcome::TooLarge(_))
+                if workflow.is_some() =>
+            {
+                self.conclude(&d.id, refused, workflow).await
+            }
             DeliverOutcome::NotReady(..)
             | DeliverOutcome::Refused(_)
             | DeliverOutcome::TooLarge(_) => {
@@ -1156,6 +1196,17 @@ impl Mailbox {
             .map(|r| (r.sender.as_str(), r.created_ms, r.text.as_str()))
             .chain(extra.map(|m| (m.sender.as_str(), now, m.text.as_str())))
             .collect();
+        // A selection applies to exactly one brief; it cannot steer or consume adjoining
+        // work. Earlier ordinary input still goes first and later input waits behind it.
+        if let Some(at) = parts
+            .iter()
+            .position(|(sender, _, _)| sender_workflow(sender).is_some())
+        {
+            if at == 0 && timing != Timing::Idle {
+                return Ok(None);
+            }
+            parts.truncate(at.max(1));
+        }
         let early = early.filter(|_| rows.is_empty() && extra.is_some());
         let id = early.map_or_else(|| super::random_hex(8), str::to_string);
         let count = batch_prefix(&id, &parts);
@@ -1190,8 +1241,12 @@ impl Mailbox {
         id: String,
         delivery: Delivery,
     ) -> Result<Option<Note>, StoreError> {
-        let outcome = session.deliver(delivery).await;
-        self.conclude(&id, outcome).await
+        let workflow = batch_workflow(&delivery.text);
+        let outcome = match workflow {
+            Some(workflow) => session.deliver_workflow(delivery, workflow).await,
+            None => session.deliver(delivery).await,
+        };
+        self.conclude(&id, outcome, workflow).await
     }
 
     /// Settles what came of writing the recorded batch `id`.
@@ -1199,6 +1254,7 @@ impl Mailbox {
         &self,
         id: &str,
         outcome: DeliverOutcome,
+        workflow: Option<Workflow>,
     ) -> Result<Option<Note>, StoreError> {
         // A row alone that is too large to write can never be delivered: it fails, not retries.
         let alone = matches!(outcome, DeliverOutcome::TooLarge(_)) && {
@@ -1220,11 +1276,12 @@ impl Mailbox {
                     "delivery refused by the session",
                     &[("target", &self.target), ("reason", &reason)],
                 );
-                if alone {
+                if alone || workflow.is_some() {
                     self.resolve(id, "failed", Some(reason.clone())).await?;
                     return Ok(Some(Note::Failed {
                         delivery: id.to_string(),
                         rows: 1,
+                        workflow,
                         reason,
                     }));
                 }
@@ -1481,6 +1538,38 @@ mod tests {
         assert_eq!((again.state, stored), (ReceiptState::Delivered, None));
         assert!(mailbox.admit(&owner("other", Some("r1"))).await.is_err());
         assert_eq!(fake.seen("prompt").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn workflow_is_durable_but_not_written_as_an_ordinary_prompt() {
+        let (mailbox, fake, session, _dir) = box_and_session("inbox-managed-selection").await;
+        let mut chosen = owner("Bounded planning task", Some("managed-1"));
+        chosen.sender = workflow_sender(Workflow::SuperPlan);
+        let (_, id) = mailbox.admit(&chosen).await.unwrap();
+        let mut conflict = chosen.clone();
+        conflict.sender = workflow_sender(Workflow::SuperRun);
+        assert!(mailbox.admit(&conflict).await.is_err());
+        let (_, later) = mailbox
+            .admit(&owner("After the planned task", None))
+            .await
+            .unwrap();
+        streaming(&fake, &session).await;
+        assert!(
+            mailbox
+                .flush(Some(&*session), false)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(fake.seen("steer"), [] as [serde_json::Value; 0]);
+        assert_eq!(
+            mailbox.receipt(None, id.unwrap()).await.state,
+            ReceiptState::Waiting
+        );
+        assert_eq!(
+            mailbox.receipt(None, later.unwrap()).await.state,
+            ReceiptState::Waiting
+        );
     }
 
     /// A message offered mid-turn (status known only from `agent_start`) is steered: OMP queues it

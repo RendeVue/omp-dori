@@ -111,7 +111,8 @@ impl<R: Runtime> Lanes<R> {
             for param in [p::REQUEST, p::REQUEST_FILE, p::REQUEST_ID, p::EXPIRES_HOURS] {
                 m.remove(param.name());
             }
-            // Keep the queued input readable by the previous release.
+            // Ordinary launches remain readable by the previous release. Keep `workflow` inside
+            // the strictly parsed input: older readers must refuse it, not start its brief alone.
             m.insert(record::LEGACY_REQUEST.to_string(), json!(valid.brief));
             if let Some(checkout) = &valid.checkout {
                 m.insert(

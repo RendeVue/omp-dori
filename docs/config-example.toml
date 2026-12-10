@@ -17,6 +17,7 @@ path = "omp"                            # or an absolute path to the OMP executa
 
 [sessions]
 cap = 6                                 # live OMP sessions at most, all roles (1-32)
+superkit_auto_update = true             # fetch and install verified Superkit releases
 credentials = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"]   # passed from the hub's environment to OMP
 
 # Cataly's chat session, on a configured model.

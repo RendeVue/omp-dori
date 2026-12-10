@@ -57,6 +57,8 @@ const RESERVED_FLAGS: [&str; 23] = [
 pub(crate) struct SessionSettings {
     /// Live OMP children at most, roles included (1-32).
     pub(crate) cap: u32,
+    /// Whether the gateway may fetch and install a managed Superkit release.
+    pub(crate) superkit_auto_update: bool,
     /// Environment variable names passed from the hub to OMP children (provider credentials).
     pub(crate) credentials: Vec<String>,
     /// Owner-approved extra flags, each `--name` or `--name=value`.
@@ -103,6 +105,7 @@ impl Default for SessionSettings {
     fn default() -> Self {
         Self {
             cap: DEFAULT_CAP,
+            superkit_auto_update: true,
             credentials: Vec::new(),
             extra_flags: Vec::new(),
             spend_phrases: Vec::new(),
@@ -491,6 +494,7 @@ pub(super) fn parse(
     warnings: &mut Vec<String>,
 ) {
     if let Some(mut s) = root.table(errors, "sessions") {
+        sessions.superkit_auto_update = s.bool(errors, "superkit_auto_update").unwrap_or(true);
         if let Some(cap) = s.integer(errors, "cap", 1, 32) {
             sessions.cap = u32::try_from(cap).unwrap_or(DEFAULT_CAP);
         }

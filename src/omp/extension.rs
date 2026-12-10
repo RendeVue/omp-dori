@@ -1,9 +1,9 @@
 //! The bridge's place in OMP (DESIGN 10.6, 11.2, 12.2 C19): the extension source is compiled into
 //! this binary; a release ships it as its own asset (`cataly extension` writes it), the installer
 //! puts it next to the binary in the version folder, and OMP's global extension folder links it
-//! through the program folder's `current` link. OMP loads it from there in every process; the hub
-//! never passes `-e`. Health fails, and session starts are refused, when the link is missing or does
-//! not hold this binary's bridge.
+//! through the program folder's `current` link. OMP discovers the bridge there, independently of
+//! the managed Superkit package passed explicitly to hosted launches. Health fails, and session
+//! starts are refused, when the link is missing or does not hold this binary's bridge.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};

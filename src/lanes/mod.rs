@@ -46,7 +46,7 @@ use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard, RwLock, watch};
 use crate::config::{Config, Language};
 use crate::host::inbox::{HUB_SENDER, Mailbox, Message, Note, Receipt, ReceiptState};
 use crate::host::lead::{Events, Factory};
-use crate::host::{Control, Runtime, Status};
+use crate::host::{Control, Runtime, Status, Workflow, inbox};
 use crate::jobs::event::{Emit, EventKind, Severity};
 use crate::log;
 use crate::omp::Omp;
@@ -69,6 +69,12 @@ const WAKE_TEXT: usize = 500;
 const KICKOFF_MAX: usize = 1000;
 /// Cataly's one line after the owner's request in a work session's start, in characters.
 const NOTE_MAX: usize = 300;
+
+enum SendMode {
+    Ordinary,
+    Steer,
+    Workflow(Workflow),
+}
 
 pub(crate) type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -545,6 +551,17 @@ impl<R: Runtime> Lanes<R> {
     /// `locked` means the caller holds this work session's turn.
     async fn noted(&self, key: &str, notes: Vec<Note>, locked: bool) {
         for note in notes {
+            if let Note::Failed {
+                delivery,
+                workflow: Some(workflow),
+                reason,
+                ..
+            } = &note
+            {
+                self.tell_workflow_failure(key, *workflow, delivery, reason)
+                    .await;
+                continue;
+            }
             let Note::InDoubt {
                 delivery,
                 rows,
@@ -597,6 +614,35 @@ impl<R: Runtime> Lanes<R> {
                 continue;
             }
             self.alert_doubt(key, rows.len(), &reason).await;
+        }
+    }
+
+    async fn tell_workflow_failure(
+        &self,
+        key: &str,
+        workflow: Workflow,
+        delivery: &str,
+        reason: &str,
+    ) {
+        let lead = Mailbox {
+            target: inbox::LEAD.into(),
+            store: self.env.store.clone(),
+        };
+        let notice = Message {
+            sender: HUB_SENDER.into(),
+            text: crate::host::headless::literal_work(&format!(
+                "[workflow delivery failed] Work session {key}: managed {} did not run \
+                 (delivery {delivery}): {reason}. The brief was not sent as ordinary work.",
+                workflow.name(),
+            )),
+            urgent: true,
+            owner: false,
+            identity: Some(format!("workflow-failed:{delivery}")),
+            request_id: None,
+        };
+        match lead.admit(&notice).await {
+            Ok(_) => (self.env.lead_nudge)(),
+            Err(error) => log::warn("workflow failure notice not stored", &[("error", &error)]),
         }
     }
 
@@ -766,7 +812,7 @@ impl<R: Runtime> Lanes<R> {
                     p::TEXT.some(input)?,
                     p::REVISION.text(input),
                     p::ID.text(input),
-                    p::STEER.flag(input),
+                    Self::send_mode(&caller, input)?,
                 )
                 .await?,
             ),
@@ -1275,13 +1321,21 @@ impl<R: Runtime> Lanes<R> {
         };
         let valid = record::validate(&open, &config.lanes).map_err(|e| errors.push(e));
         match valid {
-            Ok(valid) if errors.is_empty() => Ok(OpenChecked {
-                stored,
-                open,
-                valid,
-                kickoff,
-                owner_tag,
-            }),
+            Ok(valid) if errors.is_empty() => {
+                Self::lead_workflow(caller, input)?;
+                if valid.workflow.is_some() && valid.look_only {
+                    return Err(
+                        "managed workflows are unavailable in look-only work sessions".into(),
+                    );
+                }
+                Ok(OpenChecked {
+                    stored,
+                    open,
+                    valid,
+                    kickoff,
+                    owner_tag,
+                })
+            }
             _ => Err(errors.join("; and ")),
         }
     }
@@ -1324,6 +1378,16 @@ impl<R: Runtime> Lanes<R> {
             && let Some(result) = self.replayed_open(rid.clone(), &digest, empty).await?
         {
             return Ok(result);
+        }
+        if valid.workflow.is_some() {
+            if valid.worker.is_none()
+                && config.sessions.runtime == crate::config::session::RuntimeKind::Tern
+            {
+                return Err("managed workflows need a headless work session".into());
+            }
+            if !crate::omp::superkit::enabled(&self.env.store).await? {
+                return Err("managed Superkit is off; omit workflow for ordinary work".into());
+            }
         }
         if let Some((q, _)) =
             docs::get::<queue::Queued>(&self.env.store, docs::QUEUED, &valid.key).await?
@@ -1447,6 +1511,7 @@ impl<R: Runtime> Lanes<R> {
             thinking: v.thinking.clone(),
             origin: v.origin.clone(),
             look_only: v.look_only,
+            workflow: v.workflow,
             ceilings: record::Ceilings::default(),
             worktrees: Vec::new(),
             state: State::Starting,
@@ -1891,10 +1956,11 @@ impl<R: Runtime> Lanes<R> {
         text: &str,
         identity: &str,
         deadline: Instant,
+        workflow: Option<Workflow>,
     ) -> Result<ReceiptState, String> {
         let mailbox = self.mailbox(key);
         let message = Message {
-            sender: HUB_SENDER.into(),
+            sender: workflow.map_or_else(|| HUB_SENDER.into(), inbox::workflow_sender),
             text: text.to_string(),
             urgent: true,
             owner: false,
@@ -1927,7 +1993,7 @@ impl<R: Runtime> Lanes<R> {
         text: &str,
         revision: Option<&str>,
         id: Option<&str>,
-        steer: bool,
+        mode: SendMode,
     ) -> Result<String, String> {
         let turn = self.turn(key).await?;
         let (rec, rev) = self.load(key).await?;
@@ -1942,14 +2008,25 @@ impl<R: Runtime> Lanes<R> {
         }
         // Looking up an earlier request writes nothing to OMP, even if its process has exited.
         let mailbox = self.mailbox(key);
+        let sender = match mode {
+            SendMode::Workflow(workflow) => inbox::workflow_sender(workflow),
+            _ => "lead".into(),
+        };
         if let Some(id) = id
             && let Ok(Some(found)) = {
                 let (t, i) = (key.to_string(), id.to_string());
                 self.env.store.read(move |r| r.receipt(&t, &i)).await
             }
         {
-            if steer && found.digest != crate::host::inbox::digest("steer", text) {
-                return Err("this request ID was used before with different text".into());
+            let digest = if matches!(mode, SendMode::Steer) {
+                inbox::digest("steer", text)
+            } else {
+                inbox::prompt_digest(&sender, text)
+            };
+            if found.digest != digest {
+                return Err(
+                    "this request ID was used before with different text or workflow".into(),
+                );
             }
             let state = match found.inbox_id {
                 Some(row) => mailbox.receipt(Some(id.to_string()), row).await.state,
@@ -1960,11 +2037,22 @@ impl<R: Runtime> Lanes<R> {
         let session = self
             .session(key)
             .ok_or("the work session is not confirmed live")?;
-        if steer {
+        if matches!(mode, SendMode::Steer) {
             return self.steer(&rec, session.as_ref(), text, id).await;
         }
+        if let SendMode::Workflow(workflow) = mode {
+            if !crate::omp::superkit::enabled(&self.env.store).await? {
+                return Err("managed Superkit is off; omit workflow for ordinary work".into());
+            }
+            if rec.look_only || !session.workflows().await.contains(&workflow) {
+                return Err(format!(
+                    "this lane does not advertise managed {}",
+                    workflow.name()
+                ));
+            }
+        }
         let message = Message {
-            sender: "lead".into(),
+            sender,
             text: text.to_string(),
             urgent: true,
             owner: false,
@@ -1984,6 +2072,29 @@ impl<R: Runtime> Lanes<R> {
         };
         self.nudge.notify_one();
         Ok(format!("{state:?}").to_lowercase())
+    }
+
+    fn lead_workflow(caller: &Caller, input: &Value) -> Result<Option<Workflow>, String> {
+        let Some(value) = p::WORKFLOW.raw(input) else {
+            return Ok(None);
+        };
+        if *caller != Caller::Lead {
+            return Err("only the lead may select a managed workflow".into());
+        }
+        value
+            .as_str()
+            .and_then(Workflow::parse)
+            .map(Some)
+            .ok_or_else(|| "workflow must name one managed Superkit workflow".into())
+    }
+
+    fn send_mode(caller: &Caller, input: &Value) -> Result<SendMode, String> {
+        match (Self::lead_workflow(caller, input)?, p::STEER.flag(input)) {
+            (Some(_), true) => Err("workflow cannot be combined with steer".into()),
+            (Some(workflow), false) => Ok(SendMode::Workflow(workflow)),
+            (None, true) => Ok(SendMode::Steer),
+            (None, false) => Ok(SendMode::Ordinary),
+        }
     }
 
     /// Steers once with a durable receipt. The caller holds the lane's turn (LANE req. 33).

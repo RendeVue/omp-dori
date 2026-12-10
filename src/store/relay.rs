@@ -5,7 +5,8 @@
 
 use rusqlite::{OptionalExtension, Row, Transaction, params};
 
-use super::Reads;
+use super::lead::{self, LeadDone, SuperkitSource};
+use super::{Reads, host};
 use crate::host::inbox;
 
 /// The whole arrival queue of one relay is capped at 256 MiB (DISC-IN req. 24).
@@ -22,6 +23,8 @@ pub(crate) const OWED_WINDOW_MS: i64 = 30 * 60 * 1000;
 /// The hand-off target of an owner's stop word (`[cataly] stop_words`): recorded so the message is
 /// never taken again, handed to no session. No lane key or inbox target starts with `#`.
 pub(crate) const STOP_TARGET: &str = "#stop";
+/// A local control hand-off, not a lead request; only its already-stored receipt is posted.
+pub(crate) const SUPERKIT_TARGET: &str = "#superkit";
 /// Retry eligibility is separate from whether the owner has received a confirmed answer.
 const OWED_OUTSTANDING: &str = "o.settled_ms IS NULL";
 /// A request's done mark is recorded as a read mark under the request's message with this suffix,
@@ -108,6 +111,26 @@ pub(crate) struct OwedRow {
     pub(crate) settled_ms: Option<i64>,
 }
 
+/// A new lead hand-off's owed words and strictly scoped proof for a Superkit citation.
+#[derive(Debug, Clone)]
+pub(crate) struct OwedReply {
+    pub(crate) text: String,
+    pub(crate) original_owner_sent_ms: Option<i64>,
+    /// Only present if the relay removed its own address from the words.
+    pub(crate) superkit_text: Option<String>,
+}
+
+#[cfg(test)]
+impl From<&str> for OwedReply {
+    fn from(text: &str) -> Self {
+        Self {
+            text: text.into(),
+            original_owner_sent_ms: None,
+            superkit_text: None,
+        }
+    }
+}
+
 /// Counts for `cataly status discord`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct Counts {
@@ -184,7 +207,18 @@ pub(crate) enum RelayWrite {
         target: String,
         request_id: String,
         digest: String,
-        owed: Option<String>,
+        owed: Option<OwedReply>,
+    },
+    /// Takes the queued control, commits the setting if admitted, and queues its receipt.
+    SuperkitCommand {
+        source: SuperkitSource,
+        seq: i64,
+        request_id: String,
+        digest: String,
+        /// No setting for a usage hint or an owner-only response.
+        setting: Option<(bool, i64)>,
+        accepted: Result<Vec<(String, String)>, String>,
+        refused: Result<Vec<(String, String)>, String>,
     },
     /// The queue item is finished: removed, the position moved, and the hand-off (if any) set to
     /// `state` (DISC-IN req. 49).
@@ -303,6 +337,8 @@ pub(crate) enum RelayDone {
     Released(Vec<(String, String)>),
     /// [`RelayWrite::Keep`]: whether the hand-off is still there and its request not deleted.
     Kept(bool),
+    /// The queued command is finished, but its selected receipt could not be rendered.
+    ControlUnpostable(String),
 }
 
 /// One stored earlier-conversation row.
@@ -563,6 +599,7 @@ pub(super) fn write(
         | RelayWrite::Pass { .. }
         | RelayWrite::Arrive { .. }
         | RelayWrite::Handed { .. } => write_rows(tx, change, now),
+        RelayWrite::SuperkitCommand { .. } => write_superkit(tx, change, now),
         RelayWrite::Finish { .. }
         | RelayWrite::Doubt { .. }
         | RelayWrite::Hold { .. }
@@ -657,17 +694,26 @@ fn write_rows(tx: &Transaction<'_>, change: &RelayWrite, now: i64) -> rusqlite::
             digest,
             owed,
         } => {
-            tx.execute(
+            let inserted = tx.execute(
                 "INSERT OR IGNORE INTO handoffs (relay, room, message, seq, target, request_id, digest, \
                  state, answer, created_ms, updated_ms) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'handed', 'waiting', ?8, ?8)",
                 params![relay, room, message, seq, target, request_id, digest, now],
             )?;
-            if let Some(text) = owed {
+            if let Some(owed) = owed {
                 tx.execute(
-                    "INSERT OR IGNORE INTO owed_replies (relay, room, message, admitted_ms, text) \
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![relay, room, message, now, text],
+                    "INSERT OR IGNORE INTO owed_replies
+                     (relay, room, message, admitted_ms, text, original_owner_sent_ms, superkit_text) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        relay,
+                        room,
+                        message,
+                        now,
+                        owed.text,
+                        owed.original_owner_sent_ms.filter(|_| inserted != 0),
+                        owed.superkit_text.as_ref().filter(|_| inserted != 0)
+                    ],
                 )?;
                 // When the owner last wrote, for the away digest (OJ req. 50).
                 tx.execute(
@@ -680,6 +726,129 @@ fn write_rows(tx: &Transaction<'_>, change: &RelayWrite, now: i64) -> rusqlite::
         }
         _ => Ok(RelayDone::Done),
     }
+}
+
+fn write_superkit(
+    tx: &Transaction<'_>,
+    change: &RelayWrite,
+    now: i64,
+) -> rusqlite::Result<RelayDone> {
+    let RelayWrite::SuperkitCommand {
+        source,
+        seq,
+        request_id,
+        digest,
+        setting,
+        accepted,
+        refused,
+    } = change
+    else {
+        return Err(rusqlite::Error::InvalidQuery);
+    };
+    let SuperkitSource {
+        relay,
+        room,
+        message,
+    } = source;
+    let queued: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM arrival_queue WHERE relay = ?1 AND room = ?2 AND message = ?3)",
+        params![relay, room, message],
+        |r| r.get(0),
+    )?;
+    if !queued {
+        return Ok(RelayDone::Done);
+    }
+    let parts = if let Some((enabled, sent_ms)) = setting {
+        match lead::set_superkit(tx, source, *sent_ms, *enabled, false, now)? {
+            LeadDone::Done => accepted,
+            LeadDone::Refused(_) => refused,
+            LeadDone::Count(_) => return Err(rusqlite::Error::InvalidQuery),
+        }
+    } else {
+        accepted
+    };
+    write_rows(
+        tx,
+        &RelayWrite::Handed {
+            relay: relay.clone(),
+            room: room.clone(),
+            message: message.clone(),
+            seq: *seq,
+            target: SUPERKIT_TARGET.into(),
+            request_id: request_id.clone(),
+            digest: digest.clone(),
+            owed: None,
+        },
+        now,
+    )?;
+    let outcome = match parts {
+        Ok(parts) => {
+            write_replies(
+                tx,
+                &RelayWrite::Outbox {
+                    relay: relay.clone(),
+                    room: room.clone(),
+                    source: message.clone(),
+                    parts: parts.clone(),
+                    to: None,
+                    files: None,
+                },
+                now,
+            )?;
+            RelayDone::Done
+        }
+        Err(why) => {
+            write_marks(
+                tx,
+                &RelayWrite::Answer {
+                    relay: relay.clone(),
+                    room: room.clone(),
+                    message: message.clone(),
+                    answer: "dropped".into(),
+                },
+                now,
+            )?;
+            RelayDone::ControlUnpostable(why.clone())
+        }
+    };
+    write_queue(
+        tx,
+        &RelayWrite::Finish {
+            relay: relay.clone(),
+            room: room.clone(),
+            message: message.clone(),
+            state: Some("delivered".into()),
+        },
+        now,
+    )?;
+    Ok(outcome)
+}
+
+/// A citation must be in the newest delivery and in the conversation bound to the lead now.
+/// Match the transcript identity, not the launch handle, so reopening that conversation works.
+pub(super) fn superkit_current(
+    tx: &Transaction<'_>,
+    source: &SuperkitSource,
+    sent_ms: i64,
+) -> rusqlite::Result<bool> {
+    tx.query_row(
+        &format!(
+            "SELECT EXISTS (SELECT 1 FROM handoffs h JOIN owed_replies o USING (relay, room, message) \
+             JOIN receipts r ON (r.target, r.request_id) = (h.target, h.request_id) \
+             JOIN inbox i ON i.id = r.inbox_id \
+             JOIN deliveries d ON d.id = i.delivery_id \
+             JOIN lead_anchor a ON a.singleton = 1 \
+             JOIN lead_bindings b ON (b.handle, b.session_id, b.session_file) = \
+                 (a.handle, d.session_id, d.session_file) \
+             WHERE h.target = ?1 AND h.relay = ?2 AND h.room = ?3 AND h.message = ?4 \
+             AND o.original_owner_sent_ms = ?5 AND o.settled_ms IS NULL \
+             AND h.state IN ('handed', 'delivered') AND h.answer = 'waiting' \
+             AND i.state IN ('sent', 'delivered') AND d.id = ({}))",
+            host::NEWEST_DELIVERY
+        ),
+        params![inbox::LEAD, source.relay, source.room, source.message, sent_ms],
+        |r| r.get(0),
+    )
 }
 
 fn write_queue(tx: &Transaction<'_>, change: &RelayWrite, now: i64) -> rusqlite::Result<RelayDone> {
@@ -1041,6 +1210,7 @@ pub(super) fn maintain(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<()> {
         &format!(
             "{TIMED} DELETE FROM handoffs AS h WHERE h.updated_ms < ?1 AND h.state = 'delivered' \
              AND (h.target <> ?3 OR h.answer NOT IN ('waiting', 'posting')) \
+             AND (h.target <> ?5 OR h.answer <> 'posting') \
              AND NOT EXISTS (SELECT 1 FROM arrival_queue q \
              WHERE q.relay = h.relay AND q.room = h.room AND q.message = h.message) \
              AND NOT EXISTS (SELECT 1 FROM outbox_parts p WHERE p.relay = h.relay AND p.room = h.room \
@@ -1050,7 +1220,7 @@ pub(super) fn maintain(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<()> {
              AND h.relay || ':' || h.room || '/' || h.message \
              NOT IN (SELECT ref FROM timed WHERE ref IS NOT NULL)"
         ),
-        params![old, super::coord::TIMER, inbox::LEAD, RESTART_RESULT_SUFFIX],
+        params![old, super::coord::TIMER, inbox::LEAD, RESTART_RESULT_SUFFIX, SUPERKIT_TARGET],
     )?;
     tx.execute(
         &format!(
@@ -1289,6 +1459,33 @@ impl Reads {
             .optional()
     }
 
+    /// Unlike other owner-bound operations, a Superkit citation requires explicit proof of an
+    /// original, platform-authenticated owner message. Legacy owed replies never carry it.
+    pub(crate) fn superkit_word(
+        &self,
+        source: &SuperkitSource,
+    ) -> rusqlite::Result<Option<(String, i64)>> {
+        self.0
+            .query_row(
+                "SELECT COALESCE(o.superkit_text, o.text), o.original_owner_sent_ms \
+                 FROM handoffs h JOIN owed_replies o USING (relay, room, message) \
+                 WHERE h.relay = ?1 AND h.room = ?2 AND h.message = ?3 AND h.target = ?4 \
+                 AND h.state IN ('handed', 'delivered') AND o.original_owner_sent_ms IS NOT NULL",
+                params![source.relay, source.room, source.message, inbox::LEAD],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+    }
+
+    pub(crate) fn controls_posting(&self, relay: &str) -> rusqlite::Result<Vec<HandoffRow>> {
+        let mut stmt = self.0.prepare(&format!(
+            "SELECT {HANDOFF_COLUMNS} FROM handoffs WHERE relay = ?1 AND target = ?2 \
+             AND state = 'delivered' AND answer = 'posting' ORDER BY created_ms, seq"
+        ))?;
+        stmt.query_map(params![relay, SUPERKIT_TARGET], handoff_from_row)?
+            .collect()
+    }
+
     /// Hand-offs to the lead whose answer is still to be read or posted, oldest first. A lane
     /// answers in its own thread, so its hand-offs never get a lead answer. One in doubt counts
     /// only while an answer the lead gave to it is being posted.
@@ -1411,7 +1608,7 @@ impl Reads {
         since_ms: i64,
     ) -> rusqlite::Result<Vec<HandoffRow>> {
         let mut stmt = self.0.prepare(&format!(
-            "SELECT {HANDOFF_COLUMNS} FROM handoffs h WHERE relay = ?1 AND updated_ms >= ?2 \
+            "SELECT {HANDOFF_COLUMNS} FROM handoffs h WHERE relay = ?1 AND updated_ms >= ?2 AND target <> ?4 \
              AND (answer = 'posted' OR (answer = 'posting' \
              AND EXISTS (SELECT 1 FROM outbox_parts o WHERE o.relay = h.relay AND o.room = h.room \
              AND o.source = h.message AND o.turn = 0 AND o.state = 'confirmed') \
@@ -1420,8 +1617,11 @@ impl Reads {
              AND NOT EXISTS (SELECT 1 FROM read_marks m WHERE m.relay = h.relay \
              AND m.room = h.room AND m.message = h.message || ?3) ORDER BY created_ms, seq"
         ))?;
-        stmt.query_map(params![relay, since_ms, DONE_MARK], handoff_from_row)?
-            .collect()
+        stmt.query_map(
+            params![relay, since_ms, DONE_MARK, SUPERKIT_TARGET],
+            handoff_from_row,
+        )?
+        .collect()
     }
 
     /// All outstanding owed replies, across relays and without an admission-time cutoff, and the

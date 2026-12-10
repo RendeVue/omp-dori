@@ -45,6 +45,8 @@ pub(crate) struct Launch<'a> {
     pub(crate) overlay: &'a Path,
     /// Role instructions file (`--append-system-prompt`).
     pub(crate) instructions: Option<&'a Path>,
+    /// The verified managed extension directory, when selected for this process.
+    pub(crate) superkit: Option<&'a Path>,
     /// Owner-approved extra flags, already validated by the config.
     pub(crate) extra: &'a [String],
     /// Tool policy role; transport does not alter the policy.
@@ -87,11 +89,22 @@ impl Launch<'_> {
         if let Some(file) = self.instructions {
             argv.push(format!("--append-system-prompt={}", file.display()));
         }
+        if let Some(directory) = self.superkit.filter(|_| self.role != Role::LookOnly) {
+            argv.extend(["-e".into(), directory.display().to_string()]);
+        }
         if let Some(tools) = tools::selection(self.role) {
             argv.push(format!("--tools={tools}"));
         }
         argv
     }
+}
+
+/// A prompt hint for the bridge, not permission to invoke a workflow or change the setting.
+pub(crate) fn superkit_pin(loaded: bool) -> (&'static str, String) {
+    (
+        "CATALY_MANAGED_SUPERKIT",
+        if loaded { "on" } else { "off" }.into(),
+    )
 }
 
 /// The child environment beyond the runner's pass-through list (HOST req. 21-22): the probe's
@@ -243,6 +256,7 @@ mod tests {
             target: &target,
             overlay: Path::new("/o.yml"),
             instructions: Some(Path::new("/lead.md")),
+            superkit: None,
             extra: &extra,
             role: Role::Lead,
         };
@@ -261,6 +275,43 @@ mod tests {
                 "--append-system-prompt=/lead.md"
             ]
         );
+    }
+
+    #[test]
+    fn managed_superkit_is_explicit_and_never_offered_to_look_only() {
+        let target = Target::Fresh("/sessions".into());
+        let extra = ["-e".to_string(), "/owner/extensions".to_string()];
+        let mut launch = Launch {
+            exe: Path::new("/bin/omp"),
+            model: "p/m",
+            thinking: None,
+            target: &target,
+            overlay: Path::new("/overlay.yml"),
+            instructions: None,
+            superkit: Some(Path::new("/managed/superkit runtime")),
+            extra: &extra,
+            role: Role::Lane,
+        };
+        let additions = |argv: Vec<String>| {
+            argv.windows(2)
+                .filter(|pair| pair.first().is_some_and(|flag| flag == "-e"))
+                .map(<[String]>::to_vec)
+                .collect::<Vec<_>>()
+        };
+        let enabled = [
+            ["-e", "/owner/extensions"],
+            ["-e", "/managed/superkit runtime"],
+        ];
+        assert_eq!(additions(launch.argv()), enabled);
+        assert_eq!(additions(launch.tui_argv()), enabled);
+
+        launch.superkit = None;
+        let owner_extensions = [["-e", "/owner/extensions"]];
+        assert_eq!(additions(launch.argv()), owner_extensions);
+
+        launch.superkit = Some(Path::new("/managed/superkit runtime"));
+        launch.role = Role::LookOnly;
+        assert_eq!(additions(launch.argv()), owner_extensions);
     }
 
     /// The pins a launch reads from this overlay.
