@@ -23,6 +23,9 @@ const CHECK_EVERY: Duration = Duration::from_mins(10);
 const RETRY_WHEN_OFF: Duration = Duration::from_secs(5);
 /// A missing proof may delay a local launch only briefly.
 const LOCAL_PROBE_LIMIT: Duration = Duration::from_secs(3);
+/// Local verification plus two 1 s exit waits and 2 s to drain the command's pipes.
+pub(crate) const LOCAL_PREPARE_LIMIT: Duration =
+    LOCAL_PROBE_LIMIT.saturating_add(Duration::from_secs(4));
 /// Workers can also need to download the pinned release.
 pub(crate) const WORKER_PREPARE_LIMIT: Duration = Duration::from_secs(20);
 

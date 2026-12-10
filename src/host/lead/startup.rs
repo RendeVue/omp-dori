@@ -3,7 +3,9 @@
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use tokio::time::Instant;
 
+use crate::host::StartError;
 pub(crate) use crate::store::host::episode::Begin;
 use crate::sys::backoff::Backoff;
 
@@ -23,14 +25,63 @@ pub(crate) const RETRY_DELAYS: [Duration; 5] = {
     ]
 };
 
-/// Suspend the stock deadline while independently bounded optional preparation runs.
+/// Convert the persisted wall-clock end once; the attempt measures elapsed work monotonically.
+pub(crate) fn episode_deadline(deadline_ms: i64) -> Instant {
+    let now = Instant::now();
+    let remaining = deadline_ms.saturating_sub(crate::sys::now_ms());
+    now + Duration::from_millis(u64::try_from(remaining).unwrap_or(0))
+}
+
+fn episode_exhausted() -> StartError {
+    StartError::Startup {
+        stage: StartupStage::Prepare,
+        outcome: StartupOutcome::Rejected,
+        cleanup: Cleanup::NotSpawned,
+        detail: "300 s recovery episode has no startup and cleanup budget remaining".into(),
+    }
+}
+
+/// Admit a full stock attempt with its cleanup, or refuse before a child can spawn.
+pub(crate) fn stock_deadline(episode: Option<Instant>) -> Result<Instant, StartError> {
+    let deadline = Instant::now() + STARTUP_BUDGET;
+    if episode.is_some_and(|end| deadline + STARTUP_CLEANUP_BUDGET > end) {
+        return Err(episode_exhausted());
+    }
+    Ok(deadline)
+}
+
+/// Suspend the stock deadline only when the entire optional step fits outside it and its cleanup.
 pub(crate) async fn outside_stock_budget<T>(
-    deadline: tokio::time::Instant,
-    prepare: impl Future<Output = T>,
-) -> (T, tokio::time::Instant) {
-    let began = tokio::time::Instant::now();
-    let result = prepare.await;
-    (result, deadline + began.elapsed())
+    deadline: Instant,
+    episode: Option<Instant>,
+    limit: Duration,
+    prepare: impl Future<Output = Result<Option<T>, StartError>>,
+) -> Result<(Option<T>, Instant), StartError> {
+    if episode.is_some_and(|end| deadline + STARTUP_CLEANUP_BUDGET + limit > end) {
+        return Ok((None, deadline));
+    }
+    let began = Instant::now();
+    let package = prepare.await?;
+    let deadline = deadline + began.elapsed();
+    if episode.is_some_and(|end| deadline + STARTUP_CLEANUP_BUDGET > end) {
+        return Err(episode_exhausted());
+    }
+    Ok((package, deadline))
+}
+
+/// Preserve cancellation even if optional preparation was skipped without polling its future.
+pub(crate) fn check_spawn_cancel(
+    cancel: &tokio::sync::watch::Receiver<bool>,
+) -> Result<(), StartError> {
+    if *cancel.borrow() || cancel.has_changed().is_err() {
+        return Err(StartError::Startup {
+            stage: StartupStage::Spawn,
+            outcome: StartupOutcome::Cancelled,
+            cleanup: Cleanup::NotSpawned,
+            detail: "startup cancelled before spawn".into(),
+        });
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -84,7 +135,7 @@ impl Recovery<'_> {
         &self,
         session_id: &str,
         mut cancel: tokio::sync::watch::Receiver<bool>,
-    ) -> Result<(), String> {
+    ) -> Result<crate::store::host::episode::Episode, String> {
         let episode = self.begin(session_id, Begin::Renew).await?;
         if let Some(next) = episode.next_ms {
             let wait = Duration::from_millis(
@@ -95,9 +146,9 @@ impl Recovery<'_> {
                 () = cancelled(&mut cancel) => return Err("startup retry cancelled".into()),
                 () = tokio::time::sleep(wait) => {},
             }
-            self.begin(session_id, Begin::Continue).await?;
+            return self.begin(session_id, Begin::Continue).await;
         }
-        Ok(())
+        Ok(episode)
     }
 
     pub(crate) async fn begin(

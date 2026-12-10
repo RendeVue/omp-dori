@@ -1068,9 +1068,7 @@ mod tests {
         })
     }
 
-    #[tokio::test]
-    async fn reopening_keeps_managed_and_ordinary_work_distinct() {
-        let (store, writer, dir) = open_temp("workflow-rollback");
+    async fn write_rollback_witness(store: &Store) {
         let managed = workflow_sender(Workflow::SuperPlan);
         for (id, sender, brief, sent) in [
             (
@@ -1125,6 +1123,12 @@ mod tests {
                 HostDone::Admitted(Admitted::Stored(_))
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn reopening_keeps_managed_and_ordinary_work_distinct() {
+        let (store, writer, dir) = open_temp("workflow-rollback");
+        write_rollback_witness(&store).await;
         drop(store);
         writer.join().unwrap().unwrap();
 

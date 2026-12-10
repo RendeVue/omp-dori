@@ -196,15 +196,8 @@ impl Runtime for Headless {
         spec: StartSpec,
         cancel: watch::Receiver<bool>,
     ) -> Result<(Arc<Session>, Started), StartError> {
-        if *cancel.borrow() {
-            return Err(StartError::Startup {
-                stage: StartupStage::Spawn,
-                outcome: StartupOutcome::Cancelled,
-                cleanup: Cleanup::NotSpawned,
-                detail: "startup cancelled before spawn".into(),
-            });
-        }
-        let deadline = tokio::time::Instant::now() + STARTUP_BUDGET;
+        super::startup::check_spawn_cancel(&cancel)?;
+        let deadline = super::startup::stock_deadline(spec.recovery_deadline)?;
         let token = super::random_hex(16);
         self.links.issue(&token, &spec);
         if let Some(worker) = spec.worker.clone() {
@@ -269,10 +262,12 @@ impl Headless {
         let mut pins = crate::omp::launch::policy_env(&overlay).map_err(StartError::Refused)?;
         let (package, deadline) = super::startup::outside_stock_budget(
             deadline,
+            spec.recovery_deadline,
+            superkit::LOCAL_PREPARE_LIMIT,
             superkit::selected_for_omp(&self.store, &self.state, role, &self.exe, &mut cancel),
         )
-        .await;
-        let package = package?;
+        .await?;
+        super::startup::check_spawn_cancel(&cancel)?;
         pins.push(crate::omp::launch::superkit_pin(package.is_some()));
         let argv = Launch {
             exe: &self.exe,
@@ -401,61 +396,13 @@ impl Headless {
         mut cancel: watch::Receiver<bool>,
         owner: &mut Option<super::lead::ownership::Ownership>,
     ) -> Result<(Arc<Session>, Started), StartError> {
-        let not_spawned = |outcome, detail: String| StartError::Startup {
-            stage: StartupStage::Spawn,
-            outcome,
-            cleanup: Cleanup::NotSpawned,
-            detail,
-        };
-        // No session OMP runs on the worker before `spawn`, so either ends preparation outright.
-        let prepared = tokio::select! {
-            biased;
-            () = super::startup::cancelled(&mut cancel) => Err(not_spawned(
-                StartupOutcome::Cancelled,
-                "startup cancelled before spawn".into(),
-            )),
-            prepared = tokio::time::timeout_at(deadline, self.prepare_remote(&spec, worker)) => {
-                prepared.unwrap_or_else(|_| Err(not_spawned(
-                    StartupOutcome::Timeout,
-                    format!("{worker}: the startup deadline passed before spawn"),
-                )))
-            }
-        };
-        let PreparedRemote {
+        let RemoteLaunch {
             link,
-            target,
-            overlay,
-            instructions,
-            mut pins,
-        } = prepared?;
-        let role = spec.tool_role();
-        let (superkit, deadline) = super::startup::outside_stock_budget(deadline, async {
-            tokio::select! {
-                biased;
-                () = super::startup::cancelled(&mut cancel) => Err(not_spawned(
-                    StartupOutcome::Cancelled,
-                    "startup cancelled before spawn".into(),
-                )),
-                package = self.prepare_remote_superkit(&link, role) => Ok(package),
-            }
-        })
-        .await;
-        let superkit = superkit?;
-        let argv = Launch {
-            exe: Path::new("omp"),
-            model: &spec.model,
-            thinking: spec.thinking.as_deref(),
-            target: &target,
-            overlay: &overlay,
-            instructions: instructions.as_deref(),
-            superkit: superkit.as_deref(),
-            extra: &self.extra_flags,
-            role,
-        }
-        .argv();
-        // Only the worker's OMP profile and logins, with pins that outrank its own `.env`.
-        pins.push(crate::omp::launch::superkit_pin(superkit.is_some()));
-        let env = worker_env(token, pins);
+            argv,
+            env,
+            workflow_package,
+            deadline,
+        } = Box::pin(self.remote_launch(&spec, worker, token, deadline, &mut cancel)).await?;
         let cwd = spec.cwd.display().to_string();
         // Once the request may have reached the worker, a deadline or cancellation is unknown
         // ownership, not a refusal. The durable token remains available for reconciliation.
@@ -506,13 +453,85 @@ impl Headless {
                     .await);
             }
         };
-        let settings = self.settings(
-            deadline,
-            cancel,
-            owner.take(),
-            superkit.filter(|_| role == crate::omp::tools::Role::Lane),
-        );
+        let settings = self.settings(deadline, cancel, owner.take(), workflow_package);
         Session::bind(rpc, rx, Proc::Remote(Box::new(remote)), spec, settings).await
+    }
+
+    /// Complete required worker setup, then optionally prepare the package, before any spawn.
+    async fn remote_launch(
+        &self,
+        spec: &StartSpec,
+        worker: &str,
+        token: &str,
+        deadline: tokio::time::Instant,
+        cancel: &mut watch::Receiver<bool>,
+    ) -> Result<RemoteLaunch, StartError> {
+        let not_spawned = |outcome, detail: String| StartError::Startup {
+            stage: StartupStage::Spawn,
+            outcome,
+            cleanup: Cleanup::NotSpawned,
+            detail,
+        };
+        // No session OMP runs on the worker before `spawn`, so either ends preparation outright.
+        let prepared = tokio::select! {
+            biased;
+            () = super::startup::cancelled(cancel) => Err(not_spawned(
+                StartupOutcome::Cancelled,
+                "startup cancelled before spawn".into(),
+            )),
+            prepared = tokio::time::timeout_at(deadline, self.prepare_remote(spec, worker)) => {
+                prepared.unwrap_or_else(|_| Err(not_spawned(
+                    StartupOutcome::Timeout,
+                    format!("{worker}: the startup deadline passed before spawn"),
+                )))
+            }
+        };
+        let PreparedRemote {
+            link,
+            target,
+            overlay,
+            instructions,
+            mut pins,
+        } = prepared?;
+        let role = spec.tool_role();
+        let (superkit, deadline) = super::startup::outside_stock_budget(
+            deadline,
+            spec.recovery_deadline,
+            superkit::WORKER_PREPARE_LIMIT,
+            async {
+                tokio::select! {
+                    biased;
+                    () = super::startup::cancelled(cancel) => Err(not_spawned(
+                        StartupOutcome::Cancelled,
+                        "startup cancelled before spawn".into(),
+                    )),
+                    package = self.prepare_remote_superkit(&link, role) => Ok(package),
+                }
+            },
+        )
+        .await?;
+        super::startup::check_spawn_cancel(cancel)?;
+        let argv = Launch {
+            exe: Path::new("omp"),
+            model: &spec.model,
+            thinking: spec.thinking.as_deref(),
+            target: &target,
+            overlay: &overlay,
+            instructions: instructions.as_deref(),
+            superkit: superkit.as_deref(),
+            extra: &self.extra_flags,
+            role,
+        }
+        .argv();
+        // Only the worker's OMP profile and logins, with pins that outrank its own `.env`.
+        pins.push(crate::omp::launch::superkit_pin(superkit.is_some()));
+        Ok(RemoteLaunch {
+            link,
+            argv,
+            env: worker_env(token, pins),
+            workflow_package: superkit.filter(|_| role == crate::omp::tools::Role::Lane),
+            deadline,
+        })
     }
 
     /// What a start on `worker` runs. No session OMP runs yet, so a failure is a refusal.
@@ -625,6 +644,14 @@ struct PreparedRemote {
     overlay: PathBuf,
     instructions: Option<PathBuf>,
     pins: Vec<(&'static str, String)>,
+}
+
+struct RemoteLaunch {
+    link: Arc<crate::worker::link::Link>,
+    argv: Vec<String>,
+    env: Vec<(String, String)>,
+    workflow_package: Option<PathBuf>,
+    deadline: tokio::time::Instant,
 }
 
 /// The start error of a `spawn` that gave no attempt to talk to, with what its answer proves about

@@ -52,6 +52,7 @@ impl<R: Runtime> Lanes<R> {
             thinking: rec.thinking.clone(),
             target,
             expected_id: expected,
+            recovery_deadline: None,
             instructions: None,
             look_only: rec.look_only,
             worker: rec.worker.clone(),

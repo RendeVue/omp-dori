@@ -62,6 +62,8 @@ pub(crate) struct StartSpec {
     pub(crate) target: Target,
     /// The OMP session ID a resume must bind (HOST req. 10).
     pub(crate) expected_id: Option<String>,
+    /// The current persisted recovery episode's end on the monotonic clock; absent for a fresh start.
+    pub(crate) recovery_deadline: Option<tokio::time::Instant>,
     pub(crate) instructions: Option<PathBuf>,
     /// The inspection profile of a review lane (OPC-46), rendered by the hosted-tool policy.
     pub(crate) look_only: bool,

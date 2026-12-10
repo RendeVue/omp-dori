@@ -10,6 +10,26 @@ struct Delays {
     change_identity: bool,
 }
 
+async fn setup(
+    deadline: tokio::time::Instant,
+    required_setup: Duration,
+    optional_preparation: Duration,
+) -> tokio::time::Instant {
+    if !required_setup.is_zero() {
+        tokio::time::sleep(required_setup).await;
+    }
+    let (_, deadline) =
+        crate::host::startup::outside_stock_budget(deadline, None, optional_preparation, async {
+            if !optional_preparation.is_zero() {
+                tokio::time::sleep(optional_preparation).await;
+            }
+            Ok(None::<()>)
+        })
+        .await
+        .unwrap();
+    deadline
+}
+
 async fn start(
     delays: Delays,
     required_setup: Duration,
@@ -17,16 +37,7 @@ async fn start(
 ) -> (Result<Started, StartError>, Duration) {
     let (client, server) = tokio::io::duplex(4096);
     let began = tokio::time::Instant::now();
-    let deadline = began + STARTUP_BUDGET;
-    if !required_setup.is_zero() {
-        tokio::time::sleep(required_setup).await;
-    }
-    let ((), deadline) = crate::host::startup::outside_stock_budget(deadline, async {
-        if !optional_preparation.is_zero() {
-            tokio::time::sleep(optional_preparation).await;
-        }
-    })
-    .await;
+    let deadline = setup(began + STARTUP_BUDGET, required_setup, optional_preparation).await;
     let peer = tokio::spawn(async move {
         let (read, mut write) = tokio::io::split(server);
         tokio::time::sleep(Duration::from_secs(delays.factory)).await;
@@ -170,6 +181,51 @@ async fn slow_optional_preparation_does_not_take_time_from_stock_binding() {
             assert_eq!(result.is_ok(), accepted, "{result:?}");
             assert_eq!(elapsed, Duration::from_secs(optional + stock.min(60)));
         }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn recovery_keeps_stock_time_and_cleanup_before_its_persisted_end() {
+    use crate::host::startup::{STARTUP_CLEANUP_BUDGET, outside_stock_budget, stock_deadline};
+
+    for limit in [
+        superkit::LOCAL_PREPARE_LIMIT,
+        superkit::WORKER_PREPARE_LIMIT,
+    ] {
+        let began = tokio::time::Instant::now();
+        let stock = STARTUP_BUDGET + STARTUP_CLEANUP_BUDGET;
+        let insufficient = began + stock - Duration::from_millis(1);
+        assert!(matches!(
+            stock_deadline(Some(insufficient)),
+            Err(StartError::Startup {
+                cleanup: Cleanup::NotSpawned,
+                ..
+            })
+        ));
+        let near_end = began + stock + limit - Duration::from_millis(1);
+        let deadline = stock_deadline(Some(near_end)).unwrap();
+        let (package, unchanged) = outside_stock_budget(deadline, Some(near_end), limit, async {
+            unreachable!("optional work does not fit beside stock and cleanup")
+        })
+        .await
+        .unwrap();
+        assert_eq!(package, None::<()>);
+        assert_eq!(unchanged - began, STARTUP_BUDGET);
+        assert_eq!(began.elapsed(), Duration::ZERO);
+
+        let end = began + stock + limit;
+        let (package, extended) = outside_stock_budget(deadline, Some(end), limit, async {
+            tokio::time::sleep(limit).await;
+            Ok(Some(()))
+        })
+        .await
+        .unwrap();
+        assert_eq!(package, Some(()));
+        assert_eq!(extended + STARTUP_CLEANUP_BUDGET, end);
+        assert_eq!(
+            extended.saturating_duration_since(tokio::time::Instant::now()),
+            STARTUP_BUDGET
+        );
     }
 }
 
