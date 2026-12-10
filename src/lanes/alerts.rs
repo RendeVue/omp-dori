@@ -130,6 +130,10 @@ fn said(key: &str, what: &str) -> Said {
             "주인님이나 Cataly의 메시지를 아직 받지 못하고 있습니다.",
             "Messages from you or Cataly wait undelivered.",
         ),
+        "goal idle" => (
+            "목표는 진행 중인데 턴 없이 멈춰 있습니다. 확인이 필요합니다.",
+            "Its goal is active, but it has stopped taking turns; it needs a look.",
+        ),
         "delivery in doubt" => (
             "보낸 메시지가 닿았는지 확실하지 않아 다시 보내지 않았습니다.",
             "A message to it may not have arrived; it is not sent again.",
@@ -510,6 +514,36 @@ mod tests {
             .await;
         assert_eq!(rig.posts(), NO_POSTS);
         assert_eq!(rig.event().destinations, [HOME_DESTINATION]);
+    }
+
+    /// A lane with no thread has nowhere to post the last words of a turn that made no report:
+    /// Cataly hears them with its next wake, unmarked by any thread, and the owner's room gets no
+    /// post.
+    #[tokio::test]
+    async fn a_lane_without_a_thread_hands_its_last_words_to_cataly() {
+        let origin = format!("discord:{ROOM}/100000000000000099");
+        let (rig, _keep) = lane(
+            "words-threadless",
+            EN,
+            None,
+            Some(&origin),
+            Posted::Confirmed,
+        )
+        .await;
+        let turn = super::super::life::Turn {
+            after: 0,
+            until: crate::sys::now_ms(),
+            words: "Waiting on the deploy window.".into(),
+        };
+        rig.lanes.turn_words("a-1", turn).await;
+        assert_eq!(rig.posts(), NO_POSTS);
+        let event = rig.event();
+        assert_eq!(event.kind, "work.message");
+        assert!(!event.urgent, "it waits for Cataly's next wake");
+        let field = |name| crate::jobs::event::field(event.fields.as_deref(), name);
+        assert_eq!(field("turn").as_deref(), Some("ended"));
+        assert_eq!(field("thread"), None);
+        assert_eq!(event.body.as_deref(), Some("Waiting on the deploy window."));
     }
 
     /// `[lanes] owner_alerts = false` keeps non-urgent notices from the owner and marks them for

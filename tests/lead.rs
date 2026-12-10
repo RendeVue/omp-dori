@@ -9,6 +9,8 @@
 
 mod support;
 
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -146,6 +148,92 @@ fn lead_restarts_on_its_session_after_omp_exits() {
     let pids = std::fs::read_to_string(hub.root.join("bin/omp-data/pids")).unwrap();
     // The probe, then three lead processes; nothing started after the cancel.
     assert_eq!(pids.lines().count(), 4, "{pids}");
+}
+
+/// The working folder a lead session's transcript header records, real.
+fn recorded_folder(session: &Value) -> PathBuf {
+    let file = session["session_file"].as_str().unwrap();
+    let text = std::fs::read_to_string(file).unwrap();
+    let header: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+    std::fs::canonicalize(header["cwd"].as_str().unwrap()).unwrap()
+}
+
+/// Without `[cataly] cwd` a new lead works in Cataly's own folder in the home folder, made
+/// owner-only, never in the home folder itself.
+#[test]
+fn a_new_lead_without_a_folder_set_works_in_its_own_folder() {
+    let mut hub = TestHub::new("");
+    let omp = hub.install_fake("omp");
+    hub.fixture("omp", "rpc", Some(""));
+    hub.write_config(&format!(
+        "[omp]\npath = \"{}\"\n[cataly]\nmodel = \"fake/primary\"\n",
+        omp.display()
+    ));
+    hub.start();
+    let v = live(&hub, &Value::Null);
+    let folder = std::fs::canonicalize(hub.root.join("home/cataly-lead")).unwrap();
+    assert_eq!(
+        v["session"]["cwd"].as_str().map(PathBuf::from),
+        Some(folder.clone()),
+        "{v}"
+    );
+    assert_eq!(recorded_folder(&v["session"]), folder);
+    let mode = std::fs::metadata(&folder).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700);
+    assert!(hub.stop().success());
+}
+
+/// An install whose lead started in the home folder (the earlier default) and sets no folder keeps
+/// that conversation in the home folder and never makes Cataly's own; only a fresh conversation the
+/// owner asks for starts there.
+#[test]
+fn a_lead_started_in_the_home_folder_resumes_there_and_only_a_fresh_one_moves() {
+    let mut hub = TestHub::new("");
+    let omp = hub.install_fake("omp");
+    hub.fixture("omp", "rpc", Some(""));
+    let home = std::fs::canonicalize(hub.root.join("home")).unwrap();
+    let config = |cwd: &str| {
+        format!(
+            "[omp]\npath = \"{}\"\n[cataly]\nmodel = \"fake/primary\"\n{cwd}",
+            omp.display()
+        )
+    };
+    hub.write_config(&config(&format!("cwd = \"{}\"\n", home.display())));
+    hub.start();
+    let first = live(&hub, &Value::Null);
+    assert_eq!(recorded_folder(&first["session"]), home);
+    assert!(hub.stop().success());
+
+    hub.write_config(&config(""));
+    hub.start();
+    let resumed = live(&hub, &Value::Null);
+    for field in ["session_id", "session_file"] {
+        assert_eq!(
+            resumed["session"][field], first["session"][field],
+            "{resumed}"
+        );
+    }
+    assert_eq!(
+        resumed["session"]["cwd"].as_str().map(PathBuf::from),
+        Some(home.clone()),
+        "{resumed}"
+    );
+    assert!(
+        !hub.root.join("home/cataly-lead").exists(),
+        "a resume makes no folder"
+    );
+
+    assert_eq!(hub.json(&["chat", "stop", "--json"])["phase"], "stopped");
+    let started = hub.cli(&["chat", "start", "--fresh"]);
+    assert!(started.status.success(), "{started:?}");
+    let fresh = live(&hub, &Value::Null);
+    assert_ne!(
+        fresh["session"]["session_id"], first["session"]["session_id"],
+        "{fresh}"
+    );
+    let folder = std::fs::canonicalize(hub.root.join("home/cataly-lead")).unwrap();
+    assert_eq!(recorded_folder(&fresh["session"]), folder);
+    assert!(hub.stop().success());
 }
 
 /// Closing stdout does not prove OMP is done persisting its transcript. After stdin closes it
@@ -1133,7 +1221,9 @@ fn wrapped(lead: &str, sleep: Option<&str>) -> Wrapped {
              d='{d}'\n\
              case \" $* \" in\n\
              *' --version '*)\n\
-                 if [ -p \"$d/probe-gate\" ]; then cat \"$d/probe-gate\" > /dev/null; rm -f \"$d/probe-gate\"; fi ;;\n\
+                 if [ -p \"$d/probe-gate\" ] && mv \"$d/probe-gate\" \"$d/probe-gate.used\"; then\n\
+                     IFS= read -r release < \"$d/probe-gate.used\"\n\
+                 fi ;;\n\
              *' --resume='*)\n\
                  echo \"$$ resume\" >> \"$d/starts\"\n\
                  if mv \"$d/withhold\" \"$d/withhold.used\" 2>/dev/null; then cat > /dev/null; exit 1; fi\n\
@@ -1166,6 +1256,24 @@ fn wrapped(lead: &str, sleep: Option<&str>) -> Wrapped {
 }
 
 impl Wrapped {
+    /// Hold both FIFO ends before starting the hub. Releasing a gate never needs to open a writer
+    /// against a reader the version deadline may already have killed.
+    fn probe_gate(&self) -> (std::os::fd::OwnedFd, std::fs::File) {
+        use rustix::fs::{Mode, OFlags, open};
+        let path = self.wrap.join("probe-gate");
+        assert!(
+            Command::new("mkfifo")
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let flags = OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let reader = open(&path, OFlags::RDONLY | flags, Mode::empty()).unwrap();
+        let writer = open(&path, OFlags::WRONLY | flags, Mode::empty()).unwrap();
+        (reader, writer.into())
+    }
+
     fn arm(&self, name: &str, text: &str) {
         std::fs::write(self.wrap.join(name), text).unwrap();
     }
@@ -1215,15 +1323,9 @@ fn original(w: &mut Wrapped) -> Value {
 /// it is no failed fresh start, so the lead is not held and starts by itself after the probe.
 #[test]
 fn a_start_before_the_omp_probe_is_refused_without_holding_the_lead() {
+    use std::io::Write as _;
     let mut w = wrapped("", None);
-    let gate = w.wrap.join("probe-gate");
-    assert!(
-        Command::new("mkfifo")
-            .arg(&gate)
-            .status()
-            .unwrap()
-            .success()
-    );
+    let (_reader, mut release) = w.probe_gate();
     w.hub.start();
     let refused = w.hub.cli(&["chat", "start"]);
     assert!(!refused.status.success(), "{refused:?}");
@@ -1235,7 +1337,27 @@ fn a_start_before_the_omp_probe_is_refused_without_holding_the_lead() {
     assert_ne!(view["phase"], "held", "{view}");
     assert!(view["notice"].is_null(), "{view}");
     // The probe goes on once its `omp --version` may finish.
-    std::fs::write(&gate, "").unwrap();
+    release.write_all(b"go\n").unwrap();
+    live(&w.hub, &Value::Null);
+    assert_eq!(w.starts("fresh").len(), 1);
+    assert!(w.hub.stop().success());
+}
+
+/// If the first version probe expires before the test releases its gate, the next probe must
+/// still reach the fake and start the lead without a second release.
+#[test]
+fn a_timed_out_probe_does_not_gate_its_retry() {
+    let mut w = wrapped("", None);
+    let _unreleased = w.probe_gate();
+    w.hub.start();
+    w.hub.until(Duration::from_secs(20), || {
+        let s = w.hub.json(&["status", "--json"]);
+        (s["omp"]["retry"]["attempt"] == 2
+            && s["omp"]["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("did not answer")))
+        .then_some(())
+    });
     live(&w.hub, &Value::Null);
     assert_eq!(w.starts("fresh").len(), 1);
     assert!(w.hub.stop().success());

@@ -21,6 +21,7 @@ mod rollover;
 mod sleep;
 
 use std::collections::VecDeque;
+use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -33,7 +34,7 @@ use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, watch};
 use super::inbox::{self, HUB_SENDER, LEAD, Listed, Mailbox, Message, Note, QUOTA_PREFIX, Receipt};
 use super::{Control, Role, Runtime, SessionEvent, Snapshot, StartError, StartSpec, Status};
 use crate::config::Config;
-use crate::config::session::RuntimeKind;
+use crate::config::session::{RuntimeKind, default_lead_cwd};
 use crate::jobs::event::{Emit, EventKind, Severity};
 use crate::log;
 use crate::omp::Omp;
@@ -272,6 +273,8 @@ pub(crate) enum Plan {
         handle: String,
         id: String,
         file: PathBuf,
+        /// The folder it recorded: a resume keeps it whatever a new session would get.
+        cwd: PathBuf,
         note: Option<String>,
         /// The runtime it was started with: a resume stays on it (HOST req. 91).
         runtime: RuntimeKind,
@@ -285,7 +288,7 @@ struct Chosen {
     /// The session ID a resume must bind.
     expected: Option<String>,
     note: Option<String>,
-    /// A resumed session's recorded working folder, else the default one.
+    /// A resumed session's recorded working folder, else the one a new session gets.
     cwd: PathBuf,
     how: LeadStart,
     /// A resume's recorded runtime; a fresh session takes the configured one.
@@ -303,6 +306,23 @@ impl Chosen {
             runtime: None,
         }
     }
+}
+
+/// A new session's folder: `[cataly] cwd` (already real), else Cataly's own folder in the home
+/// folder ([`default_lead_cwd`]), made owner-only the first time a session starts in it. Never the
+/// hub's own folder.
+fn new_session_folder(set: Option<PathBuf>) -> Result<PathBuf, String> {
+    if let Some(set) = set {
+        return Ok(set);
+    }
+    let folder = default_lead_cwd().ok_or("no working directory: set [lead] cwd")?;
+    match std::fs::DirBuilder::new().mode(0o700).create(&folder) {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
+            return Err(format!("lead cwd: {}: {e}", folder.display()));
+        }
+        _ => {}
+    }
+    std::fs::canonicalize(&folder).map_err(|e| format!("lead cwd: {}: {e}", folder.display()))
 }
 
 /// The lease answer for one session ID.
@@ -364,6 +384,7 @@ pub(crate) fn plan(
             handle: row.handle.clone(),
             id: id.clone(),
             file: PathBuf::from(file),
+            cwd: PathBuf::from(&row.cwd),
             note: unclean(row),
             runtime,
         },
@@ -973,13 +994,13 @@ impl<R: Runtime> Lead<R> {
             return Err("no [lead] section in the config".into());
         };
         let exe = self.admission(&config)?;
-        // A new session's folder: `[lead] cwd`, else the home folder, never the hub's own.
-        let default = settings
+        // `[cataly] cwd` must be a real folder for any start; the default folder is made only when a
+        // new session starts in it (`target`), so a resume in its recorded folder never creates it.
+        let set = settings
             .cwd
-            .clone()
-            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
-            .ok_or("no working directory: set [lead] cwd")?;
-        let default = std::fs::canonicalize(&default).map_err(|e| format!("lead cwd: {e}"))?;
+            .as_deref()
+            .map(|cwd| std::fs::canonicalize(cwd).map_err(|e| format!("lead cwd: {e}")))
+            .transpose()?;
         let Chosen {
             target,
             expected,
@@ -987,7 +1008,7 @@ impl<R: Runtime> Lead<R> {
             cwd,
             how,
             runtime,
-        } = self.target(&settings, fresh, owner, default, again).await?;
+        } = self.target(&settings, fresh, owner, set, again).await?;
         self.overlay(&config)?;
         // Last before the attempt: a refusal above never spends the recovery episode.
         if let Some(id) = &expected
@@ -1101,7 +1122,7 @@ impl<R: Runtime> Lead<R> {
         settings: &crate::config::session::LeadSettings,
         fresh: bool,
         owner: bool,
-        default: PathBuf,
+        set: Option<PathBuf>,
         again: Option<(&str, &Path)>,
     ) -> Result<Chosen, String> {
         let selected = self.resolve(settings.session_id.clone()).await?;
@@ -1154,17 +1175,17 @@ impl<R: Runtime> Lead<R> {
             }
             Plan::Fresh(how, reason) => {
                 log::info("lead starts fresh", &[("reason", &reason)]);
-                Ok(Chosen::fresh(dir, default, how))
+                Ok(Chosen::fresh(dir, new_session_folder(set)?, how))
             }
             Plan::Resume {
                 handle,
                 id,
                 file,
+                cwd,
                 note,
                 runtime,
             } => {
-                let folder =
-                    Folder::Recorded(last.as_ref().map_or(default, |row| PathBuf::from(&row.cwd)));
+                let folder = Folder::Recorded(cwd);
                 let verified = if settings.session_id.is_some() {
                     transcript::verify_exact(file.clone(), dir.clone(), id.clone(), folder)
                         .await
@@ -2495,6 +2516,7 @@ mod tests {
             handle: "h".into(),
             id: "s1".into(),
             file: file.clone(),
+            cwd: PathBuf::from("/"),
             note: note.map(Into::into),
             runtime: RuntimeKind::Headless,
         };

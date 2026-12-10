@@ -115,6 +115,13 @@ pub(crate) trait Relay: Send + Sync + 'static {
         async { Ok(None) }
     }
 
+    /// Whether `thread`, a work session's thread made from the message `source`, is the thread
+    /// started from it that may take the answer to it ([`Relay::answer_room`]), known without a
+    /// lookup. False (the default) leaves it to the lookup.
+    fn started_from(&self, _thread: &str, _source: &str) -> bool {
+        false
+    }
+
     /// A short message posted in the request's room just before the rest of an answer begun in
     /// the bound room `from` continues there, pointing back to it; `None` posts none. It is its
     /// own message, so no part's text ever changes with where it goes.
@@ -174,6 +181,8 @@ pub(crate) trait AnyRelay: Send + Sync {
         source: &'a str,
     ) -> BoxFut<'a, Result<Option<String>, String>>;
 
+    fn started_from(&self, thread: &str, source: &str) -> bool;
+
     fn moved_note(&self, from: &str) -> Option<String>;
 
     fn post<'a>(
@@ -210,6 +219,10 @@ impl<R: Relay> AnyRelay for R {
         source: &'a str,
     ) -> BoxFut<'a, Result<Option<String>, String>> {
         Box::pin(Relay::answer_room(self, room, source))
+    }
+
+    fn started_from(&self, thread: &str, source: &str) -> bool {
+        Relay::started_from(self, thread, source)
     }
 
     fn moved_note(&self, from: &str) -> Option<String> {

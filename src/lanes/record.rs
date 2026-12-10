@@ -121,6 +121,18 @@ pub(crate) struct Watch {
     /// Why the owner's or the lead's messages wait undelivered, once the lead heard it.
     #[serde(default)]
     pub(crate) held_back: Option<String>,
+    /// The stretch the session has sat settled idle with its goal active.
+    #[serde(default)]
+    pub(crate) goal_idle: Option<GoalIdle>,
+}
+
+/// A stretch a session sat settled idle with its goal active: one alert per stretch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct GoalIdle {
+    /// When the lane pass first saw it.
+    pub(crate) since: i64,
+    /// Its alert went out.
+    pub(crate) told: bool,
 }
 
 /// The lane record, stored as JSON (LANE req. 28, "State that must survive a restart").

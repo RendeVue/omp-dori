@@ -197,6 +197,13 @@ impl Bridge {
     }
 
     fn call(&mut self, method: &str, params: Value) -> Value {
+        let id = self.send(method, params);
+        self.reply(id)
+    }
+
+    /// Sends a request and leaves its answer for [`Self::reply`], as OMP runs tool calls side by
+    /// side on one connection.
+    fn send(&mut self, method: &str, params: Value) -> u64 {
         let id = self.next;
         self.next += 1;
         let mut line = json!({ "v": 1, "id": id, "method": method });
@@ -204,6 +211,11 @@ impl Bridge {
         self.writer
             .write_all(format!("{line}\n").as_bytes())
             .unwrap();
+        id
+    }
+
+    /// The answer to request `id`; answers to other requests read meanwhile are dropped.
+    fn reply(&mut self, id: u64) -> Value {
         loop {
             let mut reply = String::new();
             self.reader.read_line(&mut reply).unwrap();
@@ -447,6 +459,46 @@ fn steer_request_ids_are_once_only_per_lane() {
         2,
         "one command per target, not per retry"
     );
+    hub.stop();
+}
+
+/// After the turn ends, an explicit steer is not delivered; the same ID can queue one message.
+#[test]
+fn idle_steer_explains_how_to_retry_the_same_id_once() {
+    let (mut hub, _) = lane_hub("");
+    start(&mut hub);
+    let key = "idle-steer";
+    open(&hub, key, &json!({}));
+    hub.until(WAIT, || {
+        (lane(&hub, "read", &json!({ "key": key })).unwrap()["status"] == "idle").then_some(())
+    });
+    let text = "Continue with the next sample";
+    let mut request = json!({ "key": key, "text": text, "steer": true, "id": "next-sample" });
+    let refused = lane(&hub, "send", &request).unwrap_err();
+    assert!(
+        refused.contains("without steer") && refused.contains("same"),
+        "{refused}"
+    );
+    request.as_object_mut().unwrap().remove("steer");
+    lane(&hub, "send", &request).unwrap();
+    assert!(
+        lane(&hub, "send", &request)
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .contains("earlier")
+    );
+    let sent = hub.until(WAIT, || {
+        let log = std::fs::read_to_string(data(&hub).join("prompts")).unwrap_or_default();
+        let sent: Vec<Value> = log
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|cmd| cmd["message"].as_str().is_some_and(|s| s.contains(text)))
+            .collect();
+        (!sent.is_empty()).then_some(sent)
+    });
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_ne!(sent[0]["type"], "steer");
     hub.stop();
 }
 
@@ -1176,6 +1228,97 @@ fn reports_need_the_current_run_and_accept_plain_text() {
             .contains("the work session moved on"),
         "an earlier run"
     );
+    hub.stop();
+}
+
+/// A report accepts empty/null/whitespace `evidence` and `path` schema defaults, refuses non-empty
+/// `evidence` or `path` without storing anything, and still rejects unknown fields.
+#[test]
+fn report_accepts_blank_schema_defaults_and_refuses_non_empty_fields() {
+    let (fake, mut hub, work) = discord_lane_hub();
+    lane_says(&hub);
+    open(
+        &hub,
+        "ev-1",
+        &json!({ "thread": format!("discord:{THREAD}"), "cwd": work }),
+    );
+    let rec = record(&hub, "ev-1");
+    let (mut b, _) = hello(&hub, &rec);
+    let blank = b.lane_tool(
+        "blank-defaults",
+        &rec["session_id"],
+        json!({
+            "op": "report",
+            "text": "first update",
+            "attach": [],
+            "evidence": "",
+            "needs": "cataly",
+            "path": ""
+        }),
+    );
+    assert_eq!(blank["error"], false, "{blank}");
+
+    let null_and_ws = b.lane_tool(
+        "null-and-ws",
+        &rec["session_id"],
+        json!({
+            "op": "report",
+            "text": "second update",
+            "attach": [],
+            "evidence": null,
+            "path": "   "
+        }),
+    );
+    assert_eq!(null_and_ws["error"], false, "{null_and_ws}");
+
+    for (call, payload, expected) in [
+        (
+            "non-empty-ev",
+            json!({ "op": "report", "text": "should fail", "evidence": "https://example.com/run/42" }),
+            "evidence is for op submit, not report",
+        ),
+        (
+            "non-empty-path",
+            json!({ "op": "report", "text": "should fail", "path": "/tmp/worktree" }),
+            "path is for op worktree, not report",
+        ),
+        (
+            "unknown-field",
+            json!({ "op": "report", "text": "should fail", "kind": "progress" }),
+            "unknown field",
+        ),
+    ] {
+        let refused = b.lane_tool(call, &rec["session_id"], payload);
+        assert_eq!(refused["error"], true, "{refused}");
+        assert!(
+            refused["text"].as_str().unwrap().contains(expected),
+            "{refused}"
+        );
+    }
+
+    let reports = hub.until(WAIT, || {
+        let rows = lane(&hub, "reports", &json!({ "key": "ev-1" })).unwrap();
+        (rows.as_array().is_some_and(|a| a.len() == 2)
+            && rows[0]["relay"] == "posted"
+            && rows[1]["relay"] == "posted")
+            .then_some(rows)
+    });
+    assert_eq!(reports[0]["text"], "first update");
+    assert_eq!(reports[1]["text"], "second update");
+    let posts = hub_posts(&fake, THREAD);
+    assert!(
+        posts
+            .iter()
+            .any(|p| p["content"] == "작업 세션 소식: [Cataly 답 필요] first update"),
+        "{posts:?}"
+    );
+    assert!(
+        posts
+            .iter()
+            .any(|p| p["content"] == "작업 세션 소식: second update"),
+        "{posts:?}"
+    );
+    drop(b);
     hub.stop();
 }
 
@@ -2132,7 +2275,7 @@ fn reports_reach_the_thread_at_once() {
         (None, "halfway"),
         (Some("lead"), stuck.as_str()),
         (Some("owner"), "which photo?"),
-        (None, "all done"),
+        (None, "all done.\n\n- fmt: ok\n- tests: 91 passed"),
     ]
     .into_iter()
     .enumerate()
@@ -2154,7 +2297,10 @@ fn reports_reach_the_thread_at_once() {
         "작업 세션 소식: [Cataly 답 필요] blocked on ~/notes.txt and [path removed], see https://ci.example/run"
     );
     assert_eq!(all[2], "작업 세션 소식: [주인님 답 필요] which photo?");
-    assert_eq!(all[3], "작업 세션 소식: all done");
+    assert_eq!(
+        all[3],
+        "작업 세션 소식: all done.\n\n- fmt: ok\n- tests: 91 passed"
+    );
     hub.until(WAIT, || {
         let reports = lane(&hub, "reports", &json!({ "key": "t-1" })).unwrap();
         reports
@@ -4558,6 +4704,181 @@ fn an_answer_while_its_lane_thread_is_made_stays_in_the_channel() {
         first["content"], "Working; done when the check true passes.",
         "the kickoff comes first in the lane's thread"
     );
+    hub.stop();
+}
+
+const KICKOFF: &str = "Working; done when the check true passes.";
+
+/// A hub where Cataly takes work threads (`work_threads = "cataly"`, plus `more` under `[lead]`)
+/// and the owner's `text` in `room` as `asked`, held in Cataly's turn: the hub, Cataly's bridge
+/// and its session.
+fn cataly_holds_a_request(
+    more: &str,
+    room: &str,
+    asked: u64,
+    text: &str,
+) -> (FakeDiscord, TestHub, PathBuf, Bridge, Value) {
+    let (fake, hub, work) = discord_lane_hub_with(|_| format!("work_threads = 'cataly'\n{more}"));
+    lane_says(&hub);
+    let (b, meta) = lead_bridge(&hub);
+    let lead_file = hub.json(&["chat", "status", "--json"])["session"]["session_file"].clone();
+    std::fs::write(data(&hub).join("hold"), text).unwrap();
+    fake.say(FakeDiscord::message(room, asked, OWNER, text));
+    hub.until(WAIT, || holds(&lead_file, text).then_some(()));
+    (fake, hub, work, b, meta["session"].clone())
+}
+
+/// `lane.open` of key `work-1` with a thread from `asked` in `room` and [`KICKOFF`].
+fn open_from(room: &str, asked: u64, work: &Path) -> Value {
+    json!({
+        "op": "lane.open", "key": "work-1", "title": "Work", "brief": "Do the work.",
+        "checks": [{ "kind": "command", "argv": ["true"] }],
+        "thread_from": format!("discord:{room}/{asked}"),
+        "kickoff": KICKOFF,
+        "cwd": work,
+    })
+}
+
+/// A Discord ID for a message said now, after the intake position of a thread followed at start.
+fn live_id() -> u64 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    ((u64::try_from(now.as_millis()).unwrap() - 1_420_070_400_000) << 22) + 1
+}
+
+/// With `work_threads = "cataly"` Cataly speaks in work threads: its answer to the message a work
+/// session's thread was made from, naming no room, goes into that thread after the kickoff as a
+/// plain post, not to the channel as the reply.
+#[test]
+fn in_catalys_work_threads_the_answer_to_the_request_goes_into_its_thread() {
+    let asked = 800_000_000_000_000_101u64;
+    let (fake, mut hub, work, mut b, s) =
+        cataly_holds_a_request("answers = 'tool'\n", CH, asked, "start the work");
+    let (text, err) = lead_tool(&mut b, &s, "l1", open_from(CH, asked, &work));
+    assert!(!err && text.contains("started"), "{text}");
+    let said = "On it: the work runs in this thread.";
+    let answer =
+        json!({ "op": "answer", "message": format!("discord:{CH}/{asked}"), "text": said });
+    let (posted, err) = lead_tool(&mut b, &s, "a1", answer);
+    assert!(!err, "{posted}");
+    let thread = asked.to_string();
+    let posts = hub.until(WAIT, || {
+        let p = hub_posts(&fake, &thread);
+        p.iter().any(|m| m["content"] == said).then_some(p)
+    });
+    assert_eq!(posts[0]["content"], KICKOFF, "the kickoff comes first");
+    let answer = posts.iter().find(|m| m["content"] == said).unwrap();
+    assert!(answer["message_reference"].is_null(), "{answer}");
+    assert!(
+        fake.bot_messages(CH).iter().all(|m| m["content"] != said),
+        "no reply in the channel"
+    );
+    std::fs::write(data(&hub).join("release"), "").unwrap();
+    hub.stop();
+}
+
+/// With `work_threads = "cataly"` an answer Cataly gives while `lane.open` still runs waits for
+/// the open: nothing is posted. `making`: Discord is still making the thread; else the thread is
+/// made and its kickoff not yet out. Once the open is done the answer goes into the thread after
+/// the kickoff, not to the channel.
+fn an_answer_during_the_open_waits_for_it(making: bool) {
+    let asked = 800_000_000_000_000_101u64;
+    let (fake, mut hub, work, mut b, s) =
+        cataly_holds_a_request("answers = 'tool'\n", CH, asked, "start the work");
+    let thread = asked.to_string();
+    // The thread start's answer, or the kickoff's, is held: the open is still running.
+    fake.hold_thread_starts(making);
+    let kickoff_held = fake.hold_create(&thread);
+    let mut params = json!({ "call": "l1", "tool": "cataly_lead", "session": s });
+    params["input"] = open_from(CH, asked, &work);
+    let opening = b.send("bridge.tool", params);
+    let held = if making {
+        format!("/channels/{CH}/messages/{asked}/threads")
+    } else {
+        format!("/channels/{thread}/messages")
+    };
+    fake.wait(WAIT, |f| (!f.calls("POST", &held).is_empty()).then_some(()));
+    let said = "On it: the work runs in this thread.";
+    let answers = |f: &FakeDiscord| {
+        let mut posted = f.bot_messages(CH);
+        posted.extend(f.bot_messages(&thread));
+        posted.into_iter().filter(|m| m["content"] == said).count()
+    };
+    // The answer op tries its first part at once: it waits for the open.
+    let answer =
+        json!({ "op": "answer", "message": format!("discord:{CH}/{asked}"), "text": said });
+    let (posted, err) = lead_tool(&mut b, &s, "a1", answer);
+    assert!(!err, "{posted}");
+    assert_eq!(answers(&fake), 0, "posted before the open finished");
+    fake.hold_thread_starts(false);
+    drop(kickoff_held);
+    let opened = b.reply(opening);
+    let text = opened["text"].as_str().unwrap_or_default();
+    assert!(
+        opened["error"] != true && text.contains("started"),
+        "{opened}"
+    );
+    let answer = fake.wait(WAIT, |f| {
+        f.bot_messages(&thread)
+            .into_iter()
+            .find(|m| m["content"] == said)
+    });
+    assert!(answer["message_reference"].is_null(), "{answer}");
+    assert_eq!(answers(&fake), 1, "one answer, in the thread");
+    assert_eq!(
+        hub_posts(&fake, &thread)[0]["content"],
+        KICKOFF,
+        "the kickoff comes first"
+    );
+    std::fs::write(data(&hub).join("release"), "").unwrap();
+    hub.stop();
+}
+
+#[test]
+fn in_catalys_work_threads_an_answer_while_its_thread_is_made_waits_for_the_open() {
+    an_answer_during_the_open_waits_for_it(true);
+}
+
+#[test]
+fn in_catalys_work_threads_an_answer_before_the_kickoff_waits_for_the_open() {
+    an_answer_during_the_open_waits_for_it(false);
+}
+
+/// With `work_threads = "cataly"` a work session made from a message in a thread gets a thread
+/// beside it, not started from the message: the answer stays the reply where the owner asked.
+#[test]
+fn in_catalys_work_threads_a_thread_made_beside_the_request_leaves_the_answer_with_it() {
+    let asked = live_id();
+    let (fake, mut hub, work, mut b, s) =
+        cataly_holds_a_request("answers = 'tool'\n", THREAD, asked, "split this off");
+    let (text, err) = lead_tool(&mut b, &s, "l1", open_from(THREAD, asked, &work));
+    assert!(!err && text.contains("started"), "{text}");
+    let beside = record(&hub, "work-1")["thread"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("discord:")
+        .unwrap()
+        .to_string();
+    assert_ne!(beside, asked.to_string());
+    let said = "Split off into its own thread.";
+    let answer =
+        json!({ "op": "answer", "message": format!("discord:{THREAD}/{asked}"), "text": said });
+    let (posted, err) = lead_tool(&mut b, &s, "a1", answer);
+    assert!(!err, "{posted}");
+    let reply = fake.wait(WAIT, |f| {
+        f.bot_messages(THREAD)
+            .into_iter()
+            .find(|m| m["content"] == said)
+    });
+    assert_eq!(reply["message_reference"]["message_id"], asked.to_string());
+    assert!(
+        fake.bot_messages(&beside)
+            .iter()
+            .all(|m| m["content"] != said),
+        "the answer stays out of the thread beside"
+    );
+    std::fs::write(data(&hub).join("release"), "").unwrap();
     hub.stop();
 }
 
