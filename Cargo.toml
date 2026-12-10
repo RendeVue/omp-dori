@@ -108,3 +108,7 @@ opt-level = "s"
 
 [profile.release.package.toml_parser]
 opt-level = "s"
+
+# Size-optimize the bundled SQLite C code without changing its features or durability settings.
+[profile.release.package.libsqlite3-sys]
+opt-level = "s"

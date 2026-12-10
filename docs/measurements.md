@@ -1279,3 +1279,26 @@ What the released hub holds of its own is therefore about 2.5 MB on an empty con
 on the owner's idle hub with its store (0.2.12, measured above) and about 6 MB after the soak; the
 10 to 13 MB beside it in its resident figure are pages of its own program file, which the kernel
 keeps only while nothing else wants the memory.
+
+## Bundled SQLite compiled for size (2026-12-11, macOS arm64)
+
+Stripped binaries on `fd9663e5`, Rust 1.100.1, `cargo build --locked --release` with and without
+`--features voice`. The only change between builds was `opt-level = "s"` for `libsqlite3-sys`
+(`-Os` instead of `-O3` for the bundled C code).
+
+| Build | Before | After | CI limit |
+| --- | ---: | ---: | ---: |
+| Without voice | 9,992,416 B | 9,563,184 B | 9,760,000 B |
+| With voice | 16,466,640 B | 16,020,880 B | 16,470,000 B |
+
+Six paired runs linked the exact bundled SQLite archives from those builds against the same
+store schema and statements: 500 event-and-delivery transactions at `synchronous=FULL` in WAL
+mode and 5,000 reads of 64 events on a separate read-only connection, after warming up both
+paths. Commit p50 was 63–68 µs before and 64–67 µs after; p95 was 83–139 µs and 82–87 µs.
+Cached reads took about 1 µs more: p50 7–8 µs before and 8–9 µs after, p95 9 µs and 10 µs.
+SQLite compile options, row contents and integrity checks matched.
+
+Switching to the smaller miniz Deflate backend, size-optimizing the ZIP crates and sharing the
+metadata HTTP path saved about 50 KB together on this machine, not enough for the Linux voice
+overruns (128,680 B on x64, 109,464 B on arm64). The ZIP backend and archive verification are
+unchanged. Linux artifact sizes and store timings were not measured locally.

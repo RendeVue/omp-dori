@@ -242,10 +242,11 @@ fn the_block_runs_omp_with_the_token_and_without_rpc_flags() {
     let asked = tern.argv(Path::new("/bin/tern"), &s, "tok", None).unwrap();
     let exe = asked.iter().position(|a| a == "/bin/omp").unwrap();
     assert_eq!(
-        asked[exe - 2..exe],
-        ["PI_PY=1", "PI_JS=1"],
-        "eval = \"ask\""
+        asked[exe - 3..exe],
+        ["PI_PY=1", "PI_JS=1", "CATALY_MANAGED_SUPERKIT=off"],
+        "eval = \"ask\", managed Superkit off"
     );
+    assert!(!asked[exe + 1..].iter().any(|a| a == "-e"));
     crate::omp::launch::write_overlay(&state, None, lead, crate::omp::tools::Eval::Deny).unwrap();
     let argv = tern
         .argv(
@@ -264,9 +265,12 @@ fn the_block_runs_omp_with_the_token_and_without_rpc_flags() {
     assert_eq!(argv[at + 4], "PI_NOTIFICATIONS=off");
     let exe = argv.iter().position(|a| a == "/bin/omp").unwrap();
     assert!(exe > at + 4);
-    // The tab's inherited PI_PY/PI_JS (or a `.env` one) must not re-enable eval: pinned last.
-    let pins: Vec<&str> = argv[exe - 2..exe].iter().map(String::as_str).collect();
-    assert_eq!(pins, ["PI_PY=0", "PI_JS=0"]);
+    // Policy pins follow the profile overrides. The tab's inherited PI_PY/PI_JS (or a
+    // `.env` one) must not re-enable eval, independently of the managed extension pin.
+    assert_eq!(
+        argv[exe - 3..exe],
+        ["PI_PY=0", "PI_JS=0", "CATALY_MANAGED_SUPERKIT=on"]
+    );
     assert!(!argv.iter().any(|a| a == "rpc-ui" || a == "--approval-mode"));
     assert!(argv[exe + 1..].iter().any(|a| a == "--allow-home"));
     assert!(argv.iter().any(|a| a == "--model=fake/primary"));

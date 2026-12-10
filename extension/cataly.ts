@@ -9,8 +9,7 @@ import { lstatSync, realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type {
 	AgentToolResult, BeforeAgentStartEvent, BeforeAgentStartEventResult, ExtensionAPI, ExtensionAskDialogQuestion, ExtensionContext,
-	MessageEndEvent, SessionStopEventResult, ToolCallEvent, ToolCallEventResult, ToolDefinition, ToolExecutionEndEvent,
-	ToolExecutionStartEvent, ToolExecutionUpdateEvent,
+	MessageEndEvent, SessionStopEventResult, ToolCallEvent, ToolCallEventResult, ToolDefinition, ToolExecutionStartEvent,
 } from "@oh-my-pi/pi-coding-agent";
 
 const PROTOCOL = 1;
@@ -26,11 +25,10 @@ const UNSURE = "the call may still be running or may be done: check what it woul
 
 type Json = Record<string, unknown>;
 type Ctx = ExtensionContext;
-type Pi = ExtensionAPI;
 
 /** The published setting handles are optional on older stock hosts. Capture their session
  * scope from an OMP lifecycle hook, not from a later socket callback with no session scope. */
-async function keywordSettings(ctx: Ctx): Promise<(id: string) => boolean> {
+async function keywordSettings(ctx: Ctx): Promise<((id: string) => boolean) | undefined> {
 	try {
 		const [{ lookup }, { findScopedSettings }] = await Promise.all([
 			import("@oh-my-pi/pi-coding-agent/config/registry"),
@@ -39,7 +37,6 @@ async function keywordSettings(ctx: Ctx): Promise<(id: string) => boolean> {
 		const scope = findScopedSettings(ctx.cwd);
 		if (scope) return id => safe(() => lookup(`magicKeywords.${id}`)?.get(scope)) === true;
 	} catch { /* No settings proof; ordinary work and extension commands still work. */ }
-	return () => false;
 }
 
 /** One stream connection, as returned by `Deps.connect`. */
@@ -89,10 +86,8 @@ export function privateDir(dir: string, uid: number): boolean {
 export function socketPath(deps: Deps): string {
 	const { CATALY_SOCKET: given, XDG_RUNTIME_DIR: run } = deps.env;
 	if (given?.startsWith("/") && /[^/]/.test(given)) return given;
-	if (run?.startsWith("/")) {
-		const candidate = `${run}${run.endsWith("/") ? "" : "/"}cataly/hub.sock`;
-		if (Buffer.byteLength(candidate) <= (process.platform === "darwin" ? 103 : 107)) return candidate;
-	}
+	const candidate = run?.startsWith("/") ? `${run}${run.endsWith("/") ? "" : "/"}cataly/hub.sock` : undefined;
+	if (candidate && Buffer.byteLength(candidate) <= (process.platform === "darwin" ? 103 : 107)) return candidate;
 	return `/tmp/cataly-${deps.uid()}/hub.sock`;
 }
 
@@ -106,23 +101,14 @@ function safe<T>(fn: () => T): T | undefined {
  * then keeps its own record of the turn. */
 function asyncPending(ctx: Ctx): boolean | undefined {
 	const snapshot = safe(() => ctx.getAsyncJobSnapshot?.());
-	if (!snapshot) return undefined;
-	const delivery = snapshot.delivery as { queued?: number; delivering?: boolean; pendingJobIds?: string[] } | undefined;
-	return snapshot.running.length > 0 || Boolean(delivery?.delivering)
-		|| (delivery?.queued ?? 0) > 0 || (delivery?.pendingJobIds?.length ?? 0) > 0;
+	const delivery = snapshot?.delivery;
+	return snapshot ? snapshot.running.length > 0 || Boolean(delivery?.delivering)
+		|| (delivery?.queued ?? 0) > 0 || (delivery?.pendingJobIds?.length ?? 0) > 0 : undefined;
 }
 
-function marked(ctx: Ctx): boolean {
-	const branch = safe(() => ctx.sessionManager.getBranch()) ?? [];
-	return branch.some(e => e.type === "custom" && e.customType === MARKER);
-}
-
-function continuing(reason: unknown): boolean {
-	return reason === "new" || reason === "fork" || reason === "session_branch";
-}
-
-/** Read the live model once so its base identity and route describe the same selection. */
-const currentModel = (ctx: Ctx) => safe(() => ctx.models?.current?.() ?? ctx.model);
+const marked = (ctx: Ctx) => safe(() => ctx.sessionManager.getBranch())
+	?.some(e => e.type === "custom" && e.customType === MARKER) ?? false;
+const continuing = (reason: unknown) => reason === "new" || reason === "fork" || reason === "session_branch";
 
 type Model = NonNullable<Ctx["model"]>;
 
@@ -174,9 +160,9 @@ export class Bridge {
 	private switchTo: Json | undefined;
 	private thinkingStart: string | undefined;
 	private thinkingJournal: { launch?: boolean; saved_auto?: boolean; changed_auto?: boolean } = {};
-	private keywordEnabled = (_id: string): boolean => false;
+	private keywordEnabled?: (id: string) => boolean;
 
-	constructor(readonly pi: Pi, readonly deps: Deps) {
+	constructor(readonly pi: ExtensionAPI, readonly deps: Deps) {
 		this.token = deps.env.CATALY_LAUNCH || undefined;
 	}
 
@@ -193,19 +179,18 @@ export class Bridge {
 			if (switched || transition?.reason === "resume") await this.anchorThinking(ctx, transition?.reason);
 			this.ctx = ctx;
 			this.changing = 0;
-			if (switched) {
-				this.jobs.clear(); this.fallbackTo = ""; this.lastAnswer = false;
-				this.session = id; this.sessionFile = file;
-				owners.set(String(ctx.agent?.id), id);
-				const change: Json = this.switchTo = { session: id, file, ...transition };
-				const answer = await this.request("bridge.switch", change, TOOL_MS);
-				if (this.switchTo !== change) return;
-				if (!answer && continuing(change.reason)) return this.wire?.close();
-				this.switchTo = undefined;
-				this.apply(answer ?? { role: "none" });
-				if (this.role !== "none") this.resend();
-				this.capabilities();
-			}
+			if (!switched) return;
+			this.jobs.clear(); this.fallbackTo = ""; this.lastAnswer = false;
+			this.session = id; this.sessionFile = file;
+			owners.set(String(ctx.agent?.id), id);
+			const change: Json = this.switchTo = { session: id, file, ...transition };
+			const answer = await this.request("bridge.switch", change, TOOL_MS);
+			if (this.switchTo !== change) return;
+			if (!answer && continuing(change.reason)) return this.wire?.close();
+			this.switchTo = undefined;
+			this.apply(answer ?? { role: "none" });
+			if (this.role !== "none") this.resend();
+			this.capabilities();
 			return;
 		}
 		if (sub) {
@@ -247,7 +232,8 @@ export class Bridge {
 
 	private liveModelFacts(ctx: Ctx) {
 		this.observeThinking(ctx);
-		const model = currentModel(ctx);
+		// Read the live model once so its base identity and route describe the same selection.
+		const model = safe(() => ctx.models?.current?.() ?? ctx.model);
 		return { model: modelId(model), upstream: upstreamOf(model), thinking: safe(() => this.pi.getThinkingLevel?.()),
 			thinking_journal: this.thinkingJournal };
 	}
@@ -256,17 +242,16 @@ export class Bridge {
 	 * session's background work is still pending: OMP's `isIdle` is true while a turn only awaits
 	 * such work, which it resumes on its own, so the hub needs the fact to tell the two apart. */
 	facts(ctx: Ctx): Json {
-		const modes = safe(() => ctx.sessionModes?.getState());
-		const goal = modes && { status: modes.goal.status, objective: modes.goal.objective };
+		const goal = safe(() => ctx.sessionModes?.getState().goal);
 		return { idle: Boolean(safe(() => ctx?.isIdle?.())), async_pending: asyncPending(ctx),
-			...this.liveModelFacts(ctx), goal };
+			...this.liveModelFacts(ctx), goal: goal && { status: goal.status, objective: goal.objective } };
 	}
 
 	async connect(): Promise<void> {
 		if (this.connecting || this.shutting) return;
 		this.connecting = true;
 		this.wire = await this.deps.connect(socketPath(this.deps), line => this.receive(line), () => this.closed()).catch(() => undefined);
-		if (!this.wire) return void ((this.connecting = false), this.retry());
+		if (!this.wire) return this.retry();
 		this.lastRx = Date.now();
 		const [cwd, agent, mode] = [this.ctx.cwd ?? "", this.ctx.agent?.kind ?? "main", this.ctx.mode ?? ""].map(String);
 		const ids = { version: VERSION, token: this.token, key: this.key, session: this.session, file: this.file(), parent: this.parent,
@@ -275,16 +260,15 @@ export class Bridge {
 		const hello = { ext: PROTOCOL, ...ids, ...caps, pid: process.pid, cwd, agent, mode, marker: marked(this.ctx),
 			managed_superkit: this.deps.env.CATALY_MANAGED_SUPERKIT === "on", ...this.facts(this.ctx) };
 		let answer = await this.request("bridge.hello", hello, TOOL_MS, true);
-		if (!answer) return void (this.wire?.close(), (this.connecting = false), this.retry());
-		this.token = undefined;
-		if (this.wired && hello.session !== this.session) return void (this.wire?.close(), (this.connecting = false), this.retry());
+		if (answer) this.token = undefined;
+		if (!answer || (this.wired && hello.session !== this.session)) return this.retry();
 		if (answer.role !== "lead" && answer.role !== "lane") return void (this.apply({ ...answer, role: "none" }), (this.connecting = false));
 		[this.attempt, this.key] = [0, String(answer.key ?? "")];
 		const change = this.switchTo;
 		if (change && continuing(change.reason)) {
 			answer = await this.request("bridge.switch", change, TOOL_MS);
 			if (this.switchTo !== change) return void (this.connecting = false);
-			if (!answer) return void (this.wire?.close(), (this.connecting = false), this.retry());
+			if (!answer) return this.retry();
 			this.switchTo = undefined;
 		}
 		this.apply(answer);
@@ -299,8 +283,7 @@ export class Bridge {
 		if (!this.wire) this.retry();
 	}
 
-	apply(answer: Json | undefined): void {
-		if (!answer) return;
+	apply(answer: Json): void {
 		const previousRole = this.role;
 		this.role = String(answer.role ?? this.role);
 		if (typeof answer.key === "string") this.key = answer.key;
@@ -316,9 +299,9 @@ export class Bridge {
 			this.queue = []; this.queued = 0; this.dropped = 0;
 			this.wire?.close(); this.wire = undefined;
 			this.status(undefined);
-		}
-		if (this.role !== "none" && !this.parent && this.ctx && !marked(this.ctx))
+		} else if (!this.parent && this.ctx && !marked(this.ctx)) {
 			safe(() => this.pi.appendEntry(MARKER, { v: PROTOCOL }));
+		}
 	}
 
 	/** Reconnect: snapshot first, then what was buffered, then how much was lost (EXT req. 13-14). */
@@ -331,21 +314,21 @@ export class Bridge {
 	}
 
 	retry(): void {
+		this.wire?.close();
+		this.connecting = false;
 		if (this.shutting) return;
 		if (!this.warned) {
 			this.warned = true;
 			safe(() => this.ctx?.ui?.notify?.("Cataly hub not reachable; retrying.", "warning"));
 			this.status("Cataly offline");
 		}
-		const wait = BACKOFF_S[Math.min(this.attempt, BACKOFF_S.length - 1)] * 1000;
-		this.attempt += 1;
+		const wait = (BACKOFF_S[this.attempt++] ?? BACKOFF_S.at(-1)!) * 1000;
 		this.timer(() => { if (!this.wired || this.role !== "none") void this.connect(); }, wait, false);
 	}
 
 	closed(): void {
 		this.wire = undefined;
 		for (const resolve of this.pending.values()) resolve(undefined);
-		this.pending.clear();
 		if (this.wired && !this.connecting && this.role !== "none" && !this.shutting) this.retry();
 	}
 
@@ -355,8 +338,7 @@ export class Bridge {
 		if (!msg) return;
 		const resolve = this.pending.get(Number(msg.id ?? 0));
 		if (resolve) return resolve(msg.err ? undefined : ((msg.ok as Json) ?? {}), Boolean(msg.err));
-		const item = msg.item as Json | undefined;
-		const cmd = item?.cmd as Json | undefined;
+		const { cmd, status } = (msg.item ?? {}) as { cmd?: Json; status?: unknown };
 		if (cmd && this.tern && cmd.op === "form") {
 			// A form answer does not wait behind a command; the rest run one at a time, after a hello answer read with them (EXT req. 29).
 			const resolve = this.forms.get(String(cmd.call));
@@ -365,7 +347,7 @@ export class Bridge {
 		}
 		// Every accepted session answers the read-only `model.resolve`; only a Tern session takes the other commands.
 		if (cmd) return void (this.chain = this.chain.then(() => (this.tern || cmd.op === "model.resolve" ? this.command(cmd) : undefined)));
-		if (item && typeof item.status === "string") this.status(item.status);
+		if (typeof status === "string") this.status(status);
 	}
 
 	line(method: string, params: Json, id = 0): string {
@@ -403,9 +385,8 @@ export class Bridge {
 
 	timer(fn: () => void, ms: number, repeat: boolean): void {
 		const guarded = () => void safe(fn);
-		const ctx = this.ctx;
-		if (repeat) ctx?.setInterval?.(guarded, ms) ?? setInterval(guarded, ms);
-		else ctx?.setTimeout?.(guarded, ms) ?? setTimeout(guarded, ms);
+		if (repeat) this.ctx?.setInterval?.(guarded, ms) ?? setInterval(guarded, ms);
+		else this.ctx?.setTimeout?.(guarded, ms) ?? setTimeout(guarded, ms);
 	}
 
 	status(text: string | undefined): void {
@@ -439,19 +420,16 @@ export class Bridge {
 		const admitted = (name: string) => {
 			const file = registry ? registry.find(skill => skill.name === name)?.filePath :
 				commands.find(cmd => cmd.source === "skill" && cmd.name === `skill:${name}`)?.path;
-			const expected = safe(() => realpathSync(join(packagePath, "skills", name, "SKILL.md")));
-			return Boolean(expected && file && safe(() => realpathSync(file)) === expected);
+			return Boolean(file && safe(() => realpathSync(file) === realpathSync(join(packagePath, "skills", name, "SKILL.md"))));
 		};
 		const workflows = ["super", "super-plan", "super-run", "super-research", "super-graph"].filter(admitted);
-		if (!this.keywordEnabled("enabled")) return workflows;
+		if (!this.keywordEnabled?.("enabled")) return workflows;
 		const active = new Set(this.pi.getActiveTools());
-		return [
-			...workflows,
-			...(admitted("superstack") && !this.pi.getFlag("super-workflows-disabled") ? ["superstack"] : []),
-			...(this.keywordEnabled("orchestrate") && active.has("task") ? ["orchestrate"] : []),
-			...(this.keywordEnabled("workflow") && active.has("task") && active.has("eval") ? ["workflowz"] : []),
-			...(this.keywordEnabled("jevify") && active.has("eval") ? ["jevify"] : []),
-		];
+		if (admitted("superstack") && !this.pi.getFlag("super-workflows-disabled")) workflows.push("superstack");
+		if (this.keywordEnabled("orchestrate") && active.has("task")) workflows.push("orchestrate");
+		if (this.keywordEnabled("workflow") && active.has("task") && active.has("eval")) workflows.push("workflowz");
+		if (this.keywordEnabled("jevify") && active.has("eval")) workflows.push("jevify");
+		return workflows;
 	}
 
 	/** Reapply role visibility on every welcome or switch (EXT req. 17); register each tool only once. */
@@ -500,20 +478,18 @@ export class Bridge {
 		pi.on("session_tree", (_e, ctx) => this.transition("session_tree", undefined, ctx));
 		pi.on("turn_start", async (_e, ctx) => void (this.capabilities(), await this.barrier(ctx), this.main(ctx) && this.event("turn_start")));
 		pi.on("message_end", (e, ctx) => this.message(e, ctx));
-		pi.on("tool_execution_start", (e, ctx) => this.toolStart(e, ctx));
-		pi.on("tool_execution_end", (e, ctx) => this.toolEnd(e, ctx));
-		pi.on("tool_execution_update", (e, ctx) => this.toolUpdate(e, ctx));
+		pi.on("tool_execution_start", (e, ctx) => this.toolEvent("tool_execution_start", e, ctx));
+		pi.on("tool_execution_end", (e, ctx) => this.toolEvent("tool_execution_end", e, ctx, e.result, Boolean(e.isError)));
+		pi.on("tool_execution_update", (e, ctx) => this.toolEvent("tool_job_end", e, ctx, e.partialResult));
 		// The main agent's events the hub follows, each with the fields it reads; payloads differ across OMP versions.
 		const dialog = (e: Json) => ({ call: e.toolCallId ?? e.reviewId, tool: e.toolName, choice: e.choice });
-		const goal = (e: Json) => ({ status: (e.goal as Json)?.status ?? e.status, objective: (e.goal as Json)?.objective ?? e.objective });
-		const forwards: [string, (e: Json) => Json][] = [
-			...["agent_start", "turn_end", "session_compact", ...(this.tern ? ["session_clear"] : [])].map((k): [string, (e: Json) => Json] => [k, () => ({})]),
-			["agent_end", e => ({ will_continue: e.willContinue ?? e.yielded, awaiting: e.awaitingAsyncWork })],
-			["goal_updated", goal],
-			...["tool_approval_requested", "tool_approval_resolved", "plan_review_requested", "plan_review_resolved"].map((k): [string, (e: Json) => Json] => [k, dialog]),
-		];
 		const on = pi.on as unknown as (event: string, handler: (e: Json, ctx: Ctx) => unknown) => void;
-		for (const [kind, fields] of forwards) on(kind, (e, ctx) => this.main(ctx) && this.event(kind, fields(e)));
+		const forward = (kind: string, fields: (e: Json) => Json = () => ({})) =>
+			on(kind, (e, ctx) => this.main(ctx) && this.event(kind, fields(e)));
+		for (const kind of ["agent_start", "turn_end", "session_compact", ...(this.tern ? ["session_clear"] : [])]) forward(kind);
+		forward("agent_end", e => ({ will_continue: e.willContinue ?? e.yielded, awaiting: e.awaitingAsyncWork }));
+		forward("goal_updated", e => ({ status: (e.goal as Json)?.status ?? e.status, objective: (e.goal as Json)?.objective ?? e.objective }));
+		for (const kind of ["tool_approval_requested", "tool_approval_resolved", "plan_review_requested", "plan_review_resolved"]) forward(kind, dialog);
 	}
 
 	main(ctx: Ctx): boolean {
@@ -540,10 +516,7 @@ export class Bridge {
 		}
 		this.observeThinking(ctx); // Retain the latest change before a fork can drop its journal entry.
 		const mark = (this.changing = Date.now());
-		this.timer(() => {
-			if (this.changing !== mark) return;
-			void this.transition("session_current", undefined, ctx);
-		}, CHANGE_MS, false);
+		this.timer(() => this.changing === mark && this.transition("session_current", undefined, ctx), CHANGE_MS, false);
 	}
 
 	/** One hub command (EXT req. 25-31), answered with `bridge.reply`. A command for another
@@ -584,7 +557,7 @@ export class Bridge {
 			const live = this.liveModelFacts(ctx);
 			if (typeof c.thinking !== "string" || live.model !== modelId(model) || (live.upstream ?? null) !== selection.upstream) return live;
 			// Both supported stock runtimes accept auto despite the narrower SDK type.
-			this.pi.setThinkingLevel(c.thinking as Parameters<Pi["setThinkingLevel"]>[0]);
+			this.pi.setThinkingLevel(c.thinking as Parameters<ExtensionAPI["setThinkingLevel"]>[0]);
 			return this.liveModelFacts(ctx);
 		}
 		if (c.op === "goal") {
@@ -602,12 +575,11 @@ export class Bridge {
 		const key = `${c.mode}\n${text}`;
 		const seen = this.delivered.get(id);
 		if (seen) return seen.key === key ? seen.out : { refused: "this delivery ID came with other text" };
-		let out: Json = { sent: true };
+		const out = c.mode === "steer" && idle ? { refused: "no running turn to steer" } : { sent: true };
 		if (c.mode !== "steer") {
-			const message = { customType: DELIVERY, content: text, display: true, details: { delivery: id } };
-			await this.pi.sendMessage(message, { triggerTurn: true, deliverAs: "followUp" });
-		} else if (idle) out = { refused: "no running turn to steer" };
-		else await this.pi.sendUserMessage(text, { deliverAs: "steer" });
+			await this.pi.sendMessage({ customType: DELIVERY, content: text, display: true, details: { delivery: id } },
+				{ triggerTurn: true, deliverAs: "followUp" });
+		} else if (!idle) await this.pi.sendUserMessage(text, { deliverAs: "steer" });
 		this.delivered.set(id, { key, out });
 		if (this.delivered.size > IDS_KEPT) this.delivered.delete(this.delivered.keys().next().value ?? "");
 		return out;
@@ -633,8 +605,8 @@ export class Bridge {
 		this.forms.delete(call);
 		local.abort();
 		this.event("form_closed", { call, by: won.by });
-		if (won.answer === undefined) return { block: true, reason: "The user dismissed the question." };
-		return { block: true, reason: `The user answered (at ${won.by}): ${JSON.stringify(won.answer)}` };
+		return { block: true, reason: won.answer === undefined ? "The user dismissed the question."
+			: `The user answered (at ${won.by}): ${JSON.stringify(won.answer)}` };
 	}
 
 	/** Shell and spawn calls (EXT req. 32-35): the hub judges their facts; no answer blocks. */
@@ -643,8 +615,7 @@ export class Bridge {
 		if (tool !== "bash" && tool !== "task") return undefined;
 		const file = this.file();
 		const saved = tool === "task" && file !== "" && (await Bun.file(file).exists());
-		const command = (e.input as Json | undefined)?.command;
-		const params = { session: this.session, agent: ctx?.agent?.id, call: e.toolCallId, tool, command, saved };
+		const params = { session: this.session, agent: ctx?.agent?.id, call: e.toolCallId, tool, command: (e.input as Json | undefined)?.command, saved };
 		const answer = await this.request("bridge.shell", params, SHELL_MS);
 		if (answer?.allow) return undefined;
 		return { block: true, reason: String(answer?.reason || "No command ran: Cataly did not answer within 2 s. Report a blocker (kind waiting).") };
@@ -687,36 +658,22 @@ export class Bridge {
 		this.event("message_end", { role, ...visible, stop, entry: ev.entryId ?? m.id, at: m.timestamp, ...receipt });
 	}
 
-	toolStart(e: ToolExecutionStartEvent, ctx: Ctx): void {
+	/** Track running jobs by call, forwarding only the first terminal update for each. */
+	private toolEvent(
+		kind: "tool_execution_start" | "tool_execution_end" | "tool_job_end",
+		e: Pick<ToolExecutionStartEvent, "toolCallId" | "toolName">, ctx: Ctx, result?: unknown, error?: boolean,
+	): void {
 		if (!this.main(ctx)) return;
-		const id = String(e.toolCallId ?? "");
-		const tool = String(e.toolName ?? "");
-		this.jobs.delete(id);
-		this.event("tool_execution_start", { call: id, tool, cwd: ctx.cwd });
-	}
-
-	toolEnd(e: ToolExecutionEndEvent, ctx: Ctx): void {
-		if (!this.main(ctx)) return;
-		const id = String(e.toolCallId ?? "");
-		const result = e.result as Json | undefined;
-		const async = (result?.details as Json | undefined)?.async as Json | undefined;
-		if (async?.state === "running") {
-			this.jobs.add(id);
+		const call = String(e.toolCallId ?? "");
+		const job = ((result as Json | undefined)?.details as Json | undefined)?.async as Json | undefined;
+		if (kind === "tool_job_end" && (!this.jobs.has(call) || !job || job.state === "running")) return;
+		if (job?.state === "running") {
+			this.jobs.add(call);
 			if (this.jobs.size > JOBS_KEPT) this.jobs.delete(this.jobs.values().next().value ?? "");
-		} else this.jobs.delete(id);
-		const [job, state] = [async?.jobId, async?.state];
-		this.event("tool_execution_end", { call: id, tool: e.toolName, error: Boolean(e.isError), job, state });
-	}
-
-	/** Forward a background job's terminal update once, without retaining its result. */
-	toolUpdate(e: ToolExecutionUpdateEvent, ctx: Ctx): void {
-		if (!this.main(ctx)) return;
-		const id = String(e.toolCallId ?? "");
-		const result = e.partialResult as Json | undefined;
-		const async = (result?.details as Json | undefined)?.async as Json | undefined;
-		if (!this.jobs.has(id) || !async || async.state === "running") return;
-		this.jobs.delete(id);
-		this.event("tool_job_end", { call: id, tool: e.toolName, job: async.jobId, state: async.state });
+		} else this.jobs.delete(call);
+		const fields = kind === "tool_execution_start" ? { tool: String(e.toolName ?? ""), cwd: ctx.cwd }
+			: { tool: e.toolName, error, job: job?.jobId, state: job?.state };
+		this.event(kind, { call, ...fields });
 	}
 
 	/** Forward the hub's tool call; the hub owns its validation and effects. Without its answer in time, or when the turn
@@ -759,13 +716,13 @@ export class Bridge {
 }
 
 /** The factory: two handlers, nothing else, until the hub accepts the session (EXT req. 1). */
-export function bridge(pi: Pi, deps: Deps): Bridge {
+export function bridge(pi: ExtensionAPI, deps: Deps): Bridge {
 	const b = new Bridge(pi, deps);
 	pi.on("session_start", (_e, ctx) => b.consider(ctx));
 	pi.on("session_switch", (e, ctx) => b.consider(ctx, { reason: e.reason }));
 	return b;
 }
 
-export default function cataly(pi: Pi): void {
+export default function cataly(pi: ExtensionAPI): void {
 	bridge(pi, { env: process.env, connect: unixConnect, uid: () => process.getuid?.() ?? 0 });
 }
