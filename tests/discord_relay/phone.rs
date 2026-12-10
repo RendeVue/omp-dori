@@ -13,7 +13,9 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::Role;
 
-use super::{CH, FakeDiscord, LeadBridge, OTHER, OWNER, WAIT, ready, relay_hub, wait_handed};
+use super::{
+    CH, FakeDiscord, LeadBridge, OTHER, OWNER, TestHub, WAIT, ready, relay_hub, wait_handed,
+};
 
 const PAGE: &str = "Ask whether a table for two is available at 7 pm.";
 const APPROVED: u64 = 800_000_000_000_000_103;
@@ -46,16 +48,10 @@ async fn request(stream: &mut TcpStream) -> String {
     String::from_utf8(form).unwrap()
 }
 
-#[test]
-#[allow(clippy::too_many_lines)]
-fn phone_call_approval_binds_the_dial_and_is_spent_before_the_carrier_even_across_restart() {
-    let fake = FakeDiscord::start();
-    let mut hub = relay_hub(&fake, &[], "");
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .enable_all()
-        .build()
-        .unwrap();
+fn dial_carrier(
+    hub: &TestHub,
+    runtime: &tokio::runtime::Runtime,
+) -> mpsc::Receiver<(String, bool)> {
     let listener = runtime.block_on(async { TcpListener::bind("127.0.0.1:0").await.unwrap() });
     let base = listener.local_addr().unwrap();
     let twilio = hub.private_file(
@@ -81,7 +77,7 @@ fn phone_call_approval_binds_the_dial_and_is_spent_before_the_carrier_even_acros
         twilio.display(),
         key.display()
     ));
-    let (sent, carrier) = mpsc::channel();
+    let (capture, carrier) = mpsc::channel();
     let db = hub.state().join("cataly.db");
     runtime.spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
@@ -97,7 +93,7 @@ fn phone_call_approval_binds_the_dial_and_is_spent_before_the_carrier_even_acros
                 |r| r.get(0),
             )
             .unwrap();
-            if sent.send((form, spent)).is_err() {
+            if capture.send((form, spent)).is_err() {
                 break;
             }
             let body = r#"{"message":"fixture refused this call"}"#;
@@ -108,6 +104,19 @@ fn phone_call_approval_binds_the_dial_and_is_spent_before_the_carrier_even_acros
             stream.write_all(response.as_bytes()).await.unwrap();
         }
     });
+    carrier
+}
+
+#[test]
+fn phone_call_approval_binds_the_dial_and_is_spent_before_the_carrier_even_across_restart() {
+    let fake = FakeDiscord::start();
+    let mut hub = relay_hub(&fake, &[], "");
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let carrier = dial_carrier(&hub, &runtime);
     hub.start();
     ready(&hub);
     let (mut lead, _) = LeadBridge::connect(&hub);
@@ -324,17 +333,7 @@ async fn handle_inbound(
     }
 }
 
-#[test]
-fn phone_inbound_matching_caller_id_only_leaves_a_message() {
-    let fake = FakeDiscord::start();
-    let mut hub = relay_hub(&fake, &[], "");
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .enable_all()
-        .build()
-        .unwrap();
-    let listener = runtime.block_on(async { TcpListener::bind("127.0.0.1:0").await.unwrap() });
-    let base = listener.local_addr().unwrap();
+fn inbound_fixtures(hub: &TestHub, base: std::net::SocketAddr) -> std::path::PathBuf {
     let keys = hub.private_file("koreaaitel", "account_id=AC1a2b3c4d\napi_key=kat-test\n");
     let key = hub.private_file("phone-key", "sk-test");
     let original = std::fs::read_to_string(hub.config_path()).unwrap();
@@ -361,6 +360,21 @@ fn phone_inbound_matching_caller_id_only_leaves_a_message() {
         std::fs::write(&path, contents).unwrap();
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
+    dir
+}
+
+#[test]
+fn phone_inbound_matching_caller_id_only_leaves_a_message() {
+    let fake = FakeDiscord::start();
+    let mut hub = relay_hub(&fake, &[], "");
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let listener = runtime.block_on(async { TcpListener::bind("127.0.0.1:0").await.unwrap() });
+    let base = listener.local_addr().unwrap();
+    let dir = inbound_fixtures(&hub, base);
     let finish = Arc::new(Notify::new());
     let arrive = Arc::new(Notify::new());
     let (seen, wire) = mpsc::channel();
