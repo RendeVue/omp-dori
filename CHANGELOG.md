@@ -135,6 +135,7 @@
 
 ### Fixes
 
+- Replacing a one-line configuration value now keeps its trailing TOML comment.
 - A work session's report keeps its line breaks and blank lines in its thread post, so a list or
   several paragraphs read as written instead of as one long line. Paths, links and secret-shaped
   text are cleaned and masked as before; a report whose secret-shaped text spans a line break (a
