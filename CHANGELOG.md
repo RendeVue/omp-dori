@@ -48,6 +48,11 @@
   guidance tells it to read `docs/config.md` at the running version's tag instead of answering
   from memory. A work session's proof names what it did not check, in its `evidence`, so you see
   that on the proof card. Both are guidance only; no setting, tool input or stored field changes.
+- A work session checks a tool call that a restart cut short before repeating it. When the session
+  comes back, OMP gives such a call a result saying its outcome is unknown (or "No result
+  provided" when OMP could not record its exit), though the call may have run (a push, a message
+  sent); the work session's guidance now says to check what it did first, as it already did for a
+  push, merge or deploy whose outcome is unclear. Guidance only.
 - A quota job warns when a limit is on its way to run out before it resets. The level alerts
   say how much is used; they do not say that a weekly limit at 60 % with four days to go will not
   last. Once in a limit's window, when the average rate of the window so far uses the limit up
@@ -167,6 +172,9 @@
   belongs to, and nothing is stored.
 - When a headless work session is busy, a refused model change now tells the caller when to
   retry. The request is not queued and does not change the current model.
+- Rule 0 now also refuses the spend behind `doas`, in an `env -S` (`--split-string`) string, and as
+  a `find -exec`, `-execdir`, `-ok` or `-okdir` action. Before, these let it through; other `find`
+  words and `env` options stay text.
 - The bridge link is placed and looked for where OMP reads it when `PI_CONFIG_DIR` names OMP's
   profile folder: `~/<PI_CONFIG_DIR>/agent/extensions`, as OMP 19.1.1 and later resolve it. Cataly
   passed the variable on to OMP but kept the link in `~/.omp/agent/extensions`, so a hub started
