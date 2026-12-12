@@ -165,7 +165,7 @@ command name for all six commands; `get_state` fields including `model`, `sessio
 | Extension context: `ctx.agent` (`kind`, `id`, `parentId`), `ctx.sessionManager.getSessionId/getSessionFile/getBranch`, `ctx.isIdle`, `ctx.hasPendingMessages`, `ctx.abort`, `ctx.shutdown`, `ctx.getAsyncJobSnapshot`, `ctx.models.current/resolve`, `ctx.ui.notify/setStatus`, `ctx.setInterval/setTimeout`, `ctx.sessionModes` (TUI only: goal enter/pause/resume, refused `busy` while a turn runs; installed 19.1.1) | Bridge | docs |
 | Extension events: `session_start`, `session_before_switch`/`session_switch`, `session_clear`, `session_before_branch`/`session_branch`, `session_before_tree`/`session_tree`, `session_compact`, `session_shutdown`, `before_agent_start`, `before_provider_request`, `agent_start`/`agent_end`, `turn_start`/`turn_end`, `message_end`, `tool_call` (block result), `tool_execution_start/update/end`, `tool_approval_requested/resolved`, `plan_review_requested/resolved`, `goal_updated`, `session_stop` (continue with `additionalContext`), `before_subagent_spawn` (block), `retry_fallback_applied` | Bridge | docs |
 | Global extension folder `<agent dir>/extensions/` (default `~/.omp/agent/extensions`) | Install (11.2) | docs |
-| Extension `sessionManager` flush to disk | Taking ownership of a resumed transcript (EXT-35) | **unverified** (flush is documented for session storage, not for the extension's read-only manager) |
+| Extension `ctx.sessionManager.ensureOnDisk()` | Save a new headless work session before the first model reply | `ReadonlySessionManager` in 19.1.1; stock lane contract |
 | Failing a provider request from `before_provider_request` | Model barrier (EXT-14) | **unverified**; design uses `ctx.abort()` from `before_agent_start` and `turn_start` instead |
 | Model registry "subscription versus metered billing" | Model readback detail (EXT-14 requirement 40) | **unverified**; field omitted until found |
 | Separate-realm worker's parent session ID in the extension | Shell rules for out-of-process subagents (EXT-04) | **unverified**; `ctx.agent.parentId` covers in-process subagents (docs) |
@@ -358,7 +358,9 @@ reads retried with backoff, writes never retried after an uncertain outcome. Tok
 **Hand-off confirmation.** A headless delivery's text starts with a short Cataly envelope line carrying the
 delivery ID and, for requests, the room and message IDs. The delivery is confirmed when that line appears in a
 `user` entry of the target session file (read incrementally from the last offset after the `message_end`
-event). Tern deliveries are confirmed by the delivery ID in a `custom_message` entry's `details`.
+event). On first acceptance of a new headless work session, the bridge asks OMP to create the file
+so it can record the kickoff before the model answers. The file alone does not prove delivery.
+Tern deliveries are confirmed by the delivery ID in a `custom_message` entry's `details`.
 
 **Answers.** The hub posts a session's final answer itself (DISC-OUT-07): the last assistant message of the
 turn the request started, read from the session file once that turn ends (`prompt_result`, or an

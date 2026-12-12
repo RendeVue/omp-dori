@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Fixes
+
+- New headless work sessions save the first request without waiting for a model reply.
+  Previously, a missing first reply could leave no session file to reopen.
+
 ## 0.2.17 (2026-12-13)
 
 ### Changes

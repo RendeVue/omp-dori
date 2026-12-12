@@ -614,6 +614,52 @@ fn exercise_native_keywords(l: &Lanes) {
     }
 }
 
+/// The first user entry, not the model's first answer, proves receipt of a fresh kickoff.
+#[test]
+fn stock_lane_records_kickoff_before_the_first_model_reply() {
+    if !enabled() {
+        return;
+    }
+    let gate = Arc::new(ModelHold::default());
+    let mut l = Lanes::with_provider(
+        "",
+        "",
+        FakeModel::start_with_hold(Some(Arc::clone(&gate))),
+        &["primary", "held"],
+    );
+    l.start();
+    let key = "first-reply";
+    let request = json!({
+        "key": key, "title": "First reply", "model": "fake/held",
+        "request": "Record the first request.",
+        "checks": [{"kind": "command", "argv": ["true"]}],
+    });
+    let (opened, entries) = std::thread::scope(|scope| {
+        let open = scope.spawn(|| l.lane("open", &request));
+        let reached = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(async { tokio::time::timeout(WAIT, gate.requested.notified()).await });
+        let lane = l.record(key);
+        let entries = lane["session_file"].as_str().map(std::fs::read_to_string);
+        gate.release.notify_one();
+        reached.expect("the first request did not reach the held model");
+        (open.join().unwrap().unwrap(), entries.unwrap())
+    });
+    let saved = entries.expect("no session file while the model was waiting to answer");
+    assert!(saved.lines().any(|line| {
+        let entry: Value = serde_json::from_str(line).unwrap();
+        let message = &entry["message"];
+        let text = content(message);
+        message["role"] == "user"
+            && text.contains("[cataly:")
+            && text.contains("Record the first request.")
+    }));
+    assert!(opened.to_string().contains("started"), "{opened}");
+    assert!(l.hub.stop().success());
+}
+
 /// One lane through its whole life in stock OMP: open, a report from the lane's model through the
 /// lane tool, submission by that same lane and automatic close.
 #[test]

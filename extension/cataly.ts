@@ -10,13 +10,12 @@ import { lstatSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import type {
-	AgentToolResult, BeforeAgentStartEvent, BeforeAgentStartEventResult, ExtensionAPI, ExtensionAskDialogQuestion, ExtensionContext,
+	AgentToolResult, BeforeAgentStartEvent, BeforeAgentStartEventResult, ExtensionAPI, ExtensionAskDialogQuestion, ExtensionContext as Ctx,
 	MessageEndEvent, SessionStopEventResult, ToolCallEvent, ToolCallEventResult, ToolDefinition, ToolExecutionStartEvent,
 } from "@oh-my-pi/pi-coding-agent";
 import type { WorkerMemory } from "./worker-memory";
 
-const PROTOCOL = 1;
-const MODEL_RESOLUTION = 2;
+const [PROTOCOL, MODEL_RESOLUTION] = [1, 2];
 const VERSION = "0.0.0-source"; // `cataly extension` writes the release file with it filled in (IR req. 5-6)
 const [MARKER, DELIVERY] = ["cataly", "cataly-delivery"];
 const [CONNECT_MS, HEARTBEAT_MS, SILENT_MS, CHANGE_MS] = [1_000, 15_000, 45_000, 10_000];
@@ -26,7 +25,6 @@ const BACKOFF_S = [1, 2, 4, 8, 16, 30];
 const UNSURE = "the call may still be running or may be done: check what it would change before repeating it.";
 
 type Json = Record<string, unknown>;
-type Ctx = ExtensionContext;
 
 /** The published setting handles are optional on older stock hosts. Capture their session
  * scope from an OMP lifecycle hook, not from a later socket callback with no session scope. */
@@ -218,9 +216,8 @@ export class Bridge {
 			this.pi.on("tool_call", (e, c) => this.veto(e, c));
 		} else if (!this.token && !marked(ctx)) return;
 		this.ctx = ctx; this.session = id; this.sessionFile = file;
-		if (!sub && ctx.mode === "rpc" && this.deps.env.CATALY_MANAGED_SUPERKIT === "on") {
+		if (!sub && ctx.mode === "rpc" && this.deps.env.CATALY_MANAGED_SUPERKIT === "on")
 			this.keywordEnabled = await keywordSettings(ctx);
-		}
 		await this.anchorThinking(ctx, transition?.reason);
 		await this.connect();
 	}
@@ -289,7 +286,13 @@ export class Bridge {
 		this.apply(answer);
 		if (this.role === "none") return void (this.connecting = false);
 		owners.set(String(this.ctx.agent?.id), this.parent || this.session);
+		const freshLane = !this.wired && this.role === "lane" && !this.parent && mode === "rpc" && !hello.marker;
 		if (!this.wired) this.wire_up(); else this.resend();
+		// OMP normally delays creating the file until the first reply. The hub needs the user entry even without a reply.
+		if (freshLane) {
+			try { await this.ctx.sessionManager.ensureOnDisk(); }
+			catch { safe(() => this.ctx.ui.notify("Cataly could not save the new work session before its first reply.", "warning")); }
+		}
 		this.reportedCapabilities = undefined; // A new connection needs its own snapshot, including after a hub restart.
 		this.capabilities();
 		this.status(answer.status as string | undefined);
@@ -415,10 +418,8 @@ export class Bridge {
 		const nonstock = [...new Set(this.pi.getAllTools()
 			.filter(t => active.has(t.name) && t.sourceInfo.source !== "builtin" && !this.registered.has(t.name)).map(t => t.name))].sort();
 		const line = this.line("bridge.capabilities", { session: this.session, nonstock });
-		if (line !== this.reportedCapabilities) {
-			this.wire.write(line);
-			this.reportedCapabilities = line;
-		}
+		if (line !== this.reportedCapabilities) this.wire.write(line);
+		this.reportedCapabilities = line;
 		if (heartbeat) void Promise.resolve(this.memory).then(memory => this.send("bridge.ping", memory?.watermark() ?? {}));
 	}
 

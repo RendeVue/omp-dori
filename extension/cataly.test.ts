@@ -107,6 +107,38 @@ test("message_end previews keep a whole-character UTF-8 prefix of at most 2 KiB"
 	}
 });
 
+test.each([
+	["lane", "rpc", false, 1], ["lane", "rpc", true, 0], ["lane", "tui", false, 0],
+	["lead", "rpc", false, 0], ["none", "rpc", false, 0],
+] as const)("first acceptance persists only fresh headless lanes (%s, %s, marked=%s)", async (role, mode, marked, expected) => {
+	const pi = fakePi();
+	const ctx = ctxOf(pi);
+	ctx.mode = mode;
+	if (marked) pi.appendEntry("cataly", { v: 1 });
+	let saves = 0;
+	Object.assign(ctx.sessionManager, { ensureOnDisk: async () => { saves++; } });
+	const b = bridge(pi, { env: { CATALY_LAUNCH: "tok" }, connect: fakeHub(role, [], { n: 0 }), uid: () => 1 });
+	await pi.emit("session_start", {}, ctx);
+	expect(saves).toBe(expected);
+	if (expected) {
+		pi.entries.length = 0;
+		await b.connect();
+		expect(saves).toBe(1);
+	}
+});
+
+test("a failed kickoff save warns without dropping the accepted lane", async () => {
+	const pi = fakePi();
+	const ctx = ctxOf(pi);
+	const notify = spyOn(ctx.ui, "notify");
+	Object.assign(ctx.sessionManager, { ensureOnDisk: async () => { throw new Error("disk full"); } });
+	const b = bridge(pi, { env: { CATALY_LAUNCH: "tok" }, connect: fakeHub("lane", [], { n: 0 }), uid: () => 1 });
+	await pi.emit("session_start", {}, ctx);
+	expect(notify).toHaveBeenCalledWith("Cataly could not save the new work session before its first reply.", "warning");
+	expect(b.role).toBe("lane");
+	expect(b.connecting).toBe(false);
+});
+
 test("role none leaves the session inert", async () => {
 	const pi = fakePi();
 	const connects = { n: 0 };
