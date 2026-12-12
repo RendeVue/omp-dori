@@ -83,7 +83,16 @@ async fn finish(paths: &Paths, sign_in: bool) -> Result<(), Failure> {
         .map_err(Failure::Refused)?;
     if sign_in {
         match register_onboarding_startup(paths, &cfg) {
-            Ok(()) => out::line("Cataly will start when you sign in to Windows."),
+            Ok(layout) => {
+                out::line("Cataly will start when you sign in to Windows.");
+                if let Err(error) = super::install::supervise_onboarding_hub(&layout) {
+                    out::line(&crate::sys::secrets::mask(&error));
+                    frame(
+                        'N',
+                        "Start at sign-in is enabled. The current hub is not monitored. Sign out and back in to start the installed version with crash recovery.",
+                    )?;
+                }
+            }
             Err(error) => {
                 out::line(&crate::sys::secrets::mask(&error));
                 frame(

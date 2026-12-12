@@ -22,7 +22,8 @@ pub(crate) use windows::{
     canonical_private_directory, check_owner_handle, check_private_dir, check_private_handle,
     check_transcript_handle, claim_private_dir, create_private, create_private_dir,
     ensure_private_dir, lock_file, open_append_private, open_checked_private, open_checked_sidecar,
-    owner_sid, pin_private_storage, set_owner_only, windows_no_reparse, windows_transcript_path,
+    open_workspace_file, owner_sid, pin_private_storage, pin_workspace_dir, set_owner_only,
+    windows_no_reparse, windows_transcript_path, workspace_stream,
 };
 
 /// A file-system operation failed or found a file that is not safely the owner's.

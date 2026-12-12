@@ -390,11 +390,14 @@ pub(crate) struct Retained {
 /// `status stats` reply.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Stats {
+    /// Resident bytes (the working set on Windows).
     pub(crate) rss_bytes: Option<u64>,
-    /// The part of `rss_bytes` that is the hub's own data rather than pages of the program file;
-    /// absent where the OS does not tell (macOS) and from a hub older than this field.
+    /// Anonymous resident bytes (Linux).
     #[serde(default)]
     pub(crate) anon_bytes: Option<u64>,
+    /// Private committed bytes (Windows), including any nonresident pages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) private_commit_bytes: Option<u64>,
     /// Tokio tasks alive in the hub (a count that grows with work done would be a task leak).
     #[serde(default)]
     pub(crate) tasks: Option<u64>,
@@ -403,6 +406,9 @@ pub(crate) struct Stats {
     pub(crate) retained: Option<Retained>,
     pub(crate) host_memory: Option<HostMemory>,
     pub(crate) host_load: Option<HostLoad>,
+    /// Share of processor time spent busy (Windows), distinct from Unix load averages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) host_cpu_busy_percent: Option<f64>,
     pub(crate) state_disk: Option<HostDisk>,
     pub(crate) control_latency: Option<LatencySummary>,
     pub(crate) store_commit_latency: Option<LatencySummary>,
@@ -526,7 +532,7 @@ impl HostLoad {
 }
 
 impl HostMemory {
-    /// Free memory share in per cent: Linux available/total, macOS the kernel's memory level.
+    /// Free memory share: available/total on Linux and Windows, the kernel's level on macOS.
     #[allow(clippy::cast_precision_loss)]
     pub(crate) fn free_percent(&self) -> Option<f64> {
         match self.level_percent {

@@ -8,6 +8,7 @@
 //! ```text
 //! npm  <prefix>/lib/node_modules/cataly/node_modules/cataly-<target>/{cataly, cataly.ts}
 //!      <prefix>/lib/node_modules/cataly-<target>/...                 (hoisted)
+//!      <prefix>/node_modules/...                                   (Windows)
 //! Bun  <BUN_INSTALL>/install/global/node_modules/cataly-<target>/...
 //! ```
 
@@ -20,6 +21,9 @@ use super::install::BINARY;
 #[cfg(unix)]
 use super::install::EXTENSION;
 use super::release::TARGET;
+
+#[cfg(windows)]
+mod windows;
 
 /// The npm name of the package carrying the binary and the extension.
 pub(crate) const NAME: &str = "cataly";
@@ -87,20 +91,20 @@ impl Manager {
                 .to_string()
         };
         match self {
-            Self::Npm { prefix } => (
-                vec![
-                    executable(
-                        "npm",
-                        prefix.join(if cfg!(windows) { "npm.cmd" } else { "bin/npm" }),
-                    ),
+            Self::Npm { prefix } => {
+                #[cfg(unix)]
+                let mut argv = vec![executable("npm", prefix.join("bin/npm"))];
+                #[cfg(windows)]
+                let mut argv = windows::npm_command(prefix);
+                argv.extend([
                     "install".into(),
                     "--global".into(),
                     "--prefix".into(),
                     prefix.display().to_string(),
                     spec,
-                ],
-                Vec::new(),
-            ),
+                ]);
+                (argv, Vec::new())
+            }
             Self::Bun { home } => (
                 vec![
                     executable(
@@ -204,7 +208,7 @@ impl Package {
     pub(crate) fn link_extension(&self) -> Result<(), String> {
         #[cfg(windows)]
         {
-            windows_extension(self, false)
+            windows_extension(self, Some(crate::omp::extension::file().as_bytes()), false)
         }
         #[cfg(unix)]
         {
@@ -216,7 +220,10 @@ impl Package {
     pub(crate) fn unlink_extension(&self) -> Result<(), String> {
         #[cfg(windows)]
         {
-            windows_extension(self, true)
+            if let Some(manager) = &self.manager {
+                manager.clean_images();
+            }
+            windows_extension(self, None, false)
         }
         #[cfg(unix)]
         {
@@ -237,6 +244,7 @@ fn named(path: &Path, name: &str) -> bool {
 /// per-target package).
 fn manager(modules: &Path) -> Option<Manager> {
     let up = modules.parent()?;
+    #[cfg(unix)]
     if named(up, "global") {
         let install = up.parent().filter(|i| named(i, "install"))?;
         return Some(Manager::Bun {
@@ -250,17 +258,7 @@ fn manager(modules: &Path) -> Option<Manager> {
         } else {
             up
         };
-        // A local npm dependency has the same node_modules spelling. Only known global
-        // prefixes get npm-global guidance; everything else is managed by its caller.
-        let configured = std::env::var_os("NPM_CONFIG_PREFIX").map(PathBuf::from);
-        let standard = std::env::var_os("APPDATA").map(|dir| PathBuf::from(dir).join("npm"));
-        let is_global = [configured, standard]
-            .into_iter()
-            .flatten()
-            .any(|path| std::fs::canonicalize(path).ok().as_deref() == Some(prefix));
-        is_global.then(|| Manager::Npm {
-            prefix: prefix.to_path_buf(),
-        })
+        windows::manager(prefix)
     }
     // npm: hoisted into `<prefix>/lib/node_modules`, or nested under the `cataly` package there.
     #[cfg(unix)]
@@ -300,7 +298,7 @@ fn link_extension_at(link: &Path, target: &Path) -> Result<(), String> {
 }
 
 #[cfg(windows)]
-fn windows_extension(package: &Package, remove: bool) -> Result<(), String> {
+fn windows_extension(package: &Package, bytes: Option<&[u8]>, refresh: bool) -> Result<(), String> {
     use crate::sys::fs::{create_atomic, read_private, write_atomic};
     use crate::sys::release::EXTENSION_MAX;
 
@@ -321,6 +319,11 @@ fn windows_extension(package: &Package, remove: bool) -> Result<(), String> {
         .as_ref()
         .filter(|(dir, path, _)| *dir == package.dir && *path == link)
         .map(|(_, _, hash)| hash.as_str());
+    // An update only refreshes a bridge this package already manages. First use is
+    // still the hub's or worker's decision, never an implicit takeover from another install.
+    if refresh && known.is_none() {
+        return Ok(());
+    }
 
     let digest =
         |bytes: &[u8]| super::hex(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref());
@@ -328,7 +331,7 @@ fn windows_extension(package: &Package, remove: bool) -> Result<(), String> {
         .map_err(|e| e.to_string())?
         .as_deref()
         .map(digest);
-    if remove {
+    let Some(bytes) = bytes else {
         if existing.is_some() && existing.as_deref() == known {
             std::fs::remove_file(&link).map_err(|e| format!("{}: {e}", link.display()))?;
         }
@@ -336,8 +339,7 @@ fn windows_extension(package: &Package, remove: bool) -> Result<(), String> {
             std::fs::remove_file(&receipt).map_err(|e| format!("{}: {e}", receipt.display()))?;
         }
         return Ok(());
-    }
-    let bytes = crate::omp::extension::file().as_bytes();
+    };
     let hash = digest(bytes);
     if existing
         .as_ref()

@@ -143,6 +143,19 @@ fn status_stats_and_usage_errors() {
         let anon = figures["anon_bytes"].as_u64().unwrap();
         assert!(anon > 0 && anon < resident, "{anon} of {resident}");
     }
+    #[cfg(windows)]
+    {
+        assert!(figures["anon_bytes"].is_null());
+        assert!(figures["host_load"].is_null());
+        assert!(figures["private_commit_bytes"].as_u64().unwrap() > 0);
+        let cpu = figures["host_cpu_busy_percent"].as_f64().unwrap();
+        assert!((0.0..=100.0).contains(&cpu), "{figures}");
+        let report = String::from_utf8(hub.cli(&["status", "stats"]).stdout).unwrap();
+        for field in ["working set", "private commit", "host CPU", "% busy"] {
+            assert!(report.contains(field), "{field}: {report}");
+        }
+        assert!(!report.contains("host load"), "{report}");
+    }
     assert!(figures["control_latency"]["count"].as_u64().unwrap() >= 5);
     assert!(figures["store_commit_latency"]["count"].as_u64().unwrap() >= 1);
     let usage = hub.cli(&["job", "run"]);

@@ -167,8 +167,16 @@ WSL, 관리자 권한, npm, PowerShell 명령 입력은 필요 없습니다.
 
 Windows용 설치 프로그램은 릴리스 서명을 검증한 뒤 `%LOCALAPPDATA%\Cataly`에 설치합니다.
 세션을 실행하려면 [Windows용 OMP](https://omp.sh/)를 별도로 설치하세요.
-Windows에서는 headless OMP를 사용하며 Tern 세션은 지원하지 않습니다.
-Windows SSH 워커는 일반 체크아웃에서 실행할 수 있지만, 격리된 빈 작업공간은 지원하지 않습니다.
+새 로컬 세션은 기본적으로 터미널 없이 실행합니다. Tern에서 보려면 Tern을 열고
+`[sessions]`에 `runtime = "tern"`을 설정하세요. 허브의 `Path`에 `tern.exe`가 없다면
+같은 섹션의 `tern`에 실행 파일의 절대 경로를 지정하세요.
+Windows SSH 워커는 일반 체크아웃과 격리된 빈 작업공간을 모두 지원합니다.
+
+**Connect Discord**에서 음성 통화도 설정할 수 있습니다. 기본값은 현재 설정 유지이며,
+**Off**로 끌 수 있습니다. 채널과 하루 통화 시간(분)을 지정하세요.
+OpenAI와 Gemini는 API 키로 과금됩니다. 가려진 입력란에 키를 넣고 하루 비용 한도(미국 달러)를
+확인하세요. **Codex**는 음성을 지원하는 구독과 `codex login`이 필요하며 API 키를 쓰지 않습니다.
+**Apply** 전에 제공자와 한도를 확인하세요. 글로만 대화할 때는 음성 키가 필요 없습니다.
 
 ### 처음 설정
 
@@ -179,10 +187,11 @@ cataly setup
 봇 토큰을 묻고 초대 링크를 보여준 다음 나머지를 준비합니다. 홈 방 `#cataly`,
 상태 방 `#cataly-ops`, 모델, 승인 버튼, 기본 작업을 준비합니다.
 자동 실행에는 Linux에서 systemd, macOS에서 launchd를 사용합니다. Windows에서는
-`cataly install --service`로 로그인 시 자동 실행을 선택할 수 있습니다. 직접 시작하려면
+로그인 시 자동 실행을 선택하면 허브가 비정상 종료됐을 때 자동으로 다시 시작합니다.
+직접 시작하려면
 터미널에서 `cataly hub`를 실행하세요. 끝나면 `#cataly`에 글을 쓰세요.
 
-처음 Discord를 설정할 때 OpenAI 키 파일(`secrets/voice-key`, 권한 `600`)이 있으면 음성 통화도 켭니다.
+터미널에서 처음 Discord를 설정할 때 소유자만 읽을 수 있는 OpenAI 키 파일(`secrets/voice-key`)이 있으면 음성 통화도 켭니다.
 통화 요금은 이 키로 청구되며 기본 한도는 하루 30분, 3달러입니다. 키가 없어도 글로 대화할 수 있습니다.
 통화를 쓰지 않으려면 `--voice off`, 나중에 켜려면 `cataly setup --voice on`을 쓰세요.
 `--voice-provider gemini`를 더하면 Gemini 키로 Google의 Gemini Live를 통해 대화합니다.

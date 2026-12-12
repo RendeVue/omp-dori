@@ -3,25 +3,25 @@
 
 use cataly_voice::CodexConnection;
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub(super) fn connect(
     _offer: &str,
     _voice: &str,
     _instructions: &str,
 ) -> std::future::Ready<Result<CodexConnection, String>> {
     std::future::ready(Err(
-        "Codex subscription voice is available only on Linux and macOS".into(),
+        "Codex subscription voice is available only on Linux, macOS and Windows".into(),
     ))
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod account;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod broker;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod transport;
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(super) async fn connect(
     offer: &str,
     voice: &str,

@@ -29,8 +29,8 @@
 //! The manager kills what remains. With systemd's default the whole control group got TERM at once,
 //! so a child could die before the hub knew it was stopping and its exit read as its own.
 //!
-//! Windows opts in to current-user sign-in startup instead. That registration starts the
-//! installed command with private environment settings, and does not supervise the daemon.
+//! On Windows the current user's sign-in entry starts a hidden supervisor. Each failure
+//! restart rechecks the registration, active release and private credential file.
 
 use std::collections::HashSet;
 #[cfg(unix)]
@@ -39,7 +39,6 @@ use std::fmt::Write as _;
 use std::path::Path;
 #[cfg(unix)]
 use std::path::PathBuf;
-#[cfg(unix)]
 use std::time::Duration;
 
 #[cfg(unix)]
@@ -51,8 +50,33 @@ use super::install::Layout;
 mod windows;
 #[cfg(windows)]
 pub(crate) use windows::{
-    STARTUP_ARG, disable, enable, refresh, register, restart, start_registered,
+    ADOPT_ARG, STARTUP_ARG, SUPERVISE_ARG, adopt_registered, check_activation, disable,
+    disable_after_stop, enable, refresh, register_onboarding, restart, start_registered, supervise,
+    supervised,
 };
+
+/// One Windows supervisor follows one activation. A minute of steady running earns a new
+/// retry budget. Bound even immediate restart requests from a broken executable.
+#[cfg(any(windows, test))]
+fn recovery_delay(code: i32, uptime: Duration, retries: &mut u8) -> Option<Duration> {
+    use crate::cli::exit;
+
+    if code == i32::from(exit::OK) || code == i32::from(exit::ALREADY_RUNNING) {
+        return None;
+    }
+    if uptime >= Duration::from_mins(1) {
+        *retries = 0;
+    }
+    if *retries >= 3 {
+        return None;
+    }
+    *retries += 1;
+    Some(if code == i32::from(crate::hub::RESTART) {
+        Duration::ZERO
+    } else {
+        Duration::from_secs(5)
+    })
+}
 
 /// systemd unit name and launchd label.
 #[cfg(unix)]
@@ -695,6 +719,42 @@ fn own_unit(cgroup: &str) -> Option<&str> {
             .next()
             .filter(|unit| unit.ends_with(".service"))
     })
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::{Duration, recovery_delay};
+    use crate::cli::exit;
+
+    #[test]
+    fn windows_recovery_distinguishes_shutdown_conflict_restart_and_failure() {
+        for status in [exit::OK, exit::ALREADY_RUNNING] {
+            assert_eq!(
+                recovery_delay(i32::from(status), Duration::ZERO, &mut 0),
+                None
+            );
+        }
+        assert_eq!(
+            recovery_delay(i32::from(crate::hub::RESTART), Duration::ZERO, &mut 0),
+            Some(Duration::ZERO)
+        );
+        let mut attempts = 0;
+        for code in [
+            i32::from(exit::INTERNAL),
+            101,
+            0xc000_0005_u32.cast_signed(),
+        ] {
+            assert_eq!(
+                recovery_delay(code, Duration::ZERO, &mut attempts),
+                Some(Duration::from_secs(5))
+            );
+        }
+        assert_eq!(recovery_delay(1, Duration::ZERO, &mut attempts), None);
+        assert_eq!(
+            recovery_delay(1, Duration::from_mins(1), &mut attempts),
+            Some(Duration::from_secs(5))
+        );
+    }
 }
 
 #[cfg(test)]

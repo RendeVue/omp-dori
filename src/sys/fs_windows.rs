@@ -413,6 +413,56 @@ fn pinned_private_dir(path: &Path, create: bool, access: Access) -> io::Result<V
     Ok(pins)
 }
 
+/// Pin one private component beneath an already pinned parent. Publishers need write sharing
+/// on the destination parent; no component permits removal or renaming while it is in use.
+pub(crate) fn pin_workspace_dir(path: &Path, publish_into: bool) -> io::Result<File> {
+    let sharing = if publish_into {
+        FILE_SHARE_READ | FILE_SHARE_WRITE
+    } else {
+        FILE_SHARE_READ
+    };
+    let file = directory(
+        &local_path(path)?,
+        FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL,
+        sharing,
+    )?;
+    check_private_handle(&file)?;
+    if path.canonicalize()?.as_os_str() != path.as_os_str() {
+        return Err(refused("workspace directory uses a Windows path alias"));
+    }
+    Ok(file)
+}
+
+/// Only this fixed stream on a pinned workspace directory is internal metadata. Validate the
+/// entire directory name before appending it; ordinary caller paths never allow stream syntax.
+pub(crate) fn workspace_stream(path: &Path, create: bool) -> io::Result<File> {
+    let mut name = local_path(path)?.into_os_string();
+    name.push(":cataly.workspace");
+    let stream = file_options()
+        .read(true)
+        .write(create)
+        .create_new(create)
+        .share_mode(FILE_SHARE_READ)
+        .open(name)?;
+    check_private_handle(&stream)?;
+    Ok(stream)
+}
+
+/// Open a single-link disk file without following intermediate links or accepting aliases.
+pub(crate) fn open_workspace_file(path: &Path) -> io::Result<File> {
+    let path = local_path(path)?;
+    let _parents = pin_directories(parent_path(&path)?, false)?;
+    let file = file_options()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(&path)?;
+    check_regular_file(&file)?;
+    if path.canonicalize()?.as_os_str() != path.as_os_str() {
+        return Err(refused("workspace file uses a Windows path alias"));
+    }
+    Ok(file)
+}
+
 /// Keeps a checked database directory and its ancestors pinned while SQLite uses path-based I/O.
 pub(crate) fn pin_private_storage(path: &Path) -> Result<Vec<File>, FsError> {
     private_result(

@@ -184,6 +184,10 @@ impl Terminal {
         let mut start = 0;
         loop {
             for (i, model) in models.iter().enumerate().skip(start).take(PAGE) {
+                #[cfg(windows)]
+                if self.wizard.is_some() && std::env::var_os("CATALY_SETUP_MODEL_LIST").is_some() {
+                    out::wizard_frame('M', model).map_err(|e| Failure::Refused(e.to_string()))?;
+                }
                 out::line(&format!("{}. {model}", i + 1));
             }
             let prompt = if models.is_empty() {
@@ -766,13 +770,20 @@ fn decide(
             true,
         ));
     }
-    let (mut text, voice) = if wizard.is_some() {
-        // The first-run wizard only sets up text. Do not change an existing voice setup.
-        (text, None)
+    let text = lead(planned, text, &mut items, wizard)?;
+    let (text, voice) = if let Some(term) = wizard {
+        #[cfg(all(windows, feature = "voice"))]
+        {
+            super::setup_voice::wizard(term, paths, planned, text, discord.as_ref(), &mut items)?
+        }
+        #[cfg(not(all(windows, feature = "voice")))]
+        {
+            let _ = term;
+            (text, None)
+        }
     } else {
         super::setup_voice::decide(p, paths, planned, text, discord.as_ref(), &mut items)?
     };
-    text = lead(planned, text, &mut items, wizard)?;
     items.push(eval_item(planned));
     let (text, home) = if wizard.is_some() {
         // Opening the desktop wizard never creates a GitHub backup or changes one already set.
@@ -1122,7 +1133,10 @@ fn service(
 fn print_summary(paths: &Paths, items: &[Item], creating: bool, pending: bool) {
     if out::wizard_active() {
         for item in items {
-            if matches!(item.what, "discord" | "channels" | "omp" | "Cataly") {
+            if matches!(
+                item.what,
+                "discord" | "channels" | "omp" | "Cataly" | "voice" | "voice cost" | "voice access"
+            ) {
                 out::line(&item.value);
             }
         }
@@ -1208,8 +1222,8 @@ fn apply(
             notes.extend(more.into_iter().map(|n| format!("  {n}")));
         }
         ServiceStep::Disable(layout) => {
-            if let Some(file) =
-                block_on(crate::sys::service::disable(layout)).map_err(Failure::Refused)?
+            if let Some(file) = block_on(super::install::disable_service(layout, paths))
+                .map_err(Failure::Refused)?
             {
                 notes.push(format!("service stopped and {} removed", file.display()));
             }

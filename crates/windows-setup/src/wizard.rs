@@ -27,6 +27,7 @@ enum Stage {
     InstallFailed,
     Connect,
     Connecting,
+    Choice,
     PlainPrompt,
     SecretPrompt,
     Apply,
@@ -53,6 +54,7 @@ struct Wizard {
     details: gui::Label,
     activity: gui::Edit,
     question: gui::Label,
+    choices: gui::ComboBox,
     plain: gui::Edit,
     secret: gui::Edit,
     sign_in: gui::CheckBox,
@@ -106,6 +108,16 @@ impl Wizard {
                 },
             ),
             question: label(window, "", 330, 38, false),
+            choices: gui::ComboBox::new(
+                window,
+                gui::ComboBoxOpts {
+                    position: gui::dpi(24, 370),
+                    width: gui::dpi_x(WIDTH - 48),
+                    control_style: co::CBS::DROPDOWN | co::CBS::AUTOHSCROLL,
+                    window_style: HIDDEN | co::WS::TABSTOP | co::WS::VSCROLL,
+                    ..Default::default()
+                },
+            ),
             plain: edit(window, co::ES::AUTOHSCROLL),
             secret: edit(window, co::ES::AUTOHSCROLL | co::ES::PASSWORD),
             sign_in: gui::CheckBox::new(
@@ -137,6 +149,13 @@ impl Wizard {
     fn initialize(&mut self) -> win::AnyResult<()> {
         self.plain.limit_text(Some(1024));
         self.secret.limit_text(Some(1024));
+        // Win32 includes the expanded list in the control's requested height.
+        self.choices.hwnd().SetWindowPos(
+            win::HwndPlace::None,
+            win::POINT::default(),
+            win::SIZE::with(gui::dpi_x(WIDTH - 48), gui::dpi_y(244)),
+            co::SWP::NOMOVE | co::SWP::NOZORDER | co::SWP::NOACTIVATE,
+        )?;
         if !FIXTURE && installed() {
             self.installed = Some(Ok(String::new()));
             self.screen(Stage::Connect)?;
@@ -166,7 +185,7 @@ impl Wizard {
                 "&Connect Discord",
                 "Skip for now",
             ),
-            Stage::Connecting | Stage::PlainPrompt | Stage::Acknowledge => (
+            Stage::Connecting | Stage::Choice | Stage::PlainPrompt | Stage::Acknowledge => (
                 "Connect",
                 "Follow the steps below to connect Discord. Keep this window open while setup is running.",
                 "&Continue",
@@ -246,6 +265,7 @@ impl Wizard {
             stage,
             Stage::InstallFailed
                 | Stage::Connecting
+                | Stage::Choice
                 | Stage::PlainPrompt
                 | Stage::SecretPrompt
                 | Stage::Apply
@@ -260,10 +280,15 @@ impl Wizard {
             self.question.hwnd(),
             matches!(
                 stage,
-                Stage::PlainPrompt | Stage::SecretPrompt | Stage::Apply | Stage::Acknowledge
+                Stage::Choice
+                    | Stage::PlainPrompt
+                    | Stage::SecretPrompt
+                    | Stage::Apply
+                    | Stage::Acknowledge
             ),
         );
         show(self.plain.hwnd(), stage == Stage::PlainPrompt);
+        show(self.choices.hwnd(), stage == Stage::Choice);
         show(self.secret.hwnd(), stage == Stage::SecretPrompt);
         show(self.sign_in.hwnd(), can_connect);
         show(self.omp.hwnd(), can_connect);
@@ -301,6 +326,14 @@ impl Wizard {
         match self.stage {
             Stage::Install | Stage::InstallFailed => self.begin_install()?,
             Stage::Connect | Stage::ConnectFailed | Stage::Unconfirmed => self.connect()?,
+            Stage::Choice => {
+                let answer = self.choices.hwnd().GetWindowText()?;
+                self.choices.items().delete_all();
+                self.send_answer(match answer.as_str() {
+                    "Keep current setting" | "Panel only (no chat)" => String::new(),
+                    _ => answer,
+                })?;
+            }
             Stage::PlainPrompt | Stage::SecretPrompt => self.answer()?,
             Stage::Apply => self.send_answer("y".into())?,
             Stage::Acknowledge => self.send_answer(String::new())?,
@@ -345,6 +378,7 @@ impl Wizard {
     }
 
     fn connect(&mut self) -> win::AnyResult<()> {
+        self.choices.items().delete_all();
         self.guide = None;
         self.completion = None;
         self.fault = None;
@@ -403,6 +437,31 @@ impl Wizard {
                 "Paste your Discord bot token here. It stays hidden.",
             ),
             (true, text) => (Stage::SecretPrompt, text),
+            (false, text) if text.starts_with("Discord voice:") => {
+                self.choices.items().add(&[
+                    "Keep current setting",
+                    "OpenAI",
+                    "Gemini",
+                    "Codex",
+                    "Off",
+                ])?;
+                self.choices.items().select(Some(0));
+                (
+                    Stage::Choice,
+                    "OpenAI and Gemini bill your API key. Codex uses your subscription.",
+                )
+            }
+            (false, text)
+                if text.starts_with("Chat model:") && self.choices.items().count()? > 0 =>
+            {
+                self.choices.items().add(&["Panel only (no chat)"])?;
+                let prompt = if text.contains("N/P:") {
+                    "Select a chat model or enter provider/id. N/P: next/previous page."
+                } else {
+                    "Select a chat model or enter provider/id. Leave blank for panel only."
+                };
+                (Stage::Choice, prompt)
+            }
             (false, "Apply these changes? [Y/n]") => (Stage::Apply, "Apply these changes?"),
             (false, "Press Enter once it is on:") => (
                 Stage::Acknowledge,
@@ -412,8 +471,20 @@ impl Wizard {
         };
         self.append_log(question);
         self.question.hwnd().SetWindowText(question)?;
+        let voice_key = secret && question.contains("voice API key");
+        if voice_key || stage == Stage::Choice {
+            self.guide = None;
+        }
         self.screen(stage)?;
+        if voice_key {
+            self.status.hwnd().SetWindowText(
+                "Use the voice provider's API key, not your Discord bot token. Calls are billed to this key.",
+            )?;
+        }
         match stage {
+            Stage::Choice => {
+                self.choices.hwnd().SetFocus();
+            }
             Stage::PlainPrompt | Stage::SecretPrompt => {
                 let edit = if secret { &self.secret } else { &self.plain };
                 edit.set_text("")?;
@@ -520,6 +591,11 @@ impl Wizard {
                     changed = true;
                 }
                 Ok(_) if self.fault.is_some() => {}
+                Ok(Event::Model(model))
+                    if self.stage == Stage::Connecting && self.completion.is_none() =>
+                {
+                    self.choices.items().add(&[model])?;
+                }
                 Ok(Event::Prompt { secret, text })
                     if self.stage == Stage::Connecting && self.completion.is_none() =>
                 {
@@ -550,7 +626,12 @@ impl Wizard {
                 Ok(Event::Fault(fault)) => {
                     self.stop_for_fault(fault)?;
                 }
-                Ok(Event::Prompt { .. } | Event::Notice(_) | Event::Completion(_)) => {
+                Ok(
+                    Event::Model(_)
+                    | Event::Prompt { .. }
+                    | Event::Notice(_)
+                    | Event::Completion(_),
+                ) => {
                     self.stop_for_fault(
                         "Cataly sent setup steps out of order. Close Setup and try the installer again.",
                     )?;

@@ -201,10 +201,20 @@ impl Layout {
                 Self::from_env(Some(&root))
             }
             Some(_) => Ok(default),
-            None => Ok(Self {
-                package: Package::of_running(),
-                ..default
-            }),
+            None => {
+                let package = Package::of_running();
+                // A package's lock and service marker must not claim a native installation.
+                #[cfg(windows)]
+                if let Some(package) = package {
+                    return Ok(Self {
+                        root: default.root.with_file_name("CatalyData").join("package"),
+                        command: package.binary(),
+                        package: Some(package),
+                        ..default
+                    });
+                }
+                Ok(Self { package, ..default })
+            }
         }
     }
 

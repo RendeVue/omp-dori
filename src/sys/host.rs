@@ -1,6 +1,6 @@
 //! Host readers (HOST req. 101): memory, disk and the hub's own resident memory on Linux, macOS
-//! and Windows, and load averages where the OS supplies them. macOS memory and load are read in
-//! process through `sysctl`; only the status page's own-RSS figure runs one bounded `ps` call.
+//! and Windows. CPU figures are Unix load averages or Windows busy time. macOS memory and load
+//! are read through `sysctl`; only the status page's own-RSS figure runs one bounded `ps` call.
 //! Container headroom reads cgroups, so it and its parsers exist on Linux only.
 
 use std::fmt;
@@ -30,6 +30,20 @@ pub(crate) struct Load {
     pub(crate) five: f64,
     pub(crate) fifteen: f64,
     pub(crate) cores: usize,
+}
+
+/// The native CPU metric. Busy time is a share of processor time, not a run-queue length.
+pub(crate) struct Cpu {
+    pub(crate) load: Option<Load>,
+    pub(crate) busy_percent: Option<f64>,
+}
+
+/// Process memory in bytes. Private commit can include nonresident pages.
+#[derive(Default)]
+pub(crate) struct ProcessMemory {
+    pub(crate) rss: Option<u64>,
+    pub(crate) anon: Option<u64>,
+    pub(crate) private_commit: Option<u64>,
 }
 
 /// Space on the file system holding a path, in bytes.
@@ -291,7 +305,7 @@ mod platform {
         Ok(memory)
     }
 
-    pub(crate) async fn load() -> Result<Load, HostError> {
+    pub(super) fn load() -> Result<Load, HostError> {
         let (one, five, fifteen) = parse_loadavg(&read("/proc/loadavg")?)?;
         Ok(Load {
             one,
@@ -312,14 +326,12 @@ mod platform {
             .ok_or(HostError::Parse(field))
     }
 
-    pub(crate) async fn self_rss() -> Result<u64, HostError> {
-        own("VmRSS")
-    }
-
-    /// The part of the resident memory that is the hub's own data (heap and stacks), not pages of
-    /// the program file: the part that what the hub keeps can change.
-    pub(crate) fn self_anon() -> Option<u64> {
-        own("RssAnon").ok()
+    pub(crate) fn process_memory() -> std::future::Ready<super::ProcessMemory> {
+        std::future::ready(super::ProcessMemory {
+            rss: own("VmRSS").ok(),
+            anon: own("RssAnon").ok(),
+            private_commit: None,
+        })
     }
 }
 
@@ -406,7 +418,7 @@ mod platform {
         })
     }
 
-    pub(crate) async fn load() -> Result<Load, HostError> {
+    pub(super) fn load() -> Result<Load, HostError> {
         let CtlValue::Struct(raw) = ctl("vm.loadavg")? else {
             return Err(HostError::Parse("vm.loadavg"));
         };
@@ -419,14 +431,17 @@ mod platform {
         })
     }
 
-    pub(crate) async fn self_rss() -> Result<u64, HostError> {
-        let pid = std::process::id().to_string();
-        parse_ps_rss(&helper(&["/bin/ps", "-o", "rss=", "-p", &pid]).await?)
-    }
-
     /// macOS does not tell the two parts of the resident memory apart through `ps`.
-    pub(crate) fn self_anon() -> Option<u64> {
-        None
+    pub(crate) async fn process_memory() -> super::ProcessMemory {
+        let pid = std::process::id().to_string();
+        let rss = helper(&["/bin/ps", "-o", "rss=", "-p", &pid])
+            .await
+            .and_then(|raw| parse_ps_rss(&raw))
+            .ok();
+        super::ProcessMemory {
+            rss,
+            ..Default::default()
+        }
     }
 }
 
@@ -434,8 +449,16 @@ mod platform {
 #[path = "host_windows.rs"]
 mod platform;
 #[cfg(windows)]
-pub(crate) use platform::disk;
-pub(crate) use platform::{load, memory, self_anon, self_rss};
+pub(crate) use platform::{cpu, disk};
+pub(crate) use platform::{memory, process_memory};
+
+#[cfg(unix)]
+pub(crate) fn cpu() -> std::future::Ready<Cpu> {
+    std::future::ready(Cpu {
+        load: platform::load().ok(),
+        busy_percent: None,
+    })
+}
 
 #[cfg(test)]
 mod tests {
@@ -563,7 +586,7 @@ mod tests {
         assert!(m.level_percent.is_some_and(|l| l <= 100));
         assert!(platform::number("vm.pagesize").unwrap() > 0);
         assert!(platform::number("vm.page_free_count").is_ok());
-        let l = load().await.unwrap();
+        let l = cpu().await.load.unwrap();
         assert!(
             [l.one, l.five, l.fifteen]
                 .iter()
@@ -576,12 +599,16 @@ mod tests {
     async fn live_readers_answer() {
         let m = memory().await.unwrap();
         assert!(m.total > 0 && m.available <= m.total);
-        assert!(load().await.unwrap().cores >= 1);
-        let resident = self_rss().await.unwrap();
+        let cpu = cpu().await;
+        assert!(cpu.load.unwrap().cores >= 1);
+        assert!(cpu.busy_percent.is_none());
+        let process = process_memory().await;
+        let resident = process.rss.unwrap();
         assert!(resident > 0);
+        assert!(process.private_commit.is_none());
         if cfg!(target_os = "linux") {
             // A running program always has pages of its own file resident beside its data.
-            let anon = self_anon().unwrap();
+            let anon = process.anon.unwrap();
             assert!(anon > 0 && anon < resident, "{anon} of {resident}");
         }
         assert!(disk(Path::new("/")).unwrap().total > 0);

@@ -5006,6 +5006,15 @@ fn a_promise_follow_up_stays_pending_when_its_private_thread_refuses_it() {
     hub.until(WAIT, || {
         (promises(&hub) == [("by".into(), source.clone())]).then_some(())
     });
+    // The asynchronous registration notice uses the same thread. Let it post before
+    // scripting the two refusals, so it cannot consume one during the restart.
+    fake.wait(WAIT, |f| {
+        f.bot_messages(&source).into_iter().find(|message| {
+            message["content"]
+                .as_str()
+                .is_some_and(|text| text.starts_with("약속이 등록되었습니다 · "))
+        })
+    });
     let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
     db.busy_timeout(Duration::from_secs(2)).unwrap();
     let past = jiff::Timestamp::now().as_millisecond() - 11 * 60_000;

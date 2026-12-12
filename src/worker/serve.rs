@@ -23,7 +23,6 @@ use tokio::task::JoinSet;
 
 use super::attempt::{self, AttemptState, Attempts, Report};
 use super::mux::{Mux, Timing};
-#[cfg(unix)]
 use super::workspace;
 use super::{FILE_MAX, Hello, LINE_MAX, MARKER, PROTOCOL, Probed, WorkspaceIdentity, method};
 use crate::host::lead::Lease;
@@ -54,20 +53,18 @@ const ATTEMPTS_BOUND: Duration = Duration::from_secs(10);
 /// The lease check after an attempt's OMP ended.
 const LEASE_BOUND: Duration = Duration::from_secs(5);
 
-#[cfg(windows)]
-const WORKSPACE_UNAVAILABLE: &str = "empty workspaces are unavailable on Windows: verified directory-handle launch is not supported";
-
 enum WorkspaceSupport {
     #[cfg(unix)]
     Descriptor(workspace::Image),
     #[cfg(windows)]
-    Unavailable,
+    Pinned(Result<(), String>),
 }
 
 impl WorkspaceSupport {
-    fn capture() -> Self {
+    fn capture(root: &Path) -> Self {
         #[cfg(unix)]
         {
+            let _ = root;
             let image = workspace::Image::capture();
             if let Some(error) = image.capture_error() {
                 crate::log::warn(
@@ -78,7 +75,7 @@ impl WorkspaceSupport {
             Self::Descriptor(image)
         }
         #[cfg(windows)]
-        Self::Unavailable
+        Self::Pinned(workspace::check_support(root))
     }
 
     fn available(&self) -> bool {
@@ -86,7 +83,7 @@ impl WorkspaceSupport {
             #[cfg(unix)]
             Self::Descriptor(image) => image.capture_error().is_none(),
             #[cfg(windows)]
-            Self::Unavailable => false,
+            Self::Pinned(result) => result.is_ok(),
         }
     }
 }
@@ -275,6 +272,8 @@ pub(crate) struct Child {
     pid: Option<u32>,
     attempt: String,
     #[cfg(windows)]
+    input: tokio::task::AbortHandle,
+    #[cfg(windows)]
     kill: command::KillHandle,
 }
 
@@ -386,7 +385,7 @@ where
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
     S: Future<Output = ()>,
 {
-    let workspace = Arc::new(WorkspaceSupport::capture());
+    let workspace = Arc::new(WorkspaceSupport::capture(&worker.root));
     let _lock = match take_lock(&worker.root).await {
         Ok(lock) => lock,
         Err(e) => {
@@ -772,7 +771,6 @@ struct FileParams {
     path: String,
     data: Option<String>,
     max: Option<u64>,
-    #[cfg(unix)]
     cwd: Option<String>,
     workspace: Option<WorkspaceIdentity>,
 }
@@ -863,10 +861,11 @@ async fn handle(
             )
             .await
         }
-        #[cfg(windows)]
-        method::WORKSPACE => Err(WORKSPACE_UNAVAILABLE.into()),
-        #[cfg(unix)]
         method::WORKSPACE => {
+            #[cfg(windows)]
+            if let WorkspaceSupport::Pinned(Err(error)) = workspace {
+                return Err(error.clone());
+            }
             let worker = Arc::clone(worker);
             blocking_file("the workspace operation took longer than 10 s", move || {
                 if params.get("identity_only") == Some(&Value::Bool(true)) {
@@ -1041,9 +1040,11 @@ fn older() -> Option<(u32, String)> {
 
 async fn status(worker: &Worker) -> Result<Value, String> {
     use crate::sys::host;
+    let cpu = host::cpu().await;
     Ok(json!({
         "memory": host::memory().await.ok().map(crate::proto::HostMemory::from),
-        "load": host::load().await.ok().map(crate::proto::HostLoad::from),
+        "load": cpu.load.map(crate::proto::HostLoad::from),
+        "cpu_busy_percent": cpu.busy_percent,
         "disk": host::disk(&worker.root).ok().map(crate::proto::HostDisk::from),
     }))
 }
@@ -1087,6 +1088,10 @@ async fn exec(
         output: Output::Capture,
     })
     .map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    if let Some(directory) = &mut child.directory {
+        directory.launched();
+    }
     let done = running.wait(Some(mux.cancellation())).await;
     Ok(super::link::exec_reply(&done))
 }
@@ -1097,6 +1102,9 @@ struct ChildCommand {
     env: Vec<(String, String)>,
     #[cfg(unix)]
     launch_failure: Option<workspace::LaunchFailure>,
+    // CreateProcess takes a path. Hold its verified chain continuously through launch and reap.
+    #[cfg(windows)]
+    directory: Option<workspace::Directory>,
 }
 
 impl ChildCommand {
@@ -1107,6 +1115,8 @@ impl ChildCommand {
             env: worker.env(env),
             #[cfg(unix)]
             launch_failure: None,
+            #[cfg(windows)]
+            directory: None,
         }
     }
 
@@ -1115,6 +1125,21 @@ impl ChildCommand {
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect()
+    }
+
+    fn attach(&mut self, stderr: &Path) -> Result<command::Attached, command::CommandError> {
+        let child = command::attach(
+            &self.argv,
+            self.cwd.as_deref(),
+            &self.env_refs(),
+            Some(stderr),
+            STDERR_CAP,
+        )?;
+        #[cfg(windows)]
+        if let Some(directory) = &mut self.directory {
+            directory.launched();
+        }
+        Ok(child)
     }
 
     async fn for_omp(
@@ -1170,14 +1195,25 @@ impl ChildCommand {
     }
 
     #[cfg(windows)]
-    fn in_workspace(
-        _command: Self,
-        _worker: &Worker,
-        _workspace: &WorkspaceSupport,
-        _cwd: Option<&str>,
-        _identity: &WorkspaceIdentity,
-    ) -> std::future::Ready<Result<Self, String>> {
-        std::future::ready(Err(WORKSPACE_UNAVAILABLE.into()))
+    async fn in_workspace(
+        mut self,
+        worker: &Worker,
+        workspace: &WorkspaceSupport,
+        cwd: Option<&str>,
+        identity: &WorkspaceIdentity,
+    ) -> Result<Self, String> {
+        let WorkspaceSupport::Pinned(supported) = workspace;
+        supported.clone()?;
+        let root = worker.root.clone();
+        let identity = identity.clone();
+        let cwd = PathBuf::from(cwd.ok_or("workspace command needs its working directory")?);
+        let directory = blocking_file("workspace verification took longer than 10 s", move || {
+            workspace::open_verified(&root, &identity, &cwd)
+        })
+        .await?;
+        self.cwd = Some(directory.cwd.clone());
+        self.directory = Some(directory);
+        Ok(self)
     }
 }
 
@@ -1195,7 +1231,7 @@ async fn spawn(
         return Err("spawn runs only omp".into());
     }
     let logs = worker.root.join("logs");
-    let command = ChildCommand::for_omp(worker, workspace, &p).await?;
+    let mut command = ChildCommand::for_omp(worker, workspace, &p).await?;
     if mux.is_closed() {
         return Err("the worker stream is closed".into());
     }
@@ -1204,18 +1240,11 @@ async fn spawn(
             "{CHILDREN_MAX} OMP children already run for this hub"
         ));
     }
-    let env = command.env_refs();
     // A refusal before this line started nothing; after it, every failure answers with the state
     // it recorded, so the hub knows whether a process existed.
     let mut record = worker.attempts.begin(&p.attempt, p.session.as_deref())?;
     let stderr = logs.join(format!("omp-{}.err", p.attempt));
-    let mut child = match command::attach(
-        &command.argv,
-        command.cwd.as_deref(),
-        &env,
-        Some(&stderr),
-        STDERR_CAP,
-    ) {
+    let mut child = match command.attach(&stderr) {
         Ok(child) => child,
         Err(e) => return Ok(failed(&mut record, not_spawned(), &e.to_string())),
     };
@@ -1245,19 +1274,21 @@ async fn spawn(
             return Ok(failed(&mut record, state, &e));
         }
     };
+    let (mut from_hub, mut to_hub) = tokio::io::split(stream);
+    let input = tokio::spawn(async move {
+        let _ = tokio::io::copy(&mut from_hub, &mut stdin).await;
+    });
     worker.children().insert(
         channel,
         Child {
             pid,
             attempt: p.attempt.clone(),
             #[cfg(windows)]
+            input: input.abort_handle(),
+            #[cfg(windows)]
             kill: child.kill_handle(),
         },
     );
-    let (mut from_hub, mut to_hub) = tokio::io::split(stream);
-    let input = tokio::spawn(async move {
-        let _ = tokio::io::copy(&mut from_hub, &mut stdin).await;
-    });
     let output = tokio::spawn(async move {
         let _ = tokio::io::copy(&mut stdout, &mut to_hub).await;
         let _ = to_hub.shutdown().await;
@@ -1299,7 +1330,7 @@ fn not_spawned() -> AttemptState {
     }
 }
 
-/// In workspace mode the worker initially attaches to the verifier, which execs OMP under the
+/// In Unix workspace mode the worker initially attaches to the verifier, which execs OMP under the
 /// same PID. Only the verifier's private receipt, read after a reap, proves OMP never started.
 async fn closed_attempt(
     exit: command::Exit,
@@ -1461,20 +1492,20 @@ fn signal(worker: &Worker, p: &SignalParams) -> Result<Value, String> {
     Ok(json!({}))
 }
 
-/// Windows can terminate an owned process job, but has no Unix TERM signal.
+/// Windows TERM drops the sole stdin writer. Ending that task starts the normal close timer;
+/// a repeated request during close is harmless. Only a reap can report the actual exit.
 #[cfg(windows)]
 fn signal(worker: &Worker, p: &SignalParams) -> Result<Value, String> {
-    match p.signal.as_str() {
-        "KILL" => {}
-        "TERM" => return Err("TERM is unavailable on Windows; close the child's input".into()),
-        other => return Err(format!("signal {other} is not TERM or KILL")),
-    }
-    let kill = worker
+    let (input, kill) = worker
         .children()
         .get(&p.channel)
-        .map(|c| c.kill.clone())
+        .map(|child| (child.input.clone(), child.kill.clone()))
         .ok_or("no child of this hub on that channel")?;
-    kill.start_kill().map_err(|e| e.to_string())?;
+    match p.signal.as_str() {
+        "TERM" => input.abort(),
+        "KILL" => kill.start_kill().map_err(|e| e.to_string())?,
+        other => return Err(format!("signal {other} is not TERM or KILL")),
+    }
     Ok(json!({}))
 }
 
@@ -1497,12 +1528,11 @@ fn create_session_dir(worker: &Worker, path: &str) -> Result<(), String> {
 
 /// `read`, `stat` and `write` under the root.
 fn file(worker: &Worker, name: &str, p: &FileParams) -> Result<Value, String> {
-    #[cfg(windows)]
-    if p.workspace.is_some() {
-        return Err(WORKSPACE_UNAVAILABLE.into());
-    }
     if name == method::READ {
         return read_file(worker, p);
+    }
+    if p.workspace.is_some() {
+        return Err("only read accepts a workspace identity".into());
     }
     let path = worker.confine(&p.path)?;
     if name == method::STAT {
@@ -1557,7 +1587,6 @@ fn read_file(worker: &Worker, p: &FileParams) -> Result<Value, String> {
 }
 
 fn open_read(worker: &Worker, p: &FileParams) -> Result<(std::fs::File, u64, PathBuf), String> {
-    #[cfg(unix)]
     if let Some(identity) = &p.workspace {
         let cwd = p
             .cwd

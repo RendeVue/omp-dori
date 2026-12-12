@@ -2,11 +2,6 @@
 
 ## Unreleased
 
-### Fixes
-
-- New headless work sessions save the first request without waiting for a model reply.
-  Previously, a missing first reply could leave no session file to reopen.
-
 ## 0.2.17 (2026-12-13)
 
 ### Changes
@@ -28,6 +23,12 @@
 
 ### Added
 
+- Windows can run local OMP sessions in Tern and open isolated empty SSH worker workspaces
+  without a repository. Existing sessions keep their runtime.
+- Windows Setup offers native model and optional voice provider lists, masked key input and
+  daily call limits. Codex subscription voice uses the local Codex CLI on Windows, Linux and
+  macOS without an API key. The sign-in service monitors the hub for crashes. Host and worker
+  status show Windows CPU use. Global npm and Bun installations support package updates.
 - Hosted sessions follow the existing OMP memory settings by default. Set `[sessions] memory_backend`
   to select Mnemopi or turn memory off. Idle SSH workers can transfer verified project facts
   to a separate chat memory bank when both sides opt in and their Git origins match an explicit
@@ -49,6 +50,10 @@
 
 ### Fixes
 
+- New headless work sessions save the first request without waiting for a model reply.
+  Previously, a missing first reply could leave no session file to reopen.
+- Windows Setup isolates Windows PowerShell 5.1 from inherited PowerShell 7 modules.
+- A hub restarted by a Windows update no longer inherits the updater's output pipes.
 - Windows Setup offers a numbered list of OMP chat models when no default is set, finds
   the official per-user OMP installation even before PATH refreshes, and distinguishes the
   status panel from chat. Reopen Setup and choose Connect Discord to configure an existing

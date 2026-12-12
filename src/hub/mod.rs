@@ -68,9 +68,9 @@ const STALL_LIMIT: Duration = Duration::from_secs(60);
 /// First store maintenance after start, then once a day.
 const MAINTENANCE_FIRST: Duration = Duration::from_mins(10);
 const MAINTENANCE_EVERY: Duration = Duration::from_hours(24);
-/// What `serve` returns for the owner's `hub.restart` when no service manager runs the hub: it
-/// stops in order, then runs again in place. Never a process exit status.
-const RESTART: u8 = 75;
+/// An orderly owner-requested restart. On Windows the sign-in supervisor also uses this
+/// exit code to distinguish an immediate restart from a crash or a deliberate stop.
+pub(crate) const RESTART: u8 = 75;
 
 /// State shared by the control socket and the dispatcher.
 pub(crate) struct Hub {
@@ -224,9 +224,12 @@ impl Hub {
 
     async fn stats(&self) -> Stats {
         let (lane_turns, lane_spend) = self.lanes.kept();
+        let process = host::process_memory().await;
+        let cpu = host::cpu().await;
         Stats {
-            rss_bytes: host::self_rss().await.ok(),
-            anon_bytes: host::self_anon(),
+            rss_bytes: process.rss,
+            anon_bytes: process.anon,
+            private_commit_bytes: process.private_commit,
             tasks: u64::try_from(
                 tokio::runtime::Handle::current()
                     .metrics()
@@ -239,7 +242,8 @@ impl Hub {
                 lane_spend,
             }),
             host_memory: host::memory().await.ok().map(Into::into),
-            host_load: host::load().await.ok().map(Into::into),
+            host_load: cpu.load.map(Into::into),
+            host_cpu_busy_percent: cpu.busy_percent,
             state_disk: host::disk(&self.paths.state_dir).ok().map(Into::into),
             control_latency: self.control_latency.summary().map(Into::into),
             store_commit_latency: self.store.commit_latency().summary().map(Into::into),
@@ -443,6 +447,8 @@ fn load_locked_config(paths: &Paths) -> Result<Config, String> {
     #[cfg(windows)]
     crate::sys::install::ensure_windows_runtime_active()
         .map_err(|error| format!("install: {error}"))?;
+    #[cfg(windows)]
+    crate::sys::service::check_activation()?;
     config::session::profile_migration::load(&paths.state_dir, &paths.config_file)
         .map_err(|error| format!("config {error}"))
 }
@@ -468,6 +474,9 @@ fn restart(_lock: lock::HubLock) -> ExitCode {
 
 #[cfg(windows)]
 fn restart(lock: lock::HubLock) -> ExitCode {
+    if crate::sys::service::supervised() {
+        return ExitCode::from(RESTART);
+    }
     // The next process must be able to acquire the single-instance lock before serving clients.
     drop(lock);
     let result = crate::sys::install::restart_exe()
@@ -531,6 +540,9 @@ fn catch_up_runtime() -> Result<bool, String> {
     }
     #[cfg(windows)]
     {
+        if crate::sys::service::supervised() {
+            return Err("the active service release changed while starting".into());
+        }
         spawn_successor(&behind.run, Some(&behind.version))
             .map(|()| true)
             .map_err(|e| format!("verified hub executable did not start: {e}"))
@@ -1014,10 +1026,7 @@ fn runtime(
     Box::new(move |config: &Config, exe: &Path, kind: RuntimeKind| {
         if kind == RuntimeKind::Tern {
             return Hosted::Tern(crate::host::tern::Tern {
-                #[cfg(unix)]
                 program: crate::omp::resolve(&config.sessions.tern),
-                #[cfg(windows)]
-                program: None,
                 block_session: config.sessions.tern_session.clone(),
                 omp: exe.to_path_buf(),
                 state: state.clone(),

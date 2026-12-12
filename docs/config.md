@@ -117,7 +117,7 @@ left out. A token replaced in its file stays masked until the hub restarts.
 - `cataly config check [--file <path>]` validates a file without applying it. Validation is strict:
   an unknown key, a wrong type or an out-of-range value is an error, and every error names its
   setting path, such as `jobs.nightly.cron: never fires`. Nothing in an invalid file is applied.
-- `cataly config reload` (or `SIGHUP` to the hub) reads the file again. A valid file replaces the
+- `cataly config reload` (or `SIGHUP` to the hub on Unix) reads the file again. A valid file replaces the
   running configuration as a whole; the log level changes at once, and a job whose trigger changed
   starts a new schedule. An invalid file is refused, the previous configuration stays in force, a
   `config.invalid` event is sent, and the `config` health check warns until a valid file is applied
@@ -674,10 +674,13 @@ Three providers can carry the call, chosen with `provider`:
   connection without a break, and a sliding context window lets a call outlast Gemini's
   15-minute audio session limit. Gemini runs over `websocket` only. The key in `key_file` is a
   Gemini API key from Google AI Studio.
-- `codex`: signed-in Codex subscription voice on Linux and macOS. Speech is realtime over WebRTC at the fixed
+- `codex`: signed-in Codex subscription voice on Windows, Linux and macOS. Speech is realtime over WebRTC at the fixed
   ChatGPT Codex endpoint. The default voice is `cove`. Sign in to the Codex CLI with your ChatGPT
   account (`codex login`, not API-key login) as the OS user that runs the hub. Cataly uses the
   managed login at call start; do not copy credentials into Cataly, Discord, or a key file.
+  On Windows, use a native CLI such as `%USERPROFILE%\.local\bin\codex.exe` or the native
+  x64 binary in the default global npm installation. Cataly does not execute `codex.cmd`
+  or search the current project for a login helper.
   Signing in does not grant realtime entitlement. A rejected or unavailable subscription call
   does not retry on an API key. Cataly applies the local daily and total minute limits but does
   not estimate USD; the account's own entitlements and usage limits also apply.
@@ -1477,9 +1480,10 @@ ordinary OMP bank again. Neither change moves or deletes existing memory.
 For work without a checkout, pass `"workspace": "empty"` and an explicit `worker` name, and omit
 `cwd` and `worktree`. Cataly ignores `[work] cwd` for this open and starts OMP in
 `<root>/lanes/<key>/work` on the worker. The directory, its files and the exact OMP session are
-kept when the work session closes, and reopening resumes them there. The worker's state
-filesystem must support user extended attributes (`user.*` xattrs) on directories; the open fails
-with that reason otherwise. Proof commands run in that directory on the worker. Run
+kept when the work session closes, and reopening resumes them there. On Unix, the worker's state
+filesystem must support user extended attributes (`user.*` xattrs) on directories. On Windows,
+use a private local NTFS directory with directory streams and stable file IDs.
+Proof commands run in that directory on the worker. Run
 `cataly worker update <name>` from the hub if the worker reports that it lacks empty workspace
 support.
 

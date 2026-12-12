@@ -928,6 +928,7 @@ async fn gather(
     };
     let host = Host {
         load: sample.load_percent,
+        cpu_busy_percent: sample.cpu_busy_percent,
         memory_free: sample.memory_free_percent,
         disk_free_gb: sample.disk_free_gb,
         sessions: people.models.len(),

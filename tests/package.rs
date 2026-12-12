@@ -14,6 +14,10 @@
 
 mod support;
 
+#[cfg(windows)]
+#[path = "package/windows.rs"]
+mod windows;
+
 #[cfg(unix)]
 use std::io::{BufRead, BufReader};
 #[cfg(unix)]

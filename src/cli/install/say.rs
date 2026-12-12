@@ -4,6 +4,12 @@
 
 use crate::config::Language;
 
+const INSTALLER: &str = if cfg!(windows) {
+    "install.ps1"
+} else {
+    "install.sh"
+};
+
 /// The owner's language for one install command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Say(pub(super) Language);
@@ -44,13 +50,12 @@ impl Say {
 
     pub(super) fn not_installed(self) -> String {
         match self.0 {
-            Language::Korean => {
-                "이 컴퓨터에는 Cataly가 설치되어 있지 않습니다. 먼저 install.sh, npm \
-                                 또는 Bun으로 설치하세요."
-                    .into()
-            }
+            Language::Korean => format!(
+                "이 컴퓨터에는 Cataly가 설치되어 있지 않습니다. 먼저 {INSTALLER}, npm \
+                 또는 Bun으로 설치하세요."
+            ),
             Language::English => {
-                "Cataly is not installed here; use install.sh, npm or Bun first".into()
+                format!("Cataly is not installed here; use {INSTALLER}, npm or Bun first")
             }
         }
     }
@@ -375,11 +380,11 @@ impl Say {
     pub(super) fn package_from(self, manager: &str) -> String {
         match self.0 {
             Language::Korean => format!(
-                "이 Cataly는 {manager}(으)로 설치되었습니다. --from은 install.sh 설치용이니 --from \
+                "이 Cataly는 {manager}(으)로 설치되었습니다. --from은 {INSTALLER} 설치용이니 --from \
                  없이 `cataly update`를 실행하세요."
             ),
             Language::English => format!(
-                "this Cataly was installed with {manager}; --from is for install.sh installs, so \
+                "this Cataly was installed with {manager}; --from is for {INSTALLER} installs, so \
                  run `cataly update` without it"
             ),
         }

@@ -168,6 +168,7 @@ async fn rejects_unbounded_frames_and_uncorrelated_responses() {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn dropping_the_broker_stops_the_cli_wrapper_and_its_inherited_output() {
     use crate::sys::fs::tests::{make_executable, scratch};

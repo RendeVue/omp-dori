@@ -6,20 +6,7 @@ use std::path::{Component, Path};
 
 use rustix::fs::{self, Mode, OFlags};
 
-use super::{Directory, FILE_FLAGS, WorkspaceIdentity, open_dir, resolve};
-
-/// Opens the allocation and requires its exact canonical path saved by the hub.
-pub(in crate::worker) fn open_verified(
-    root: &Path,
-    identity: &WorkspaceIdentity,
-    cwd: &Path,
-) -> Result<Directory, String> {
-    let directory = resolve(root, identity, None)?;
-    if directory.cwd.as_os_str() != cwd.as_os_str() {
-        return Err("cwd does not match the verified worker workspace".into());
-    }
-    Ok(directory)
-}
+use super::{Directory, FILE_FLAGS, open_dir};
 
 pub(super) fn require_empty(dir: &File) -> io::Result<()> {
     for entry in fs::Dir::read_from(dir)? {

@@ -9,7 +9,7 @@ concern the project's origin, which `docs/provenance.md` covers.
 | 1 | Licence | MIT (before 0.2.11: AGPL-3.0-only with a commercial licence). Contributions come in under the same licence. Cataly carries only code its authors can license under MIT (`docs/provenance.md`). |
 | 2 | Name | The product, its binary, bridge, socket and paths are all named `cataly`. |
 | 3 | Relays | Discord, Telegram, Slack and voice, and the terminal runtime (tern). |
-| 4 | Windows | No Windows build is planned; Telegram intake does not run on Windows. |
+| 4 | Windows | Native Windows 11 x64 builds and CI since 0.2.15. The same relay implementations run on Windows. |
 | 5 | Lane goals | Lanes use OMP goals. |
 | 6 | Helper session | No always-on second model session. The lead is the only standing session. |
 | 7 | Model fallback | On. When a model's quota runs out, the session may fall back to another configured model. Cataly disables OMP's automatic reset redemption and refuses recognized spend commands and dialogs. These are accidental-spend guards, not a hard no-spend guarantee; metered fallback and already-enabled overage can still cost money. See decision 19 and `DESIGN.md` 9.2. |

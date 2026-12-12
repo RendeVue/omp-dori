@@ -269,7 +269,7 @@ time with immediate "busy" refusal; delivery receipts keyed by request ID (HOST-
   environment variable above `--config` and fills an unset or empty one from `.env` files (the working
   tree's included), so the table also lists every stock variable bound to a pinned setting (`PI_PY`,
   `PI_JS` in 19.1.1 and 19.2.1) and each launch reads it from the overlay file it names and sets it
-  to that value (`1` with `on` or `ask`, `0` with `deny`), last: headless environments, the Tern block's `/usr/bin/env` assignments (the tab otherwise
+  to that value (`1` with `on` or `ask`, `0` with `deny`), last: headless environments, the Tern block's environment assignments (the tab otherwise
   inherits the terminal's environment) and a worker's spawn. Removing the variable would not do: `.env`
   would refill it. `contract_hosted_env` fails when stock OMP binds a pinned setting the table omits.
   Debug and LSP remain offered when owner-enabled; offered tools retain owner approvals.
@@ -291,7 +291,9 @@ time with immediate "busy" refusal; delivery receipts keyed by request ID (HOST-
 ### 4.3 Tern (optional)
 
 - Start: `tern new tab [session] --cwd <dir> -- /usr/bin/env CATALY_LAUNCH=<token> CATALY_SOCKET=<path> omp
-  <flags>` with the same flags as headless except mode and approval mode (HOST req. 93). The token is single-use and
+  <flags>` with the same flags as headless except mode and approval mode (HOST req. 93). On Windows,
+  `cataly.exe --internal-tern` replaces `/usr/bin/env`, separates assignments from the executable
+  with `--` and launches OMP in the block's console without a shell. The token is single-use and
   expires after 60 s, so showing it in the process list grants nothing lasting.
 - Identity, status, goal state and events come from the bridge hello and event stream (HOST req. 94-97).
 - Control through the bridge: deliver (`sendMessage` custom message with the delivery ID in `details`; wake =
@@ -1002,8 +1004,8 @@ implementation). Reused modules meet sections 9 and 10.3 and have the same tests
 One executable per target: `linux-x64`, `linux-arm64`, `darwin-arm64`, `darwin-x64` and `windows-x64`
 (static musl on Linux, native MSVC on Windows). One extension file, the same for all.
 Release assets include the target binaries, `cataly.ts`, `install.sh`, `install.ps1`, the native
-Windows setup wizard, `SHA256SUMS` and `SHA256SUMS.sig` (IR-02, plus 11.4). Windows uses stock OMP headless, with an optional
-sign-in startup entry rather than a supervisor, and runs on GitHub-hosted `windows-latest`.
+Windows setup wizard, `SHA256SUMS` and `SHA256SUMS.sig` (IR-02, plus 11.4). Windows uses stock OMP headless or in Tern, with an optional
+per-user supervisor at sign-in, and runs on GitHub-hosted `windows-latest`.
 
 On Windows, `%LOCALAPPDATA%\Cataly` contains `bin\cataly.exe`, `versions\<v>` and the atomic
 `current` version record. The stable executable selects the verified version. Activation
@@ -1011,8 +1013,8 @@ reconciles an owner-only `cataly.ts` copy in OMP's extension folder. Configurati
 state and runtime live separately under `%LOCALAPPDATA%\CatalyData`, so uninstall can retain
 them. The owner-only local named pipe uses the same line protocol as the Unix socket; the
 native helper checks the pipe's live ACL before it forwards the extension's launch token.
-Windows job objects own hosted process trees. Tern and isolated empty worker workspaces
-remain Unix-specific.
+Windows job objects own hosted process trees. Windows workers support isolated empty workspaces
+as well as checkouts.
 
 ### 11.2 Where files live (same rule on Linux and macOS)
 
@@ -1169,7 +1171,7 @@ From `docs/decisions.md`. These rows record the original design decisions; see t
 | 1 | Licence | Written from `spec/`; reused code only under 10.7 (`docs/provenance.md`); every name in section 1 is designed here | — |
 | 2 | Name | The product, binary, bridge, socket and paths are all `cataly` | — |
 | 3 | Relays, voice, tern | Discord, Telegram, Slack (5.1), voice (5.2) and the tern runtime (4.3) are all built | — |
-| 4 | Windows | No Windows build or CI; Telegram on Windows dropped | A5 |
+| 4 | Windows | Native Windows 11 x64 builds, CI and shared relay intake since 0.2.15 | A5 |
 | 5 | Lane goals | Lanes use OMP goals over rpc `goal` (verified present in 19.1.1, against HOST req. 65) | C2 |
 | 6 | Helper session | The lead is the only standing session | C5, part of A26 |
 | 7 | Model fallback | On: overlay pins `retry.modelFallback: true` and `cooldown-expiry` revert; chains from the owner's config; resets, credits and overage refused in code, except one reset per account the owner requests in a message through the lead's `omp.reset` (plan §7); model job reports instead of repairing (4.2, 6.1, 9.2) | A1 |

@@ -66,6 +66,43 @@ pub(crate) fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
     let first = args.next();
     #[cfg(windows)]
+    if let Some(arg) = first.as_deref().and_then(OsStr::to_str)
+        && matches!(
+            arg,
+            crate::sys::service::SUPERVISE_ARG
+                | crate::sys::service::STARTUP_ARG
+                | crate::sys::service::ADOPT_ARG
+        )
+    {
+        if args.next().is_some() {
+            return ExitCode::from(exit::USAGE);
+        }
+        let result = if arg == crate::sys::service::STARTUP_ARG {
+            crate::sys::install::Layout::of_running()
+                .and_then(|layout| crate::sys::service::start_registered(&layout))
+        } else if arg == crate::sys::service::ADOPT_ARG {
+            install::adopt_onboarding_hub()
+        } else {
+            crate::sys::service::supervise()
+        };
+        return match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => ExitCode::from(fail(exit::FAILED, &error)),
+        };
+    }
+    #[cfg(windows)]
+    if first.as_deref() == Some(OsStr::new(crate::host::tern::CONSOLE_ARG)) {
+        return match crate::sys::command::run_in_terminal(args) {
+            Ok(status) => ExitCode::from(
+                status
+                    .code()
+                    .and_then(|n| u8::try_from(n).ok())
+                    .unwrap_or(1),
+            ),
+            Err(error) => ExitCode::from(fail(exit::FAILED, &error)),
+        };
+    }
+    #[cfg(windows)]
     if first.as_deref() == Some(OsStr::new("--internal-bridge-pipe")) {
         let path = match args.next().as_deref() {
             Some(path) if Path::new(path).is_absolute() => Path::new(path).to_path_buf(),
@@ -100,9 +137,11 @@ pub(crate) fn main() -> ExitCode {
         let error = crate::worker::run_workspace_child(args);
         return ExitCode::from(fail(exit::FAILED, &error));
     }
-    let Ok(words) = first
-        .into_iter()
-        .chain(args)
+    run_cli(first.into_iter().chain(args))
+}
+
+fn run_cli(args: impl Iterator<Item = OsString>) -> ExitCode {
+    let Ok(words) = args
         .map(OsString::into_string)
         .collect::<Result<Vec<_>, _>>()
     else {
@@ -977,6 +1016,9 @@ fn print_stats(s: &Stats) {
     if let Some(anon) = s.anon_bytes {
         let _ = write!(memory, ", {} of it its own data", mib(anon));
     }
+    if let Some(private) = s.private_commit_bytes {
+        let _ = write!(memory, " working set, {} private commit", mib(private));
+    }
     out::line(&format!("hub memory      {memory}"));
     if let Some(m) = &s.host_memory {
         let mut line = format!(
@@ -994,6 +1036,9 @@ fn print_stats(s: &Stats) {
             "host load       {:.2} {:.2} {:.2} on {} cores",
             l.one, l.five, l.fifteen, l.cores
         ));
+    }
+    if let Some(percent) = s.host_cpu_busy_percent {
+        out::line(&format!("host CPU        {percent:.1}% busy"));
     }
     if let Some(d) = &s.state_disk {
         out::line(&format!(

@@ -18,6 +18,7 @@ pub fn target() -> &'static str {
         ("linux", "aarch64") => "linux-arm64",
         ("macos", "aarch64") => "darwin-arm64",
         ("macos", "x86_64") => "darwin-x64",
+        ("windows", "x86_64") => "windows-x64",
         (os, arch) => panic!("{os} {arch} is not a release target"),
     }
 }
@@ -109,7 +110,9 @@ pub fn variant(version: &str, broken: bool) -> PathBuf {
     let _ = std::fs::remove_dir_all(&copy);
     copy_tree(repo, &copy);
     let manifest = copy.join("Cargo.toml");
-    let text = std::fs::read_to_string(&manifest).unwrap();
+    let text = std::fs::read_to_string(&manifest)
+        .unwrap()
+        .replace("\r\n", "\n");
     let text = text.replacen(
         &format!("\nversion = \"{V1}\"\n"),
         &format!("\nversion = \"{version}\"\n"),
@@ -125,7 +128,11 @@ pub fn variant(version: &str, broken: bool) -> PathBuf {
         std::fs::write(&hub, text).unwrap();
     }
     let kept = out_dir.join(&name);
-    let out = kept.join(tree_digest(&copy));
+    let out = kept.join(format!(
+        "{}{}",
+        tree_digest(&copy),
+        std::env::consts::EXE_SUFFIX
+    ));
     if out.exists() {
         return out;
     }
@@ -145,7 +152,8 @@ pub fn variant(version: &str, broken: bool) -> PathBuf {
     let _ = std::fs::remove_dir_all(&kept);
     std::fs::create_dir_all(&kept).unwrap();
     let part = out_dir.join(format!("{name}.part"));
-    std::fs::copy(out_dir.join("target/debug/cataly"), &part).unwrap();
+    let binary = format!("cataly{}", std::env::consts::EXE_SUFFIX);
+    std::fs::copy(out_dir.join("target/debug").join(binary), &part).unwrap();
     std::fs::rename(&part, &out).unwrap();
     out
 }

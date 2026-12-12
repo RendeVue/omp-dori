@@ -43,6 +43,7 @@ pub(super) enum Completion {
 
 pub(super) enum Event {
     Log(String),
+    Model(String),
     Prompt { secret: bool, text: String },
     Guide(Guide),
     Notice(String),
@@ -211,6 +212,7 @@ impl Runtime {
         let mut command = Command::new(&executable);
         command
             .arg("--internal-windows-onboarding")
+            .env("CATALY_SETUP_MODEL_LIST", "1")
             .current_dir(self.root.path())
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::piped())
@@ -447,6 +449,11 @@ fn parse_record(line: &str) -> Event {
         .and_then(|line| line.split_once(' '))
     {
         match kind {
+            "M" if text.contains('/')
+                && !text.chars().any(|c| c.is_control() || c.is_whitespace()) =>
+            {
+                return Event::Model(text.to_owned());
+            }
             "P" | "S" => {
                 return Event::Prompt {
                     secret: kind == "S",
@@ -519,6 +526,16 @@ mod tests {
             assert_eq!(release_name(name.as_bytes()), None, "{name:?}");
         }
         assert_eq!(release_name(b"1.2.3-\xff"), None);
+    }
+
+    #[test]
+    fn only_explicit_model_records_populate_choices() {
+        assert!(matches!(
+            parse_record("\x1eM provider/model"),
+            Event::Model(model) if model == "provider/model"
+        ));
+        assert!(matches!(parse_record("\x1eM invalid"), Event::Fault(_)));
+        assert!(matches!(parse_record("\x1eM a/b\tc"), Event::Fault(_)));
     }
 
     #[test]

@@ -255,13 +255,15 @@ changes, because tools come from the hub.
   allocation has yet to be attempted. The first session record and the consumption of any owner
   authorization commit together. The worker stages the directory in its private state and
   publishes it with its ownership receipt without replacing an existing path. The worker's state
-  filesystem must support exclusive rename and user extended attributes (`user.*` xattrs) on
-  directories; without them the open fails and names the missing support. A retry must present
+  filesystem must support exclusive rename and directory identity metadata: user extended
+  attributes (`user.*` xattrs) on Unix, local NTFS file IDs and directory streams on Windows.
+  Without them the open fails and names the missing support. A retry must present
   the original reservation. A close with uncertain writer exit stays held until the worker can
   account for the attempt. If startup failed before spawning OMP, the original open can retry the
   same workspace and thread.
-- For a session in an empty workspace, the worker enters the directory through the file descriptor
-  it verified, then executes OMP in that process. A replacement at the same path cannot become
+- For a session in an empty workspace, a Unix worker enters the directory through the file descriptor
+  it verified, then executes OMP in that process. A Windows worker holds verified directory handles
+  without delete sharing while launching the child. A replacement at the same path cannot become
   the working directory of a new or resumed session.
 - Oversight tracks reported evidence and session activity in empty workspaces. Stall notices
   describe those signals. The stuck verdict requires a complete file sample, so it is unavailable

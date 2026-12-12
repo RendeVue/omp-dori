@@ -2,9 +2,9 @@
 //! OMP runs its own TUI in a Tern block the owner can watch, and the hub controls it through the
 //! bridge connection instead of rpc-ui.
 //!
-//! A start asks `tern new tab` for a block running `/usr/bin/env CATALY_LAUNCH=<token>
-//! CATALY_SOCKET=<path> omp <flags>` and waits for that OMP's bridge hello with the single-use
-//! token. From then on the session's [`Port`] holds the connection: events from the bridge move the
+//! A start asks `tern new tab` for a block running OMP with the hub socket and single-use token
+//! (via `env` on Unix or Cataly's console launcher on Windows) and waits for the bridge hello.
+//! From then on the session's [`Port`] holds the connection: events from the bridge move the
 //! state, and commands (state, deliver, interrupt, model, goal, form answer, shutdown) go out as
 //! numbered items the bridge answers with `bridge.reply`. Dialogs belong to the person at the
 //! terminal: approvals block the session and are never answered here; only forms the bridge mirrors
@@ -48,14 +48,11 @@ use crate::sys::latency::Latency;
 use crate::sys::now_ms;
 
 /// Shown when the terminal runtime is configured but Tern is not installed (HOST req. 92).
-#[cfg(unix)]
 pub(crate) const INSTALL_HINT: &str = "the tern runtime is configured but the Tern executable was not \
 found; install Tern and put `tern` on PATH, or set [sessions] tern to its absolute path, or set \
 [sessions] runtime = \"headless\"";
-/// Windows cannot launch Tern's Unix terminal command.
 #[cfg(windows)]
-pub(crate) const INSTALL_HINT: &str =
-    "the Tern runtime is not supported on Windows; set [sessions] runtime = \"headless\"";
+pub(crate) const CONSOLE_ARG: &str = "--internal-tern";
 /// A block's launch token is visible in the process list, so it is good for 60 s (DESIGN 4.3).
 const TOKEN_LIFE_MS: i64 = 60_000;
 /// `tern new` itself.
@@ -99,7 +96,7 @@ pub(crate) struct Tern {
 }
 
 impl Tern {
-    /// `tern new tab [SESSION] --cwd DIR -- /usr/bin/env CATALY_LAUNCH=.. CATALY_SOCKET=.. omp ..`;
+    /// `tern new tab [SESSION] --cwd DIR -- <launcher> CATALY_LAUNCH=.. CATALY_SOCKET=.. omp ..`;
     /// refused when the role's overlay cannot give its pins.
     fn argv(
         &self,
@@ -130,7 +127,18 @@ impl Tern {
             "--cwd".into(),
             spec.cwd.display().to_string(),
             "--".into(),
-            "/usr/bin/env".into(),
+        ]);
+        #[cfg(unix)]
+        argv.push("/usr/bin/env".into());
+        #[cfg(windows)]
+        argv.extend([
+            std::env::current_exe()
+                .map_err(|e| format!("cannot locate the Tern launcher: {e}"))?
+                .display()
+                .to_string(),
+            CONSOLE_ARG.into(),
+        ]);
+        argv.extend([
             format!("CATALY_LAUNCH={token}"),
             format!("CATALY_SOCKET={}", self.socket.display()),
         ]);
@@ -143,6 +151,9 @@ impl Tern {
                 .chain(pins)
                 .map(|(k, v)| format!("{k}={v}")),
         );
+        // Separate the assignments from the executable even if its path contains '='.
+        #[cfg(windows)]
+        argv.push("--".into());
         argv.extend(omp);
         Ok(argv)
     }
@@ -1825,5 +1836,4 @@ impl Control for Session {
 }
 
 #[cfg(test)]
-#[cfg(unix)]
 mod tests;

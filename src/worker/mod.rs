@@ -16,7 +16,7 @@ pub(crate) mod enrol;
 pub(crate) mod link;
 pub(crate) mod mux;
 pub(crate) mod serve;
-#[cfg(unix)]
+#[cfg_attr(windows, path = "workspace_windows.rs")]
 mod workspace;
 
 #[cfg(all(test, unix))]

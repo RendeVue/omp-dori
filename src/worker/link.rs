@@ -1185,6 +1185,9 @@ pub(crate) struct Resources {
     /// One-minute load per core, in per cent.
     #[serde(default)]
     pub(crate) load: Option<u32>,
+    /// CPU time spent busy over the sampling interval, in per cent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) cpu_busy_percent: Option<u32>,
     /// Free memory share, in per cent.
     #[serde(default)]
     pub(crate) memory_free: Option<u32>,
@@ -1205,6 +1208,9 @@ impl Resources {
         let whole = |n: f64| n.round().clamp(0.0, f64::from(u32::MAX)) as u32;
         Self {
             load: part::<HostLoad>(status, "load").map(|l| whole(l.percent())),
+            cpu_busy_percent: part::<f64>(status, "cpu_busy_percent")
+                .filter(|p| (0.0..=100.0).contains(p))
+                .map(whole),
             memory_free: part::<HostMemory>(status, "memory")
                 .and_then(|m| m.free_percent())
                 .map(whole),
@@ -2664,9 +2670,23 @@ pub(crate) mod tests {
     fn worker_input_fixture() {
         use std::io::{Read as _, Write as _};
 
-        if std::env::var_os(WORKER_INPUT_MODE).is_none() {
+        let Some(mode) = std::env::var_os(WORKER_INPUT_MODE) else {
+            return;
+        };
+        if mode == "check" {
+            std::fs::write("proof.tmp", b"verified").unwrap();
+            std::fs::rename("proof.tmp", "proof.txt").unwrap();
             return;
         }
+        if mode == "finish" {
+            let mut byte = [0];
+            assert_eq!(std::io::stdin().read(&mut byte).unwrap(), 0);
+            return;
+        }
+        assert_eq!(
+            std::env::current_dir().unwrap().canonicalize().unwrap(),
+            PathBuf::from(mode)
+        );
         let mut input = String::new();
         std::io::stdin().read_to_string(&mut input).unwrap();
         assert_eq!(input, "owned worker input");
@@ -2713,6 +2733,7 @@ pub(crate) mod tests {
             bridge: crate::hub::bridge::PROTOCOL,
             root: root.display().to_string(),
             os: "windows".into(),
+            empty_workspace: true,
             ..Hello::default()
         };
         (
@@ -2762,33 +2783,98 @@ pub(crate) mod tests {
     }
 
     #[cfg(windows)]
-    #[tokio::test]
-    async fn windows_worker_refuses_unverified_workspaces_and_reaps_an_owned_kill() {
-        use tokio::io::AsyncBufReadExt as _;
+    async fn windows_workspace(link: &Link) -> (super::super::WorkspaceIdentity, String, Value) {
+        let hello = link
+            .call(method::HELLO, json!({}), Duration::from_secs(12))
+            .await
+            .unwrap();
+        assert_eq!(hello["empty_workspace"], true);
+        let identity = super::super::WorkspaceIdentity {
+            key: "lane".into(),
+            token: "0123456789abcdef0123456789abcdef".into(),
+        };
+        let root_id = link
+            .call(method::WORKSPACE, json!({"identity_only": true}), STATUS)
+            .await
+            .unwrap();
+        let allocate = json!({
+            "key": identity.key, "token": identity.token, "create": true,
+            "root_id": root_id["root_id"]
+        });
+        let location = link
+            .call(method::WORKSPACE, allocate.clone(), STATUS)
+            .await
+            .unwrap();
+        let cwd = location["cwd"].as_str().unwrap().to_owned();
+        link.verify_workspace(&identity, Path::new(&cwd))
+            .await
+            .unwrap();
+        (identity, cwd, allocate)
+    }
 
-        let dir = crate::sys::fs::tests::scratch("worker-windows-attempt");
-        let root = dir.canonicalize().unwrap();
-        let (link, serving, mut channels) = windows_worker(&root);
+    #[cfg(windows)]
+    fn windows_worker_with_children(root: &Path) -> (Arc<Link>, tokio::task::JoinHandle<u8>) {
+        let (link, serving, mut channels) = windows_worker(root);
         let router = Arc::clone(&link);
         tokio::spawn(async move {
             while let Some(channel) = channels.recv().await {
                 drop(router.accept(channel));
             }
         });
-        let hello = link
-            .call(method::HELLO, json!({}), Duration::from_secs(12))
+        (link, serving)
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_worker_term_ends_only_owned_input_and_records_the_real_exit() {
+        let dir = crate::sys::fs::tests::scratch("worker-windows-term");
+        let root = dir.canonicalize().unwrap();
+        let (link, serving) = windows_worker_with_children(&root);
+        let argv = ["omp", "--exact", WORKER_INPUT_FIXTURE, "--nocapture"].map(str::to_string);
+        let mut attempt = link
+            .spawn(
+                &argv,
+                root.to_str().unwrap(),
+                &[(WORKER_INPUT_MODE.into(), "finish".into())],
+                "graceful",
+                None,
+                None,
+            )
             .await
             .unwrap();
-        assert_eq!(hello["empty_workspace"], false);
-        let identity = json!({"key": "lane", "token": "0123456789abcdef0123456789abcdef"});
-        let refusal = link
-            .call(method::WORKSPACE, json!({"identity_only": true}), STATUS)
+        assert!(link.signal(attempt.channel + 1, "TERM").await.is_err());
+        assert!(link.signal(attempt.channel, "STOP").await.is_err());
+        link.signal(attempt.channel, "TERM").await.unwrap();
+        // Keep the hub's input open. Only TERM can give this fixture EOF.
+        let ended = tokio::time::timeout(Duration::from_secs(5), attempt.exit.wait())
             .await
-            .unwrap_err();
-        assert!(
-            refusal.contains("verified directory-handle launch"),
-            "{refusal}"
+            .unwrap();
+        assert!(matches!(
+            ended,
+            AttemptState::Reaped {
+                exit: super::super::attempt::Reaped::Code(0),
+                ..
+            }
+        ));
+        assert_eq!(
+            link.attempts(&["graceful"]).await.unwrap()["graceful"],
+            ended
         );
+        assert!(link.signal(attempt.channel, "TERM").await.is_err());
+        assert!(link.signal(attempt.channel, "KILL").await.is_err());
+        link.mux.close();
+        assert_eq!(serving.await.unwrap(), crate::cli::exit::OK);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_worker_refuses_unverified_workspaces_and_reaps_an_owned_kill() {
+        use tokio::io::AsyncBufReadExt as _;
+
+        let dir = crate::sys::fs::tests::scratch("worker-windows-attempt");
+        let root = dir.canonicalize().unwrap();
+        let (link, serving) = windows_worker_with_children(&root);
+        let (identity, cwd, _) = windows_workspace(&link).await;
         let refusal = link
             .call(
                 method::SPAWN,
@@ -2797,10 +2883,16 @@ pub(crate) mod tests {
             )
             .await
             .unwrap_err();
-        assert!(
-            refusal.contains("verified directory-handle launch"),
-            "{refusal}"
-        );
+        assert!(refusal.contains("working directory"), "{refusal}");
+        let refusal = link
+            .call(
+                method::SPAWN,
+                json!({"argv": ["omp"], "attempt": "refused", "workspace": identity, "cwd": root}),
+                STATUS,
+            )
+            .await
+            .unwrap_err();
+        assert!(refusal.contains("cwd does not match"), "{refusal}");
         assert!(!root.join("attempts/refused.json").exists());
 
         let session_dir = link.root_path(&[OsStr::new("sessions"), OsStr::new("lane")]);
@@ -2814,21 +2906,15 @@ pub(crate) mod tests {
         let mut attempt = link
             .spawn(
                 &argv,
-                root.to_str().unwrap(),
-                &[(WORKER_INPUT_MODE.into(), "1".into())],
+                &cwd,
+                &[(WORKER_INPUT_MODE.into(), cwd.clone())],
                 "owned",
                 None,
-                None,
+                Some(&identity),
             )
             .await
             .unwrap();
         assert!(link.signal(attempt.channel + 1, "KILL").await.is_err());
-        assert!(
-            link.signal(attempt.channel, "TERM")
-                .await
-                .unwrap_err()
-                .contains("TERM is unavailable")
-        );
         let states = link.attempts(&["owned"]).await.unwrap();
         assert!(matches!(states["owned"], AttemptState::Running { .. }));
         // KILL must continue to work after the channel ended input and reaping has begun.
@@ -2850,6 +2936,11 @@ pub(crate) mod tests {
         })
         .await
         .unwrap();
+        link.signal(attempt.channel, "TERM").await.unwrap();
+        assert!(matches!(
+            link.attempts(&["owned"]).await.unwrap()["owned"],
+            AttemptState::Running { .. }
+        ));
         link.signal(attempt.channel, "KILL").await.unwrap();
         let ended = tokio::time::timeout(Duration::from_secs(5), attempt.exit.wait())
             .await
@@ -2866,6 +2957,58 @@ pub(crate) mod tests {
         );
         assert_eq!(link.attempts(&["owned"]).await.unwrap()["owned"], ended);
         link.mux.close();
+        assert_eq!(serving.await.unwrap(), crate::cli::exit::OK);
+        let (next, serving, _channels) = windows_worker(&root);
+        assert_eq!(next.attempts(&["owned"]).await.unwrap()["owned"], ended);
+        next.mux.close();
+        assert_eq!(serving.await.unwrap(), crate::cli::exit::OK);
+        std::fs::rename(&cwd, root.join("released")).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_worker_reopens_the_same_workspace_for_exec_and_evidence() {
+        let dir = crate::sys::fs::tests::scratch("worker-windows-reconnect");
+        let root = dir.canonicalize().unwrap();
+        let (first, serving, _channels) = windows_worker(&root);
+        let (identity, cwd, allocate) = windows_workspace(&first).await;
+        first.mux.close();
+        assert_eq!(serving.await.unwrap(), crate::cli::exit::OK);
+
+        let (next, serving, _channels) = windows_worker(&root);
+        assert_eq!(
+            next.call(method::WORKSPACE, allocate, STATUS)
+                .await
+                .unwrap()["cwd"],
+            cwd
+        );
+        let argv = ["omp", "--exact", WORKER_INPUT_FIXTURE, "--nocapture"].map(str::to_string);
+        let env = [(WORKER_INPUT_MODE, "check")];
+        let done = next
+            .exec_at(&argv, Some(&cwd), &env, STATUS, Some(&identity))
+            .await
+            .unwrap();
+        assert!(done.success(), "{done:?}");
+        let read = json!({"workspace": identity, "cwd": cwd, "path": "proof.txt", "max": 4});
+        let evidence = next.call(method::READ, read.clone(), STATUS).await.unwrap();
+        assert_eq!(evidence["data"], crate::sys::base64::encode(b"veri"));
+        assert_eq!(evidence["truncated"], true);
+        let path = Path::new(&cwd);
+        std::fs::rename(path, path.with_file_name("saved")).unwrap();
+        crate::sys::fs::create_private_dir(path).unwrap();
+        std::fs::write(path.join("proof.txt"), b"replacement").unwrap();
+        assert!(next.verify_workspace(&identity, path).await.is_err());
+        assert!(next.call(method::READ, read, STATUS).await.is_err());
+        assert!(
+            next.exec_at(&argv, Some(&cwd), &env, STATUS, Some(&identity))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            std::fs::read(path.join("proof.txt")).unwrap(),
+            b"replacement"
+        );
+        next.mux.close();
         assert_eq!(serving.await.unwrap(), crate::cli::exit::OK);
     }
 
@@ -3040,6 +3183,19 @@ pub(crate) mod tests {
         let linux = json!({"memory": {"total": 8, "available": 2, "cgroup_limit": null,
             "cgroup_used": null, "level_percent": null}});
         assert_eq!(Resources::of(&linux, 0).memory_free, Some(25));
+    }
+
+    #[test]
+    fn worker_cpu_usage_is_bounded_and_distinct_from_load() {
+        let busy = Resources::of(&json!({"cpu_busy_percent": 72.5}), 7);
+        assert_eq!((busy.cpu_busy_percent, busy.load), (Some(73), None));
+        for invalid in [json!(-0.1), json!(100.1), json!("50"), Value::Null] {
+            let r = Resources::of(&json!({"cpu_busy_percent": invalid}), 7);
+            assert_eq!(r.cpu_busy_percent, None);
+        }
+        let old: Resources = serde_json::from_value(json!({"at_ms": 7, "load": 125})).unwrap();
+        assert_eq!((old.load, old.cpu_busy_percent), (Some(125), None));
+        assert!(json!(old).get("cpu_busy_percent").is_none());
     }
 
     /// A worker's first check in a hub run follows its last check or connection by its interval;

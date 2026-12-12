@@ -6,8 +6,7 @@
 //! pacing, barge-in), 4 and 8 (pass-to-lead outcomes, transports agree), 5 (reply proof) and 6
 //! (holds).
 
-// This voice harness drives the POSIX fake OMP engine.
-#![cfg(all(unix, feature = "voice"))]
+#![cfg(feature = "voice")]
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -28,13 +27,14 @@ mod support;
 #[path = "support/voice_host.rs"]
 mod voice_host;
 
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use discord_voice::{VoiceServer, opus};
 use realtime::Script;
 use serde_json::{Value, json};
-use support::TestHub;
 use support::discord::{FakeDiscord, GUILD, Gw};
+use support::{TestHub, toml_path};
 
 const OWNER: &str = "400000000000000001";
 const OTHER: &str = "400000000000000002";
@@ -55,7 +55,8 @@ struct Call {
     n: usize,
 }
 
-fn voice_config(base: &str, transport: &str, key: &str, extra: &str) -> String {
+fn voice_config(base: &str, transport: &str, key: &Path, extra: &str) -> String {
+    let key = toml_path(key);
     format!(
         r#"[voice]
 enabled = true
@@ -71,23 +72,74 @@ summary_prices = {{ input = 0.1, cached_input = 0.01, cache_write = 0.125, outpu
 speech_price_per_minute = 0.05
 transport = "{transport}"
 api_base = "{base}"
-key_file = "{key}"
+key_file = {key}
 {extra}"#
     )
 }
 
+fn sandbox() -> TestHub {
+    let hub = TestHub::new("");
+    #[cfg(unix)]
+    {
+        hub.install_fake("omp");
+        for f in ["rpc", "turns"] {
+            hub.fixture("omp", f, Some(""));
+        }
+    }
+    #[cfg(windows)]
+    {
+        // OMP must be a native .exe. Bundle the fixture with the local Bun used for the
+        // extension; it has no package dependencies or access to the user's configuration.
+        std::fs::create_dir_all(hub.root.join("bin/omp-data")).unwrap();
+        let built = hub
+            .sandboxed("bun")
+            .env("BUN_TELEMETRY_DISABLE", "1")
+            .args([
+                "build",
+                "--compile",
+                "--no-compile-autoload-dotenv",
+                "--no-compile-autoload-bunfig",
+                "--outfile",
+            ])
+            .arg(hub.root.join("bin/omp.exe"))
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/voice_omp.js"))
+            .output()
+            .unwrap();
+        assert!(built.status.success(), "{built:?}");
+    }
+    support::create_private_dir(&hub.root.join("work"));
+    hub.private_file("token", "fake-token");
+    hub
+}
+
+impl TestHub {
+    fn stop_voice(&mut self) -> std::process::ExitStatus {
+        // Windows uses hub.stop rather than SIGTERM. A running voice task advertises
+        // its wind-down time even while it waits for the owner.
+        #[cfg(windows)]
+        if self.json(&["status", "voice", "--json"])["state"] == "running" {
+            self.request_stop_with(&json!({"voice_wind_down_s": 90}));
+            return self.wait_exit(Duration::from_secs(100));
+        }
+        self.stop()
+    }
+}
+
 /// The hub's config: the fake OMP lead, Discord on the fake with the guild, and voice.
 fn config(hub: &TestHub, discord: &FakeDiscord, voice: &str) -> String {
-    let omp = hub.root.join("bin/omp");
+    let omp = hub
+        .root
+        .join("bin/omp")
+        .with_extension(std::env::consts::EXE_EXTENSION);
     let work = hub.root.join("work");
     let token = hub.root.join("token");
     let discord = discord
         .config(&token, OWNER, &[CH])
         .replace("[discord]\n", &format!("[discord]\nguild = \"{GUILD}\"\n"));
     format!(
-        "[omp]\npath = \"{}\"\n[lead]\nmodel = \"fake/primary\"\ncwd = \"{}\"\n{discord}{voice}",
-        omp.display(),
-        work.display(),
+        "[update]\ncheck = false\n[omp]\npath = {}\n[lead]\nmodel = \"fake/primary\"\ncwd = {}\n{discord}{voice}",
+        toml_path(&omp),
+        toml_path(&work),
     )
 }
 
@@ -117,18 +169,12 @@ impl Call {
                 Vec::new()
             }}),
         );
-        let mut hub = TestHub::new("");
-        hub.install_fake("omp");
-        for f in ["rpc", "turns"] {
-            hub.fixture("omp", f, Some(""));
-        }
-        std::fs::create_dir_all(hub.root.join("work")).unwrap();
-        hub.private_file("token", "fake-token");
+        let mut hub = sandbox();
         let key = hub.private_file("voice-key", "sk-test");
         let text = config(
             &hub,
             &discord,
-            &voice_config(&server.base, transport, &key.display().to_string(), extra),
+            &voice_config(&server.base, transport, &key, extra),
         );
         hub.write_config(&text);
         hub.start();
@@ -259,7 +305,7 @@ fn owner_absent_at_start_and_voice_restart_does_not_join() {
         String::from_utf8_lossy(&shown.stdout)
             .contains(&format!("waiting for you in <#{VOICE_CH}>"))
     );
-    call.hub.stop();
+    call.hub.stop_voice();
 }
 
 /// Presence joins Discord and opens the provider; departure closes both, without stopping voice.
@@ -283,7 +329,7 @@ fn follows_owner(t: &str) {
     // A later arrival can open a new connection after the old session has settled.
     call.owner_in(true);
     assert!(call.until(WAIT, |c| c.sessions() == 2 && c.status()["present"] == true));
-    call.hub.stop();
+    call.hub.stop_voice();
 }
 both!(joins_and_leaves_with_owner, follows_owner);
 
@@ -291,11 +337,11 @@ both!(joins_and_leaves_with_owner, follows_owner);
 fn hub_restart_joins_when_owner_is_already_present() {
     let mut call = Call::start("websocket", Script::default(), 0, "");
     assert!(call.until(WAIT, |c| c.sessions() == 1));
-    call.hub.stop();
+    call.hub.stop_voice();
     call.hub.start();
     assert!(call.until(WAIT, |c| c.sessions() == 2 && c.status()["present"] == true));
     assert_eq!(call.voice.connections(), 2);
-    call.hub.stop();
+    call.hub.stop_voice();
 }
 
 /// The orderly stop `cataly update` asks for, during a call: the hub's answer names the call's
@@ -328,7 +374,7 @@ fn dropped_voice_reconnects_only_while_owner_remains() {
     call.voice.disconnect();
     assert!(!call.until(Duration::from_secs(9), |c| c.voice.connections() != 2));
     assert_eq!(call.status()["call"], "waiting");
-    call.hub.stop();
+    call.hub.stop_voice();
 }
 
 #[test]
@@ -361,7 +407,7 @@ fn repeated_voice_connection_failures_are_paced_and_leaving_cancels_the_retry() 
         !call.until(Duration::from_millis(1200), |c| c.voice.rejected().len()
             != after)
     );
-    assert!(call.hub.stop().success());
+    assert!(call.hub.stop_voice().success());
 }
 
 #[test]
@@ -381,7 +427,7 @@ fn a_fresh_gateway_snapshot_replaces_presence_before_rejoining() {
         "the old owner presence cannot cause a fresh join"
     );
     assert_eq!(call.status()["state"], "running");
-    call.hub.stop();
+    call.hub.stop_voice();
 }
 
 #[test]
@@ -412,7 +458,7 @@ fn ops_panel_reports_waiting_from_the_same_voice_state() {
         voice,
         format!("### 🎙️ 음성\n<#{VOICE_CH}>에서 너를 기다리는 중")
     );
-    call.hub.stop();
+    call.hub.stop_voice();
 }
 
 /// Check 1: with a setting missing voice stays off and names it; a missing key file is named; valid
@@ -429,13 +475,9 @@ fn check1_settings_name_the_field_and_valid_ones_start() {
         json!({"id": GUILD, "channels": [{"id": VOICE_CH, "type": 2}],
             "voice_states": [{"user_id": OWNER, "channel_id": VOICE_CH, "session_id": "o1"}]}),
     );
-    let mut hub = TestHub::new("");
-    hub.install_fake("omp");
-    hub.fixture("omp", "rpc", Some(""));
-    std::fs::create_dir_all(hub.root.join("work")).unwrap();
-    hub.private_file("token", "fake-token");
-    let missing = voice_config(&server.base, "websocket", "/nonexistent/voice-key", "")
-        .replace("speech_model = \"gpt-live-1\"\n", "");
+    let mut hub = sandbox();
+    let no_key = voice_config(&server.base, "websocket", &hub.root.join("missing-key"), "");
+    let missing = no_key.replace("speech_model = \"gpt-live-1\"\n", "");
     hub.write_config(&config(&hub, &discord, &missing));
     hub.start();
     let off = hub.until(WAIT, || {
@@ -450,7 +492,6 @@ fn check1_settings_name_the_field_and_valid_ones_start() {
         "{off}"
     );
     // Only the key is missing now.
-    let no_key = voice_config(&server.base, "websocket", "/nonexistent/voice-key", "");
     hub.write_config(&config(&hub, &discord, &no_key));
     assert!(hub.cli(&["config", "reload"]).status.success());
     let off = hub.until(WAIT, || {
@@ -464,7 +505,7 @@ fn check1_settings_name_the_field_and_valid_ones_start() {
     assert!(discord.voice_ops().is_empty(), "voice never joined");
     // Valid: voice runs and joins neither muted nor deafened.
     let key = hub.private_file("voice-key", "sk-test");
-    let valid = voice_config(&server.base, "websocket", &key.display().to_string(), "");
+    let valid = voice_config(&server.base, "websocket", &key, "");
     hub.write_config(&config(&hub, &discord, &valid));
     assert!(hub.cli(&["config", "reload"]).status.success());
     hub.until(WAIT, || {
@@ -480,7 +521,7 @@ fn check1_settings_name_the_field_and_valid_ones_start() {
         1 | 1 << 7,
         "guilds and voice states"
     );
-    hub.stop();
+    hub.stop_voice();
 }
 
 /// Check 1: a corrupt ledger stops voice through the hub and is never rewritten.
@@ -488,7 +529,7 @@ fn check1_settings_name_the_field_and_valid_ones_start() {
 fn check1_corrupt_ledger_stops_voice() {
     let mut call = Call::start("websocket", Script::default(), 0, "");
     call.until(WAIT, |c| c.sessions() == 1);
-    call.hub.stop();
+    call.hub.stop_voice();
     let db = call.hub.state().join("cataly.db");
     let conn = rusqlite::Connection::open(&db).unwrap();
     let day = jiff::Zoned::now()
@@ -521,7 +562,46 @@ fn check1_corrupt_ledger_stops_voice() {
         )
         .unwrap();
     assert_eq!(doc, "garbage", "never reset");
-    call.hub.stop();
+    call.hub.stop_voice();
+}
+
+/// Speech billed on an earlier day counts toward the total cap. Discord can still join,
+/// but neither the owner's arrival nor a fresh utterance may open a provider session.
+#[test]
+fn total_speech_cap_blocks_the_provider_after_restart() {
+    let mut call = Call::launch(
+        "websocket",
+        Script::default(),
+        0,
+        "total_minutes = 1\n",
+        false,
+    );
+    call.hub.stop_voice();
+    let db = rusqlite::Connection::open(call.hub.state().join("cataly.db")).unwrap();
+    db.execute(
+        "INSERT INTO coord (kind, id, version, at_ms, doc) VALUES ('voice_day', '2000-01-01', 1, 0, ?1)",
+        [json!({"speech_seconds":60.0,"sessions":1,"spend_usd":0.0}).to_string()],
+    )
+    .unwrap();
+    drop(db);
+    call.hub.start();
+    assert!(call.until(WAIT, |c| {
+        let status = c.status();
+        status["gateway"] == true && status["call"] == "waiting"
+    }));
+    call.owner_in(true);
+    assert!(call.until(WAIT, |c| {
+        c.voice.ready()
+            && c.text_posts()
+                .iter()
+                .any(|p| p.contains("total speech cap"))
+    }));
+    call.say(OWNER_SSRC, 1000, true);
+    assert_eq!(call.sessions(), 0);
+    let status = call.status();
+    assert_eq!(status["total_speech_seconds"], 60.0);
+    assert_eq!(status["today"]["sessions"], 0);
+    assert!(call.hub.stop_voice().success());
 }
 
 /// Check 2: only the owner's audio is received; a dead receive stream is resubscribed.
@@ -561,7 +641,7 @@ fn owner_only_and_resubscribe(t: &str) {
         call.until(Duration::from_secs(3), |c| c.loud_chunks(0) >= before + 20),
         "resubscribed after a dead stream"
     );
-    call.hub.stop();
+    call.hub.stop_voice();
 }
 both!(
     check2_owner_only_and_resubscribe,
@@ -593,7 +673,7 @@ fn plaintext_window(t: &str) {
     call.say(OWNER_SSRC, 1000, true);
     std::thread::sleep(Duration::from_secs(1));
     assert_eq!(call.sessions(), sessions, "plaintext dropped after 30 s");
-    call.hub.stop();
+    call.hub.stop_voice();
 }
 both!(check2_plaintext_window, plaintext_window);
 
@@ -657,7 +737,7 @@ fn wake_and_pace(t: &str) {
         );
     }
     drop(log);
-    call.hub.stop();
+    call.hub.stop_voice();
 }
 both!(check3_wake_and_pace, wake_and_pace);
 
@@ -687,7 +767,7 @@ fn barge_in(t: &str) {
         played < 140,
         "barge-in cleared the 3 s reply; {played} packets"
     );
-    call.hub.stop();
+    call.hub.stop_voice();
 }
 both!(check3_barge_in, barge_in);
 
@@ -800,7 +880,7 @@ fn pass_outcomes(t: &str) -> Vec<String> {
         "{delivered:?}"
     );
     let status = call.status();
-    call.hub.stop();
+    call.hub.stop_voice();
     let mut summary: Vec<String> = done
         .iter()
         .map(|o| {
@@ -865,7 +945,7 @@ fn reply_proof(t: &str) {
             call.say(OWNER_SSRC, 4000, false);
             assert_eq!(call.status()["replies_waiting"], 1, "not covered: kept");
         }
-        call.hub.stop();
+        call.hub.stop_voice();
     }
 }
 both!(check5_reply_proof, reply_proof);
@@ -900,7 +980,7 @@ fn failure_holds(t: &str) {
     assert_eq!(call.sessions(), 1, "no automatic retry");
     assert!(call.server.log.lock().unwrap().summaries.is_empty());
     // The hold survives a hub restart.
-    call.hub.stop();
+    call.hub.stop_voice();
     call.hub.start();
     call.until(WAIT, |c| c.voice.connections() >= 2);
     let s = call.status();
@@ -912,11 +992,12 @@ fn failure_holds(t: &str) {
         call.until(WAIT, |c| c.sessions() == 2),
         "restart lifts the hold"
     );
-    call.hub.stop();
+    call.hub.stop_voice();
 }
 both!(check6_failure_holds, failure_holds);
 
 /// Resident memory (KiB) and CPU time (clock ticks) of a process, from `/proc` (Linux).
+#[cfg(target_os = "linux")]
 fn usage(pid: u32) -> (u64, u64) {
     let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
     let rss = status
@@ -939,6 +1020,7 @@ fn usage(pid: u32) -> (u64, u64) {
 /// off, then its peak RSS and CPU during a 20 s fake call per transport. Run in a release build on
 /// Linux:
 /// `cargo test --release --features voice --test voice_hub measure -- --ignored --nocapture`.
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "measurement; run on demand in a release build"]
 fn measure_call_memory_and_cpu() {

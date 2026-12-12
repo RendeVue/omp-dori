@@ -29,16 +29,27 @@ pub(crate) enum Headroom {
 pub(crate) struct Sample {
     /// One-minute load per core, in per cent: shown on the panel, never judged.
     pub(crate) load_percent: Option<f64>,
-    /// Free memory share in per cent (Linux available/total; macOS the kernel's memory level).
+    /// Windows processor time spent busy, in per cent. Also for display only.
+    pub(crate) cpu_busy_percent: Option<f64>,
+    /// Free memory share in per cent (available/total, or the kernel's memory level on macOS).
     pub(crate) memory_free_percent: Option<f64>,
     pub(crate) headroom: Headroom,
     pub(crate) disk_free_gb: Option<f64>,
 }
 
-/// Takes one sample.
+/// For display only, add the native CPU figure to the pressure readings.
 pub(crate) async fn sample(disk_path: &Path) -> Sample {
-    use crate::proto::{HostDisk, HostLoad, HostMemory};
-    let load_percent = host::load().await.ok().map(|l| HostLoad::from(l).percent());
+    let cpu = host::cpu().await;
+    Sample {
+        load_percent: cpu.load.map(|l| crate::proto::HostLoad::from(l).percent()),
+        cpu_busy_percent: cpu.busy_percent,
+        ..resources(disk_path).await
+    }
+}
+
+/// The pressure job itself needs no CPU sampling interval.
+async fn resources(disk_path: &Path) -> Sample {
+    use crate::proto::{HostDisk, HostMemory};
     let memory_free_percent = host::memory()
         .await
         .ok()
@@ -47,10 +58,10 @@ pub(crate) async fn sample(disk_path: &Path) -> Sample {
         .ok()
         .map(|d| HostDisk::from(d).free_gb());
     Sample {
-        load_percent,
         memory_free_percent,
         headroom: headroom(),
         disk_free_gb,
+        ..Sample::default()
     }
 }
 
@@ -70,16 +81,19 @@ const fn headroom() -> Headroom {
     Headroom::NoLimit
 }
 
-/// The file system the disk check reads: the configured path, else home, else `/`.
+/// The file system the disk check reads: the configured path, else home, else the root.
 pub(crate) fn disk_path(p: &Pressure) -> PathBuf {
-    p.disk_path
-        .clone()
-        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
-        .unwrap_or_else(|| PathBuf::from("/"))
+    p.disk_path.clone().unwrap_or_else(|| {
+        #[cfg(unix)]
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        #[cfg(windows)]
+        let home = std::env::home_dir();
+        home.unwrap_or_else(|| PathBuf::from("/"))
+    })
 }
 
 pub(super) async fn tick(t: &mut Tick<'_>, p: &Pressure) -> Result<(), String> {
-    let s = sample(&disk_path(p)).await;
+    let s = resources(&disk_path(p)).await;
     let health = t
         .ctx
         .config()
@@ -207,6 +221,7 @@ mod tests {
     fn good() -> Sample {
         Sample {
             load_percent: Some(40.0),
+            cpu_busy_percent: None,
             memory_free_percent: Some(60.0),
             headroom: Headroom::NoLimit,
             disk_free_gb: Some(200.0),
@@ -266,9 +281,14 @@ mod tests {
         assert!(t.emits.is_empty());
         let live = sample(&dir).await;
         assert!(live.disk_free_gb.is_some());
-        assert!(live.memory_free_percent.is_some());
-        // Windows reports physical memory and disk space, but has no Unix load average.
-        assert_eq!(live.load_percent.is_some(), !cfg!(windows));
+        assert!((0.0..=100.0).contains(&live.memory_free_percent.unwrap()));
+        if cfg!(windows) {
+            assert!(live.load_percent.is_none());
+            assert!((0.0..=100.0).contains(&live.cpu_busy_percent.unwrap()));
+        } else {
+            assert!(live.load_percent.unwrap() >= 0.0);
+            assert!(live.cpu_busy_percent.is_none());
+        }
     }
 
     /// Without an enabled health job the pressure job tells a low host once, with its cause, and

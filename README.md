@@ -181,9 +181,16 @@ For scripted installs, use `npm install --global cataly` or the release's `insta
 ```
 
 The Windows installers verify the signed release and install under `%LOCALAPPDATA%\Cataly`.
-Install [OMP for Windows](https://omp.sh/) separately to run sessions. Windows supports
-headless OMP sessions, not Tern-hosted sessions. A Windows SSH worker can run with a normal
-checkout but does not offer isolated empty workspaces.
+Install [OMP for Windows](https://omp.sh/) separately to run sessions. New local sessions run
+headless by default. To watch them in Tern, open Tern and set `runtime = "tern"` under
+`[sessions]`. If `tern.exe` is not on the hub's `Path`, set `tern` to its absolute path
+in that section. Windows SSH workers support both checkouts and isolated empty workspaces.
+
+For optional voice calls, choose a provider during **Connect Discord**, a channel and a
+daily minute limit. The default keeps the current settings. Choose **Off** to disable calls.
+OpenAI and Gemini bill your API key: enter it in the masked field and set a daily USD limit.
+Codex requires `codex login` and a subscription with voice access, not an API key.
+Check the provider and limits before **Apply**. Text chat needs no voice key.
 
 ### First setup from a terminal
 
@@ -195,11 +202,11 @@ Setup asks for your bot token and prints an invite link, then sets up the rest:
 your home room `#cataly`, the status room `#cataly-ops`, the model, approval
 buttons and the default jobs. To start automatically, Cataly uses systemd on Linux
 and launchd on macOS; on Windows its opt-in startup entry runs at user sign-in
-(`cataly install --service`). You can also run `cataly hub` in a terminal.
+and restarts the hub after a crash. You can also run `cataly hub` in a terminal.
 Then write in `#cataly`.
 
-On a new Discord setup, Cataly enables voice if you supply a private OpenAI key
-file (`secrets/voice-key`, mode `600`). Calls use that key, with default daily
+On a new Discord setup from the terminal, Cataly enables voice if you supply an owner-only
+OpenAI key file (`secrets/voice-key`). Calls use that key, with default daily
 limits of 30 minutes and 3 USD. Without a key, text chat still works. Use
 `--voice off` to skip calls or `cataly setup --voice on` to add them later. Add
 `--voice-provider gemini` to talk through Google's Gemini Live on a Gemini key instead.

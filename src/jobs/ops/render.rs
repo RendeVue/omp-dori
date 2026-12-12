@@ -73,6 +73,7 @@ pub(crate) enum Level {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Host {
     pub(crate) load: Option<f64>,
+    pub(crate) cpu_busy_percent: Option<f64>,
     pub(crate) memory_free: Option<f64>,
     pub(crate) disk_free_gb: Option<f64>,
     pub(crate) sessions: usize,
@@ -232,16 +233,31 @@ fn worker_state(w: &WorkerLine, lang: Language) -> &'static str {
     }
 }
 
-/// `15% · 메모리 여유 60% · 디스크 여유 120 GB`: a worker's load and the rest, worded and rounded
-/// as the host's own figures; `?` for one it could not read.
-fn resources_text(r: &crate::worker::link::Resources, lang: Language) -> String {
+/// A worker can run a different OS than the hub. Use its own CPU measure and label in both
+/// its panel line and its details, where there is also room for a bar.
+fn resources_text(r: &crate::worker::link::Resources, lang: Language, details: bool) -> String {
+    let label = if r.cpu_busy_percent.is_some() {
+        t(lang, "CPU 사용률", "CPU busy")
+    } else if details {
+        t(lang, "부하", "Load")
+    } else {
+        t(lang, "부하", "load")
+    };
+    let cpu = r.cpu_busy_percent.or(r.load);
+    let mut heading = label.to_string();
+    if details {
+        heading.push(':');
+        if let Some(value) = cpu {
+            let _ = write!(heading, " {}", bar(f64::from(value)));
+        }
+    }
     let share = |n: Option<u32>| n.map_or_else(|| "?".to_string(), |n| percent(f64::from(n), 5.0));
     let disk = r
         .disk_free_gb
         .map_or_else(|| "?".to_string(), |d| format!("{d} GB"));
     format!(
-        "{} · {} {} · {} {disk}",
-        share(r.load),
+        "{heading} {} · {} {} · {} {disk}",
+        share(cpu),
         t(lang, "메모리 여유", "memory free"),
         share(r.memory_free),
         t(lang, "디스크 여유", "disk free"),
@@ -263,12 +279,7 @@ fn worker_line(w: &WorkerLine, lang: Language) -> String {
     if let Some(r) = &w.view.resources
         && matches!(w.view.state, State::Online | State::Idle)
     {
-        let _ = write!(
-            line,
-            " · {} {}",
-            t(lang, "부하", "load"),
-            resources_text(r, lang)
-        );
+        let _ = write!(line, " · {}", resources_text(r, lang, false));
     }
     line
 }
@@ -458,6 +469,7 @@ impl Panel {
         let host = &mut p.host;
         for n in [
             &mut host.load,
+            &mut host.cpu_busy_percent,
             &mut host.memory_free,
             &mut host.disk_free_gb,
         ]
@@ -479,9 +491,14 @@ impl Panel {
             w.view.seen_ms = None;
             w.view.checked_ms = w.view.checked_ms.map(|_| 0);
             if let Some(r) = &mut w.view.resources {
-                for n in [&mut r.load, &mut r.memory_free, &mut r.disk_free_gb]
-                    .into_iter()
-                    .flatten()
+                for n in [
+                    &mut r.load,
+                    &mut r.cpu_busy_percent,
+                    &mut r.memory_free,
+                    &mut r.disk_free_gb,
+                ]
+                .into_iter()
+                .flatten()
                 {
                     *n = 0;
                 }
@@ -601,18 +618,17 @@ pub(crate) fn low_labels(low: Low, lang: Language) -> String {
 
 fn host_value(h: &Host, lang: Language) -> String {
     let mut out = String::new();
-    match h.load {
+    let label = if h.cpu_busy_percent.is_some() || (cfg!(windows) && h.load.is_none()) {
+        t(lang, "CPU 사용률", "CPU busy")
+    } else {
+        t(lang, "부하", "Load")
+    };
+    match h.cpu_busy_percent.or(h.load) {
         Some(l) => {
-            let _ = writeln!(
-                out,
-                "{} {} {}",
-                t(lang, "부하", "Load"),
-                bar(l),
-                percent(l, 5.0)
-            );
+            let _ = writeln!(out, "{label} {} {}", bar(l), percent(l, 5.0));
         }
         None => {
-            let _ = writeln!(out, "{} ?", t(lang, "부하", "Load"));
+            let _ = writeln!(out, "{label} ?");
         }
     }
     let memory = h
@@ -1152,13 +1168,9 @@ pub(crate) fn worker_details(w: &WorkerLine, lang: Language, checking: bool) -> 
 /// checked it, as lines of its details.
 fn worker_times(v: &crate::worker::link::View, lang: Language, lines: &mut Vec<String>) {
     if let Some(r) = &v.resources {
-        let meter = r
-            .load
-            .map_or_else(String::new, |l| format!("{} ", bar(f64::from(l))));
         lines.push(format!(
-            "{} {meter}{} · {}",
-            t(lang, "부하:", "Load:"),
-            resources_text(r, lang),
+            "{} · {}",
+            resources_text(r, lang, true),
             when(r.at_ms, 'R')
         ));
     }
@@ -1550,6 +1562,7 @@ pub(crate) mod tests {
             banner: BANNER.into(),
             host: Host {
                 load: Some(38.0),
+                cpu_busy_percent: None,
                 memory_free: Some(62.0),
                 disk_free_gb: Some(210.4),
                 sessions: 3,
@@ -1725,6 +1738,7 @@ pub(crate) mod tests {
         let mut p = sample();
         let figures = Resources {
             load: Some(13),
+            cpu_busy_percent: None,
             memory_free: Some(61),
             disk_free_gb: Some(120),
             at_ms: 1_795_660_200_000,
@@ -1762,6 +1776,7 @@ pub(crate) mod tests {
         w.checked_ms = Some(1_795_660_800_000);
         w.resources = Some(Resources {
             load: Some(80),
+            cpu_busy_percent: None,
             memory_free: Some(30),
             disk_free_gb: Some(90),
             at_ms: 1_795_660_800_000,
@@ -1770,6 +1785,41 @@ pub(crate) mod tests {
         let mut first = p.clone();
         first.people.workers[2].view.checked_ms = Some(1);
         assert_ne!(first.steady(), p.steady());
+    }
+
+    #[test]
+    fn cpu_busy_is_distinct_from_load_on_the_host_and_worker() {
+        use crate::worker::link::{Resources, State};
+        let mut p = sample();
+        p.host.load = None;
+        p.host.cpu_busy_percent = Some(48.0);
+        let mut w = worker("windows-box", State::Online, 0, 0);
+        w.view.os = Some("windows".into());
+        w.view.resources = Some(Resources::of(&json!({"cpu_busy_percent": 73.0}), 7));
+        p.people.workers.push(w);
+        for (lang, label) in [
+            (Language::English, "CPU busy"),
+            (Language::Korean, "CPU 사용률"),
+        ] {
+            let body = panel(&p, lang, "x");
+            let host = texts(&body);
+            assert!(
+                host.contains(&format!("{label} {} 50%", bar(48.0))),
+                "{host}"
+            );
+            let worker = &worker_sections(&body)[0].0;
+            assert!(worker.contains(&format!("{label} 75%")), "{worker}");
+            let details = texts(&worker_details(&p.people.workers[0], lang, false)["data"]);
+            assert!(
+                details.contains(&format!("{label}: {} 75%", bar(73.0))),
+                "{details}"
+            );
+        }
+        let before = p.steady();
+        p.host.cpu_busy_percent = Some(100.0);
+        p.people.workers[0].view.resources =
+            Some(Resources::of(&json!({"cpu_busy_percent": 0}), 8));
+        assert_eq!(p.steady(), before);
     }
 
     /// The details name each fact the hub knows of the worker, and an installed update that waits
@@ -1845,6 +1895,7 @@ pub(crate) mod tests {
         w.view.checked_ms = Some(1_795_660_200_000);
         w.view.resources = Some(Resources {
             load: Some(13),
+            cpu_busy_percent: None,
             memory_free: Some(61),
             disk_free_gb: None,
             at_ms: 1_795_660_200_000,
@@ -2200,6 +2251,7 @@ pub(crate) mod tests {
                 w.view.checked_ms = Some(1_795_660_200_000);
                 w.view.resources = Some(crate::worker::link::Resources {
                     load: Some(u32::MAX),
+                    cpu_busy_percent: None,
                     memory_free: Some(100),
                     disk_free_gb: Some(u32::MAX),
                     at_ms: 1_795_660_200_000,

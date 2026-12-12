@@ -255,6 +255,46 @@ fn spawn_child(cmd: Command, program: &str) -> Result<Spawned, CommandError> {
     })
 }
 
+/// Windows' equivalent of `env KEY=VALUE ... omp.exe ...` in a Tern block. Inherit the
+/// terminal and its environment, overriding the hub's pins without invoking a command shell.
+/// Keep the job alive until OMP exits, not until the last helper it started exits.
+#[cfg(windows)]
+pub(crate) fn run_in_terminal(
+    mut args: impl Iterator<Item = std::ffi::OsString>,
+) -> Result<ExitStatus, String> {
+    let mut env = Vec::new();
+    for arg in args.by_ref() {
+        if arg == "--" {
+            break;
+        }
+        let (key, value) = arg
+            .to_str()
+            .and_then(|s| s.split_once('='))
+            .ok_or("invalid Tern environment assignment")?;
+        env.push((key.to_string(), value.to_string()));
+    }
+    let exe = args.next().ok_or("missing Tern session executable")?;
+    let program = exe.to_str().ok_or("invalid Tern session executable")?;
+    let mut cmd = Command::new(program);
+    cmd.args(args).envs(env).env(
+        "CATALY_BRIDGE_EXE",
+        std::env::current_exe().map_err(|e| e.to_string())?,
+    );
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?
+        .block_on(async {
+            let mut launched = spawn_child(cmd, program).map_err(|e| e.to_string())?;
+            launched
+                .child
+                .inner_mut()
+                .wait()
+                .await
+                .map_err(|e| e.to_string())
+        })
+}
+
 /// Spawns and waits in one call, with no cancellation.
 pub(crate) async fn run(spec: &Spec<'_>) -> Result<Finished, CommandError> {
     Ok(spawn(spec)?.wait(None).await)

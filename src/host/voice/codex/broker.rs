@@ -2,23 +2,36 @@
 
 use std::env;
 use std::ffi::OsString;
+#[cfg(unix)]
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ring::rand::{SecureRandom as _, SystemRandom};
+#[cfg(unix)]
 use rustix::fs::{Access, access};
+#[cfg(unix)]
 use rustix::io::Errno;
+#[cfg(unix)]
 use rustix::process::{Pid, Signal, kill_process_group};
 use serde::{Deserialize, Deserializer, de::DeserializeOwned};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::process::{Child, Command};
+#[cfg(unix)]
+use tokio::process::Child;
+use tokio::process::Command;
 use tokio::time::timeout;
 
 use super::account::{Account, AuthStatus, Login, Object};
+
+#[cfg(windows)]
+#[path = "broker_windows.rs"]
+mod windows;
+#[cfg(windows)]
+type Child = Box<dyn process_wrap::tokio::ChildWrapper>;
 
 const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(8);
 const REAP_DEADLINE: Duration = Duration::from_secs(1);
@@ -27,11 +40,48 @@ const FRAMES_PER_REPLY: usize = 64;
 const UNEXPECTED: &str = "Unexpected Codex managed-login response";
 
 pub(super) async fn read_login() -> Result<Login, String> {
-    let command = broker_command(|key| env::var_os(key))?;
-    let cwd = PrivateCwd::create()?;
-    run_broker(command, &cwd.0).await
+    #[cfg(unix)]
+    let (command, cwd) = (
+        broker_command(|key| env::var_os(key))?,
+        PrivateCwd::create()?,
+    );
+    #[cfg(windows)]
+    let (command, cwd, pins) = windows::broker_command(|key| env::var_os(key))?;
+    let mut broker = Broker::spawn(command, &cwd.0)?;
+    #[cfg(windows)]
+    drop(pins);
+    #[cfg(unix)]
+    let (input, output) = (broker.0.stdin.take(), broker.0.stdout.take());
+    #[cfg(windows)]
+    let (input, output) = (broker.0.stdin().take(), broker.0.stdout().take());
+    let input = input.ok_or("Codex managed-login stdin unavailable")?;
+    let output = output.ok_or("Codex managed-login stdout unavailable")?;
+    let result = timeout(HANDSHAKE_DEADLINE, read_account(input, output))
+        .await
+        .unwrap_or(Err("Codex managed login timed out"));
+    broker.finish().await?;
+    result.map_err(str::to_owned)
 }
 
+fn app_server(codex: &Path) -> Command {
+    let mut command = Command::new(codex);
+    command
+        .args([
+            "app-server",
+            "--listen",
+            "stdio://",
+            "-c",
+            "analytics.enabled=false",
+        ])
+        .env_clear()
+        .env("RUST_LOG", "off")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    command
+}
+
+#[cfg(unix)]
 fn broker_command(mut env_value: impl FnMut(&str) -> Option<OsString>) -> Result<Command, String> {
     let mut absolute = |key| match env_value(key) {
         Some(value) if Path::new(&value).is_absolute() => Ok(Some(value)),
@@ -53,22 +103,10 @@ fn broker_command(mut env_value: impl FnMut(&str) -> Option<OsString>) -> Result
         .find(|path| path.is_file() && access(path, Access::EXEC_OK).is_ok())
         .ok_or("Codex CLI is not installed")?;
     let path = env::join_paths(paths).map_err(|_| "Invalid Codex managed-login PATH")?;
-    let mut command = Command::new(codex);
+    let mut command = app_server(&codex);
     command
-        .args([
-            "app-server",
-            "--listen",
-            "stdio://",
-            "-c",
-            "analytics.enabled=false",
-        ])
-        .env_clear()
         .env("HOME", home)
         .env("PATH", path)
-        .env("RUST_LOG", "off")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
         .process_group(0)
         .kill_on_drop(true);
     for key in ["CODEX_HOME", "TMPDIR", "TEMP", "TMP"] {
@@ -82,15 +120,25 @@ fn broker_command(mut env_value: impl FnMut(&str) -> Option<OsString>) -> Result
 struct PrivateCwd(PathBuf);
 
 impl PrivateCwd {
-    fn create() -> Result<Self, &'static str> {
+    fn create(#[cfg(windows)] local: &Path) -> Result<Self, &'static str> {
         const ERROR: &str = "Could not create private Codex managed-login directory";
         let mut name = [0; 16];
         SystemRandom::new().fill(&mut name).map_err(|_| ERROR)?;
-        let dir = Path::new("/tmp").join(format!("cataly-codex-voice-{}", crate::sys::hex(&name)));
+        #[cfg(unix)]
+        let base = Path::new("/tmp");
+        #[cfg(windows)]
+        let base = local.join("CatalyData").join("runtime");
+        let dir = base.join(format!("cataly-codex-voice-{}", crate::sys::hex(&name)));
+        #[cfg(unix)]
         fs::DirBuilder::new()
             .mode(0o700)
             .create(&dir)
             .map_err(|_| ERROR)?;
+        #[cfg(windows)]
+        {
+            crate::sys::fs::ensure_private_dir(&base).map_err(|_| ERROR)?;
+            crate::sys::fs::create_private_dir(&dir).map_err(|_| ERROR)?;
+        }
         Ok(Self(dir))
     }
 }
@@ -104,6 +152,26 @@ impl Drop for PrivateCwd {
 struct Broker(Child);
 
 impl Broker {
+    fn spawn(mut command: Command, cwd: &Path) -> Result<Self, &'static str> {
+        command.current_dir(cwd);
+        #[cfg(unix)]
+        let child = command.spawn();
+        #[cfg(windows)]
+        let child = {
+            use process_wrap::tokio::{CommandWrap, JobObject, KillOnDrop};
+
+            // Assign the suspended child to a kill-on-close job before it can spawn helpers.
+            CommandWrap::from(command)
+                .wrap(KillOnDrop)
+                .wrap(JobObject)
+                .spawn()
+        };
+        child
+            .map(Self)
+            .map_err(|_| "Could not start Codex managed-login broker")
+    }
+
+    #[cfg(unix)]
     fn stop_group(&mut self) -> Result<(), &'static str> {
         let Some(pid) = self.0.id() else {
             return Ok(());
@@ -121,7 +189,12 @@ impl Broker {
     }
 
     async fn finish(&mut self) -> Result<(), &'static str> {
+        #[cfg(unix)]
         self.stop_group()?;
+        #[cfg(windows)]
+        self.0
+            .start_kill()
+            .map_err(|_| "Could not stop Codex managed-login job")?;
         timeout(REAP_DEADLINE, self.0.wait())
             .await
             .map_err(|_| "Codex managed-login shutdown timed out")?
@@ -130,35 +203,13 @@ impl Broker {
     }
 }
 
+#[cfg(unix)]
 impl Drop for Broker {
     fn drop(&mut self) {
         // This also runs on cancellation. Tokio's kill-on-drop covers the direct child and the
         // runtime reaps it when this future can no longer wait for it.
         let _ = self.stop_group();
     }
-}
-
-async fn run_broker(mut command: Command, cwd: &Path) -> Result<Login, String> {
-    let child = command
-        .current_dir(cwd)
-        .spawn()
-        .map_err(|_| "Could not start Codex managed-login broker")?;
-    let mut broker = Broker(child);
-    let input = broker
-        .0
-        .stdin
-        .take()
-        .ok_or("Codex managed-login stdin unavailable")?;
-    let output = broker
-        .0
-        .stdout
-        .take()
-        .ok_or("Codex managed-login stdout unavailable")?;
-    let result = timeout(HANDSHAKE_DEADLINE, read_account(input, output))
-        .await
-        .unwrap_or(Err("Codex managed login timed out"));
-    broker.finish().await?;
-    result.map_err(str::to_owned)
 }
 
 async fn read_account(
@@ -320,3 +371,7 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> Rpc<W, R> {
 #[cfg(test)]
 #[path = "broker_tests.rs"]
 mod tests;
+
+#[cfg(all(test, windows))]
+#[path = "broker_windows_tests.rs"]
+mod windows_tests;

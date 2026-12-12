@@ -71,8 +71,12 @@ fn fake_bridge_with_resolver(
     (seen, tx)
 }
 
+fn transcript(session: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("{session}.jsonl"))
+}
+
 fn hello(session: &str, pid: u64) -> Value {
-    json!({ "session": session, "file": format!("/tmp/{session}.jsonl"), "pid": pid, "idle": true,
+    json!({ "session": session, "file": transcript(session), "pid": pid, "idle": true,
         "model": "fake/primary", "goal": { "status": "active" }, "model_resolution_version": 1,
         "model_change_proof": true })
 }
@@ -161,6 +165,7 @@ async fn missing_tern_is_refused_with_an_install_hint() {
     writer.join().unwrap().unwrap();
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn cancelled_terminal_start_requires_a_confirmed_block_close() {
     use crate::host::startup::Cleanup;
@@ -254,13 +259,14 @@ fn the_block_runs_omp_with_the_token_and_without_rpc_flags() {
     .unwrap();
     let asked = tern.argv(Path::new("/bin/tern"), &s, "tok", None).unwrap();
     let exe = asked.iter().position(|a| a == "/bin/omp").unwrap();
-    assert_eq!(asked[exe - 5], "CATALY_WORKER_MEMORY_SINK=on");
+    let end = exe - usize::from(cfg!(windows));
+    assert_eq!(asked[end - 5], "CATALY_WORKER_MEMORY_SINK=on");
     assert_eq!(
-        asked[exe - 4],
+        asked[end - 4],
         format!("CATALY_WORKER_MEMORY_DB={}", database.display())
     );
     assert_eq!(
-        asked[exe - 3..exe],
+        asked[end - 3..end],
         ["PI_PY=1", "PI_JS=1", "CATALY_MANAGED_SUPERKIT=off"],
         "eval = \"ask\", managed Superkit off"
     );
@@ -285,18 +291,28 @@ fn the_block_runs_omp_with_the_token_and_without_rpc_flags() {
     let head: Vec<&str> = argv.iter().take(5).map(String::as_str).collect();
     assert_eq!(head, ["/bin/tern", "new", "tab", "work", "--json"]);
     let at = argv.iter().position(|a| a == "--").unwrap();
+    #[cfg(unix)]
     assert_eq!(argv[at + 1], "/usr/bin/env");
-    assert_eq!(argv[at + 2], "CATALY_LAUNCH=tok");
-    assert_eq!(argv[at + 3], "CATALY_SOCKET=/run/hub.sock");
-    assert_eq!(argv[at + 4], "PI_NOTIFICATIONS=off");
+    #[cfg(windows)]
+    {
+        assert_eq!(Path::new(&argv[at + 1]), std::env::current_exe().unwrap());
+        assert_eq!(argv[at + 2], "--internal-tern");
+    }
+    let start = at + 2 + usize::from(cfg!(windows));
+    assert_eq!(argv[start], "CATALY_LAUNCH=tok");
+    assert_eq!(argv[start + 1], "CATALY_SOCKET=/run/hub.sock");
+    assert_eq!(argv[start + 2], "PI_NOTIFICATIONS=off");
     let exe = argv.iter().position(|a| a == "/bin/omp").unwrap();
-    assert!(exe > at + 4);
-    assert_eq!(argv[exe - 5], "CATALY_WORKER_MEMORY_SINK=off");
-    assert_eq!(argv[exe - 4], "CATALY_WORKER_MEMORY_DB=");
+    let end = exe - usize::from(cfg!(windows));
+    #[cfg(windows)]
+    assert_eq!(argv[end], "--");
+    assert!(end > start + 2);
+    assert_eq!(argv[end - 5], "CATALY_WORKER_MEMORY_SINK=off");
+    assert_eq!(argv[end - 4], "CATALY_WORKER_MEMORY_DB=");
     // Policy pins follow the profile overrides. The tab's inherited PI_PY/PI_JS (or a
     // `.env` one) must not re-enable eval, independently of the managed extension pin.
     assert_eq!(
-        argv[exe - 3..exe],
+        argv[end - 3..end],
         ["PI_PY=0", "PI_JS=0", "CATALY_MANAGED_SUPERKIT=on"]
     );
     assert!(!argv.iter().any(|a| a == "rpc-ui" || a == "--approval-mode"));
@@ -421,7 +437,7 @@ async fn interrupt_model_goal_and_shutdown_are_bridge_commands() {
             }
         }
         Some("goal") => json!({ "goal": { "status": "paused" } }),
-        Some("state") => json!({ "idle": true, "session": "s1", "file": "/tmp/s1.jsonl",
+        Some("state") => json!({ "idle": true, "session": "s1", "file": transcript("s1"),
             "goal": { "status": "paused" } }),
         _ => json!({}),
     })
@@ -548,7 +564,7 @@ async fn an_interrupted_turn_awaiting_background_work_settles_when_the_bridge_re
     let ask = Arc::clone(&pending);
     let (session, _seen) = bound(move |cmd| match cmd["op"].as_str() {
         Some("state") => json!({ "idle": true, "async_pending": ask.load(Ordering::SeqCst),
-            "session": "s1", "file": "/tmp/s1.jsonl" }),
+            "session": "s1", "file": transcript("s1") }),
         _ => json!({}),
     })
     .await;
@@ -623,7 +639,7 @@ async fn a_second_interrupt_answered_idle_keeps_the_first_ones_mark() {
                 json!({ "idle": true })
             }
         }
-        Some("state") => json!({ "idle": true, "session": "s1", "file": "/tmp/s1.jsonl" }),
+        Some("state") => json!({ "idle": true, "session": "s1", "file": transcript("s1") }),
         _ => json!({}),
     })
     .await;
@@ -650,7 +666,7 @@ async fn a_second_interrupt_answered_idle_keeps_the_first_ones_mark() {
 async fn an_interrupt_answered_idle_keeps_an_awaiting_turn_working() {
     let (session, _seen) = bound(|cmd| match cmd["op"].as_str() {
         Some("interrupt") => json!({ "idle": true }),
-        Some("state") => json!({ "idle": true, "session": "s1", "file": "/tmp/s1.jsonl" }),
+        Some("state") => json!({ "idle": true, "session": "s1", "file": transcript("s1") }),
         _ => json!({}),
     })
     .await;
@@ -818,7 +834,7 @@ async fn a_reconnect_without_idle_waits_for_fresh_state() {
     session.port.detach("k2");
     let (_, tx) = fake_bridge(
         &session.port,
-        |_| json!({ "session": "s1", "file": "/tmp/s1.jsonl", "idle": true }),
+        |_| json!({ "session": "s1", "file": transcript("s1"), "idle": true }),
     );
     session.port.attach(&reconnect, "k3", tx, false).unwrap();
     assert_eq!(session.snapshot().status, Status::Unknown);
@@ -833,7 +849,7 @@ async fn a_reconnect_without_idle_waits_for_fresh_state() {
 #[tokio::test]
 async fn a_current_state_without_a_model_clears_the_previous_model() {
     let (session, _) =
-        bound(|_| json!({ "session": "s1", "file": "/tmp/s1.jsonl", "idle": true })).await;
+        bound(|_| json!({ "session": "s1", "file": transcript("s1"), "idle": true })).await;
     assert_eq!(session.snapshot().model.as_deref(), Some("fake/primary"));
     session.port.event(&json!({
         "kind": "snapshot", "session": "s1", "model": "openrouter/base", "upstream": "vendor"
@@ -852,7 +868,7 @@ async fn a_user_switch_moves_the_current_session_and_deliveries_follow_it() {
     let (session, _) = bound(|_| json!({ "sent": true })).await;
     session
         .port
-        .event(&json!({ "kind": "session_switch", "session": "s2", "file": "/tmp/s2.jsonl" }));
+        .event(&json!({ "kind": "session_switch", "session": "s2", "file": transcript("s2") }));
     let snap = session.snapshot();
     assert_eq!(snap.session_id.as_deref(), Some("s2"));
     assert_eq!(snap.model, None);
@@ -874,7 +890,7 @@ async fn a_panel_model_change_refuses_the_old_conversation_in_the_same_process()
     let selected = session.snapshot();
     session
         .port
-        .event(&json!({ "kind": "session_branch", "session": "s2", "file": "/tmp/s2.jsonl" }));
+        .event(&json!({ "kind": "session_branch", "session": "s2", "file": transcript("s2") }));
     let current = session.snapshot();
     assert_eq!(current.handle, selected.handle);
     assert_eq!(current.session_id.as_deref(), Some("s2"));
@@ -895,7 +911,7 @@ async fn a_late_panel_model_reply_cannot_update_a_new_conversations_facts_or_pin
     let bridge = Arc::clone(&port);
     let (_, tx) = fake_bridge(&port, move |cmd| {
         bridge
-            .event(&json!({ "kind": "session_branch", "session": "s2", "file": "/tmp/s2.jsonl" }));
+            .event(&json!({ "kind": "session_branch", "session": "s2", "file": transcript("s2") }));
         bridge.event(&json!({ "kind": "snapshot", "session": "s2", "idle": true,
             "model": "fake/other", "thinking": "medium" }));
         let mut reply = resolution(cmd["model"].as_str().unwrap(), None);
@@ -929,6 +945,7 @@ async fn a_late_panel_model_reply_cannot_update_a_new_conversations_facts_or_pin
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_detached_terminal_process_exit_emits_a_confirmed_stop() {
     use crate::host::lead::ownership::Ownership;
@@ -970,6 +987,7 @@ async fn a_detached_terminal_process_exit_emits_a_confirmed_stop() {
     assert_eq!(stopped.how, "exited");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_failed_terminal_open_does_not_claim_no_writer_was_spawned() {
     use std::os::unix::fs::PermissionsExt as _;
@@ -1166,7 +1184,7 @@ async fn current_terminal_preflight_refuses_lost_tags_and_unknown_auto_before_wr
     };
     assert_eq!(command["id"], "second:14b:tag");
     assert_eq!(command["thinking"], "high");
-    assert_eq!(command["file"], "/tmp/s1.jsonl");
+    assert_eq!(command["file"], json!(transcript("s1")));
 }
 
 #[tokio::test]
@@ -1244,6 +1262,7 @@ async fn only_a_confirmed_model_change_moves_the_barrier_pin() {
 }
 
 /// The lead's overlay in `state`, as the hub writes it before any start.
+#[cfg(unix)]
 fn lead_overlay(state: &Path) {
     crate::omp::launch::write_overlay(
         state,

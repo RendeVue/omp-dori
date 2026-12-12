@@ -425,12 +425,17 @@ impl TestHub {
 
     #[cfg(windows)]
     pub fn request_stop(&self) {
+        self.request_stop_with(&json!({}));
+    }
+
+    #[cfg(windows)]
+    pub fn request_stop_with(&self, expected: &Value) {
         let result = self.until(Duration::from_secs(20), || {
             let reply = self.try_request(r#"{"v":1,"id":1,"method":"hub.stop","params":{}}"#)?;
             let reply: Value = serde_json::from_str(&reply).unwrap();
             (reply.get("ok").is_some() || reply["err"]["code"] != "busy").then_some(reply)
         });
-        assert_eq!(result, json!({"v": 1, "id": 1, "ok": {}}));
+        assert_eq!(result, json!({"v": 1, "id": 1, "ok": expected}));
     }
 
     pub fn wait_exit(&mut self, limit: Duration) -> std::process::ExitStatus {

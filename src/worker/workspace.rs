@@ -18,10 +18,13 @@ use super::WorkspaceIdentity;
 use crate::sys::command::PASS_ENV;
 use crate::sys::fs as private;
 
+#[path = "workspace_common.rs"]
+mod common;
 #[path = "workspace_read.rs"]
 mod confined_read;
 
-pub(super) use confined_read::open_verified;
+use common::{LANES, RECEIPT, STAGING, TOKEN_LEN, WORK, random_token, valid_token};
+pub(super) use common::{Params, open_verified, resolve};
 use confined_read::require_empty;
 
 #[cfg(target_os = "macos")]
@@ -60,15 +63,10 @@ const EXEC_METADATA_MAX: usize = 64 * 1024;
 const FAILURE_ENV: &str = "CATALY_WORKER_WORKSPACE_FAILURE";
 const FAILURE_PREFIX: &str = ".workspace-launch-";
 
-const LANES: &str = "lanes";
-const STAGING: &str = ".workspace-staging";
-const WORK: &str = "work";
-const RECEIPT: &str = ".workspace";
 // A copied directory can retain its attributes, and a new directory can reuse an inode. Check
 // both so either kind of replacement fails while OMP sees an empty directory at allocation.
 const TOKEN_ATTR: &str = "user.cataly.workspace";
 const ROOT_ATTR: &str = "user.cataly.workspace-root";
-const TOKEN_LEN: usize = 32;
 #[cfg(target_os = "linux")]
 const MISSING_ATTR: Errno = Errno::NODATA;
 #[cfg(target_os = "macos")]
@@ -81,14 +79,6 @@ const FILE_FLAGS: OFlags = OFlags::NOFOLLOW
     .union(OFlags::NONBLOCK)
     .union(OFlags::CLOEXEC);
 const FILE_MODE: Mode = Mode::RUSR.union(Mode::WUSR);
-
-#[derive(Deserialize)]
-pub(super) struct Params {
-    #[serde(flatten)]
-    pub(super) identity: WorkspaceIdentity,
-    pub(super) create: bool,
-    pub(super) root_id: Option<String>,
-}
 
 pub(super) struct Directory {
     pub(super) cwd: PathBuf,
@@ -248,14 +238,6 @@ fn xattr_error(error: Errno) -> io::Error {
     }
 }
 
-fn random_token() -> Result<String, ring::error::Unspecified> {
-    use ring::rand::SecureRandom as _;
-
-    let mut bytes = [0; TOKEN_LEN / 2];
-    ring::rand::SystemRandom::new().fill(&mut bytes)?;
-    Ok(crate::sys::hex(&bytes))
-}
-
 fn read_root_id(root: &File) -> io::Result<Option<String>> {
     let mut id = [0; TOKEN_LEN];
     match fs::fgetxattr(root, ROOT_ATTR, &mut id[..]) {
@@ -264,29 +246,6 @@ fn read_root_id(root: &File) -> io::Result<Option<String>> {
         Err(MISSING_ATTR) => Ok(None),
         Err(error) => Err(error.into()),
     }
-}
-
-fn valid_token(token: &[u8]) -> bool {
-    token.len() == TOKEN_LEN
-        && token
-            .iter()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
-}
-
-/// Allocates or verifies the working directory for the hub's lane key and token.
-pub(super) fn resolve(
-    root: &Path,
-    workspace: &WorkspaceIdentity,
-    root_id: Option<&str>,
-) -> Result<Directory, String> {
-    if let Some(error) = crate::lanes::record::key_error(&workspace.key) {
-        return Err(error);
-    }
-    if !valid_token(workspace.token.as_bytes()) {
-        return Err("workspace token must be 32 lowercase hex digits".into());
-    }
-    resolve_workspace(root, workspace, root_id)
-        .map_err(|e| format!("workspace for '{}': {e}", workspace.key))
 }
 
 fn resolve_workspace(

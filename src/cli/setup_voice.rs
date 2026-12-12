@@ -4,14 +4,14 @@
 //! The defaults: the voice channel named by `--voice-channel`, else the server's only voice
 //! channel, else the one named "General" or "일반", else a `Cataly` voice channel found or created;
 //! the text channel is the lead's home channel; the models, voice and prices are the voice
-//! crate's starting values for the provider (`--voice-provider openai|gemini`, else the file's,
+//! crate's starting values for the provider (`--voice-provider openai|gemini|codex`, else the file's,
 //! else `OpenAI`); the zone is the system's; the caps keep voice's defaults unless
 //! `--voice-daily-minutes` or `--voice-cap-usd` says otherwise. Naming the other provider while
 //! voice is on replaces the provider's models, voice and prices with that provider's starting
 //! values and drops the keys only the old one takes. The provider key is the file named
 //! by `--voice-key-file`, else `secrets/voice-key`. Cataly does not look for a key stored by OMP:
 //! OMP keeps provider keys in its own credential store, and no public OMP command names a key file
-//! without reading the key itself. An explicit request to enable voice requires a key.
+//! without reading the key itself. Codex uses its own managed login, not an API key or USD cap.
 //!
 //! With voice on, a later run changes only what a voice flag names.
 
@@ -62,6 +62,149 @@ const KEY_PROTECTION: &str = "owner-only Windows permissions";
 pub(super) struct Pending {
     create: Option<String>,
     text_channel: bool,
+    new_key: Option<(PathBuf, String)>,
+}
+
+/// The desktop wizard never opts into paid calls implicitly, even with a key on disk.
+#[cfg(all(windows, feature = "voice"))]
+pub(super) fn wizard(
+    term: &super::setup::Terminal,
+    paths: &Paths,
+    planned: &config::Config,
+    text: String,
+    discord: Option<&Discord>,
+    items: &mut Vec<Item>,
+) -> Result<(String, Option<Pending>), Failure> {
+    use super::args::{Invocation, parse};
+    use super::out;
+
+    let cancelled = || Failure::Refused("Voice setup cancelled.".into());
+    let keep = |items: &mut Vec<Item>| {
+        if enabled(&text) {
+            describe(&text, planned, None, items, false, false);
+        } else {
+            items.push(Item::new("voice", "Discord voice calls are off.", false));
+        }
+    };
+    let provider = loop {
+        let choice = term
+            .ask("Discord voice: 1 OpenAI, 2 Gemini, 3 Codex, 0 off. Blank: keep current setting.")
+            .ok_or_else(cancelled)?;
+        match choice.to_ascii_lowercase().as_str() {
+            "" => {
+                keep(items);
+                return Ok((text, None));
+            }
+            "0" | "off" => break None,
+            "1" | "openai" => break Some("openai"),
+            "2" | "gemini" => break Some("gemini"),
+            "3" | "codex" => break Some("codex"),
+            _ => out::line("Choose 1, 2, 3, 0 or leave blank."),
+        }
+    };
+    let mut words = vec!["setup".into(), "--voice".into()];
+    let parse_voice = |args: &[String]| match parse(args).map_err(Failure::Usage)? {
+        Invocation::Run(p) => Ok(p),
+        Invocation::Help(_) => Err(Failure::Usage("Invalid voice request.".into())),
+    };
+    let Some(provider) = provider else {
+        words.push("off".into());
+        return decide(&parse_voice(&words)?, paths, planned, text, discord, items);
+    };
+    words.extend(["on".into(), "--voice-provider".into(), provider.into()]);
+    for (flag, prompt) in [
+        (
+            "--voice-channel",
+            "Voice channel name or ID. Blank: use the saved channel or choose automatically.",
+        ),
+        (
+            "--voice-daily-minutes",
+            "Daily call limit in minutes (1-1440). Blank: keep current or default.",
+        ),
+        (
+            "--voice-cap-usd",
+            "Daily spending limit in USD. Blank: keep current or default.",
+        ),
+    ] {
+        if provider == "codex" && flag == "--voice-cap-usd" {
+            continue;
+        }
+        let answer = term.ask(prompt).ok_or_else(cancelled)?;
+        if !answer.is_empty() {
+            words.extend([flag.into(), answer]);
+        }
+    }
+    if provider == "codex" {
+        return decide(&parse_voice(&words)?, paths, planned, text, discord, items);
+    }
+    let (path, exists) = wizard_key(&text, &default_key(paths), provider)?;
+    let mode = if exists {
+        crate::relay::intake::read_secret(&path).map_err(Failure::Refused)?;
+        words.extend(["--voice-key-file".into(), path.display().to_string()]);
+        Mode::Enable
+    } else {
+        let key = term
+            .hidden(&format!(
+                "Paste your {provider} voice API key. Blank: skip voice changes."
+            ))
+            .ok_or_else(cancelled)?;
+        if key.is_empty() {
+            keep(items);
+            return Ok((text, None));
+        }
+        if key.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(Failure::Refused("Enter a single voice API key.".into()));
+        }
+        Mode::NewKey(path, key)
+    };
+    let p = parse_voice(&words)?;
+    turn_on(&p, paths, planned, text, discord, items, mode)
+}
+
+/// A custom endpoint must name its own existing key. Never offer it a retained
+/// provider key. Switching providers removes the old endpoint in `switched`.
+#[cfg(all(feature = "voice", any(windows, test)))]
+fn wizard_key(text: &str, default: &Path, provider: &str) -> Result<(PathBuf, bool), Failure> {
+    let dedicated = default.with_file_name(format!("voice-key-{provider}"));
+    let exists = |p: &Path| p.try_exists().map_err(|e| Failure::Refused(e.to_string()));
+    let settings = table(text);
+    if settings
+        .get("provider")
+        .and_then(toml::Value::as_str)
+        .unwrap_or("openai")
+        == provider
+    {
+        let explicit = settings
+            .get("key_file")
+            .and_then(toml::Value::as_str)
+            .map(Path::new);
+        if settings.contains_key("api_base") {
+            let path = explicit.ok_or_else(|| {
+                Failure::Refused("Custom voice endpoint: set [voice] key_file explicitly.".into())
+            })?;
+            if !path.is_absolute() || !exists(path)? {
+                return Err(Failure::Refused(
+                    "Custom voice endpoint: key_file must name an existing private key file."
+                        .into(),
+                ));
+            }
+            return Ok((path.to_path_buf(), true));
+        }
+        let path = explicit.unwrap_or(default);
+        if exists(path)? {
+            return Ok((path.to_path_buf(), true));
+        }
+    }
+    let found = exists(&dedicated)?;
+    Ok((dedicated, found))
+}
+
+#[cfg_attr(not(all(windows, feature = "voice")), derive(Clone, Copy))]
+enum Mode {
+    Tune,
+    Enable,
+    #[cfg(all(windows, feature = "voice"))]
+    NewKey(PathBuf, String),
 }
 
 /// The voice settings the flags ask for, written into `text`, with the summary's lines.
@@ -123,12 +266,12 @@ pub(super) fn decide(
             return Ok((text, None));
         }
         if !tuned.is_empty() {
-            return turn_on(p, paths, planned, text, discord, items, true);
+            return turn_on(p, paths, planned, text, discord, items, Mode::Enable);
         }
         // Voice turns on by itself here, so what stops it (a loose key file, a bot that cannot
         // join the voice channel) is shown and the text setup goes on; `--voice on` still fails.
         let (kept, told) = (text.clone(), items.len());
-        return match turn_on(p, paths, planned, text, discord, items, true) {
+        return match turn_on(p, paths, planned, text, discord, items, Mode::Enable) {
             Err(Failure::Refused(why)) => {
                 items.truncate(told);
                 items.push(Item::new(
@@ -161,8 +304,8 @@ pub(super) fn decide(
             ));
             Ok((text, None))
         }
-        Some(true) => turn_on(p, paths, planned, text, discord, items, true),
-        None if !tuned.is_empty() => turn_on(p, paths, planned, text, discord, items, false),
+        Some(true) => turn_on(p, paths, planned, text, discord, items, Mode::Enable),
+        None if !tuned.is_empty() => turn_on(p, paths, planned, text, discord, items, Mode::Tune),
         None => {
             if on {
                 describe(&text, planned, None, items, false, false);
@@ -186,8 +329,9 @@ fn turn_on(
     mut text: String,
     discord: Option<&Discord>,
     items: &mut Vec<Item>,
-    fill: bool,
+    mode: Mode,
 ) -> Result<(String, Option<Pending>), Failure> {
+    let fill = !matches!(mode, Mode::Tune);
     let selected = provider(p, &text)?;
     let gemini = selected == "gemini";
     let codex = selected == "codex";
@@ -213,10 +357,11 @@ fn turn_on(
         ));
     };
     let before = text.clone();
-    let key = if codex {
-        None
-    } else {
-        key_file(p, paths, &text, fill || old_codex, gemini)?
+    let (key, new_key) = match mode {
+        #[cfg(all(windows, feature = "voice"))]
+        Mode::NewKey(path, value) => (Some(path.clone()), Some((path, value))),
+        _ if codex => (None, None),
+        Mode::Enable | Mode::Tune => (key_file(p, paths, &text, fill || old_codex, gemini)?, None),
     };
     if fill && !enabled(&text) {
         text = set_voice_setting(&text, "enabled", "true").map_err(Failure::Refused)?;
@@ -263,7 +408,7 @@ fn turn_on(
             .map_err(Failure::Refused)?;
     }
     let text_channel = !in_file(&text, SECTION, "text_channel");
-    let fills = text != before || create.is_some() || text_channel;
+    let fills = text != before || create.is_some() || text_channel || new_key.is_some();
     let cost = |t: &str| {
         let v = table(t);
         ["provider", "daily_minutes", "spending_cap_usd", "key_file"].map(|k| v.get(k).cloned())
@@ -275,6 +420,7 @@ fn turn_on(
         Some(Pending {
             create,
             text_channel,
+            new_key,
         }),
     ))
 }
@@ -492,6 +638,9 @@ pub(super) fn apply(pending: &Pending, d: &Discord, mut text: String) -> Result<
             "voice would not start ({}); nothing was enabled",
             config::describe(errors)
         ));
+    }
+    if let Some((path, key)) = &pending.new_key {
+        crate::sys::fs::create_atomic(path, key.as_bytes()).map_err(|e| e.to_string())?;
     }
     Ok(text)
 }
@@ -732,6 +881,31 @@ fn starting_provider(selected: &str) -> Result<Vec<(&'static str, String)>, Fail
 #[cfg(all(test, feature = "voice"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wizard_never_supplies_a_retained_key_to_a_custom_endpoint() {
+        let dir = crate::sys::fs::tests::scratch("voice-keys");
+        let default = dir.join("voice-key");
+        let retained = dir.join("voice-key-openai");
+        let gemini = dir.join("voice-key-gemini");
+        for path in [&default, &retained, &gemini] {
+            crate::sys::fs::create_atomic(path, b"test").unwrap();
+        }
+        let custom = "[voice]\napi_base = 'https://voice.example'\n";
+        let missing = format!("{custom}key_file = '{}'\n", dir.join("missing").display());
+        for text in [custom, &missing] {
+            assert!(wizard_key(text, &default, "openai").is_err());
+            assert_eq!(
+                wizard_key(text, &default, "gemini").ok(),
+                Some((gemini.clone(), true))
+            );
+        }
+        let explicit = format!("{custom}key_file = '{}'\n", retained.display());
+        assert_eq!(
+            wizard_key(&explicit, &default, "openai").ok(),
+            Some((retained, true))
+        );
+    }
 
     #[test]
     fn switching_to_codex_keeps_the_channels_and_minutes_but_drops_api_settings() {
