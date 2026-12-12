@@ -38,6 +38,9 @@ fn install() -> Installation {
         win::GetSystemDirectory()
             .map_err(|err| format!("Cannot locate Windows PowerShell: {err}"))?,
     );
+    // Pin Windows PowerShell 5.1 to its inbox modules so an inherited PowerShell 7
+    // PSModulePath cannot shadow Microsoft.PowerShell.Utility (e.g. Get-FileHash).
+    let modules = system.join(r"WindowsPowerShell\v1.0\Modules");
     let mut child = Command::new(system.join(r"WindowsPowerShell\v1.0\powershell.exe"))
         .args([
             "-NoLogo",
@@ -46,6 +49,7 @@ fn install() -> Installation {
             "-Command",
             DRIVER,
         ])
+        .env("PSModulePath", modules)
         .current_dir(&system)
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::piped())

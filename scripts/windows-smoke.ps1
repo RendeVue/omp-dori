@@ -50,7 +50,8 @@ function New-PrivateDirectory([string]$Path) {
     [void][IO.FileSystemAclExtensions]::CreateDirectory($acl, $Path)
 }
 
-function Start-SandboxProcess([string]$Program, [string[]]$Arguments, [switch]$Writable) {
+function Start-SandboxProcess([string]$Program, [string[]]$Arguments, [switch]$Writable,
+        [hashtable]$ExtraEnv = @{}) {
     $info = [Diagnostics.ProcessStartInfo]::new($Program)
     $info.WorkingDirectory = $scratch
     $info.UseShellExecute = $false
@@ -68,6 +69,7 @@ function Start-SandboxProcess([string]$Program, [string[]]$Arguments, [switch]$W
         if ($null -ne $value) { $info.Environment[$name] = $value }
     }
     foreach ($name in $isolated.Keys) { $info.Environment[$name] = $isolated[$name] }
+    foreach ($name in $ExtraEnv.Keys) { $info.Environment[$name] = $ExtraEnv[$name] }
     $process = [Diagnostics.Process]::Start($info)
     @{
         Process = $process
@@ -109,9 +111,9 @@ function Invoke-Cataly([string[]]$Arguments, [int[]]$Allowed = @(0), [int]$Milli
 }
 
 function Invoke-InstallerSmoke([string]$Stage, [string]$Program, [string[]]$Arguments,
-        [int]$Milliseconds, [string]$Key) {
+        [int]$Milliseconds, [string]$Key, [hashtable]$ExtraEnv = @{}) {
     Write-Host "Checking $Stage..."
-    $run = Start-SandboxProcess $Program $Arguments
+    $run = Start-SandboxProcess $Program $Arguments -ExtraEnv $ExtraEnv
     try {
         $reply = Complete-Process $run $Milliseconds $Stage
         # The bootstrap announces its public trust key; keep the temporary key out of CI output.
@@ -137,7 +139,13 @@ function Invoke-Bootstrap([string]$Stage, [string]$Script, [string]$Assets, [str
 function Invoke-Setup([string]$Stage, [string]$Program, [string]$Key, [switch]$Interactive) {
     $argv = if ($Interactive) { @() } else { @('/silent') }
     $milliseconds = if ($Interactive) { 180000 } else { 120000 }
-    Invoke-InstallerSmoke $Stage $Program $argv $milliseconds $Key
+    # Seed PowerShell 7's module path ahead of Windows PowerShell 5.1 so Setup proves isolation
+    # when launched from pwsh (Start-SandboxProcess otherwise drops PSModulePath).
+    $extraEnv = @{
+        PSModulePath = (Join-Path $PSHOME 'Modules') + ';' +
+            (Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\Modules')
+    }
+    Invoke-InstallerSmoke $Stage $Program $argv $milliseconds $Key -ExtraEnv $extraEnv
 }
 
 function Stop-SandboxHub([string]$Runtime, $Hub) {
