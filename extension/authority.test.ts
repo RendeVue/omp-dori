@@ -1,6 +1,6 @@
 // Bridge authority tests (DESIGN 8, EXT req. 9): a subagent's shell veto and the private socket directory.
 // The module is imported whole so that each test fails on its own against a bridge without these parts.
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -50,8 +50,13 @@ test("a subagent of an accepted session whose hub gives no verdict runs no shell
 	bridge(pi, async () => Promise.reject(new Error("hub down")));
 	const ctx = subCtx(pi, "1-Worker", "a1");
 	await pi.emit("session_start", {}, ctx);
-	const blocked = await pi.emit("tool_call", { toolName: "bash", toolCallId: "w3", input: { command: "ls" } }, ctx);
+	// The veto waits for the first hello before it gives up; the clock passes that wait without a real five seconds.
+	const real = Date.now;
+	const pending = pi.emit("tool_call", { toolName: "bash", toolCallId: "w3", input: { command: "ls" } }, ctx);
+	const now = spyOn(Date, "now").mockImplementation(() => real() + 60_000);
+	const blocked = await pending.finally(() => now.mockRestore());
 	expect(blocked?.block).toBe(true);
+	expect(blocked?.reason).toContain("the connection to Cataly is down");
 	// A subagent of a session the hub never accepted stays inert: no veto, no connection.
 	const other = fakePi();
 	const sent: any[] = [];

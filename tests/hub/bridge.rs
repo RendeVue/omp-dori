@@ -355,3 +355,19 @@ fn bridge_switch_rechecks_lead_and_lane_identity_except_for_new() {
     drop(bridge);
     hub.stop();
 }
+
+/// A turn that calls no tool sends only the extension's 15 s ping. The hub answers each one, so the
+/// extension's 45 s silence window never elapses and the connection still serves the next request.
+#[test]
+fn bridge_ping_is_answered_through_a_long_turn_without_tool_calls() {
+    let (mut hub, lead) = lead_hub();
+    let mut bridge = Bridge::connect(&hub, &lead, "lead");
+    for _ in 0..4 {
+        std::thread::sleep(Duration::from_secs(15));
+        let pong = bridge.call("bridge.ping", &json!({}));
+        assert!(pong["ok"].is_object(), "{pong}");
+    }
+    assert_eq!(bridge.switch(&lead, "resume")["role"], "lead");
+    drop(bridge);
+    hub.stop();
+}

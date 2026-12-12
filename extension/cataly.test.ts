@@ -618,11 +618,88 @@ test("a lane gets its tool, its shell veto fails closed, and the model barrier a
 	await pi.emit("retry_fallback_applied", { to: "fake/other" }, ctx);
 	await pi.emit("before_agent_start", { systemPrompt: ["BASE"] }, ctx);
 	expect(aborts.n).toBe(1);
-	// A bridge disconnect blocks every shell call (check 7).
+});
+
+test("a verdict waits for a dropped connection to come back, and names the lost connection when it does not (check 7)", async () => {
+	const pi = fakePi();
+	const sent: any[] = [];
+	const wires: { close?: () => void } = {};
+	const aborts = { n: 0 };
+	const hub = laneHub(sent, wires);
+	let down = false;
+	const connect: Deps["connect"] = (...args) => (down ? Promise.reject(new Error("hub down")) : hub(...args));
+	bridge(pi, { env: { CATALY_LAUNCH: "lane-token" }, connect, uid: () => 1 });
+	const notes: string[] = [];
+	// The reconnect comes 20 ms after the drop instead of the first one-second backoff.
+	const ctx = { ...laneCtx(pi, { provider: "fake", id: "primary" }, aborts),
+		setTimeout: (fn: () => void) => setTimeout(fn, 20), ui: { notify: (text: string) => notes.push(text), setStatus() {} } };
+	await pi.emit("session_start", {}, ctx);
+	const hellos = () => sent.filter(m => m.method === "bridge.hello").length;
+	// The connection drops between two calls: the command and the turn are judged on the new connection.
 	wires.close?.();
-	const offline = await pi.emit("tool_call", { toolName: "bash", toolCallId: "c5", input: { command: "ls" } }, ctx);
-	expect(offline.block).toBe(true);
-	expect(offline.reason).toContain("No command ran");
+	expect(await pi.emit("tool_call", { toolName: "bash", toolCallId: "c1", input: { command: "ls" } }, ctx)).toBeUndefined();
+	expect(hellos()).toBe(2);
+	wires.close?.();
+	await pi.emit("turn_start", {}, ctx);
+	expect([hellos(), aborts.n]).toEqual([3, 0]);
+	// The hub stays unreachable past the wait: still fail closed, with the real reason.
+	down = true;
+	wires.close?.();
+	const real = Date.now;
+	const blocked = pi.emit("tool_call", { toolName: "bash", toolCallId: "c2", input: { command: "ls" } }, ctx);
+	const stopped = pi.emit("turn_start", {}, ctx);
+	// Both waits took their deadline before this line; the clock then passes it without a real five seconds.
+	const now = spyOn(Date, "now").mockImplementation(() => real() + 60_000);
+	try {
+		expect(await blocked).toEqual({ block: true, reason: expect.stringMatching(
+			/^No command ran: the connection to Cataly is down and did not come back within 5 s \(reconnect attempt \d+\)\. Nothing was started; try the command again\.$/) });
+		await stopped;
+	} finally {
+		now.mockRestore();
+	}
+	expect(aborts.n).toBe(1);
+	expect(notes.some(note => note.startsWith("Turn stopped: the connection to Cataly is down and did not come back within 5 s"))).toBe(true);
+	expect(sent.filter(m => m.method === "bridge.shell").length).toBe(1);
+});
+
+test("an answered ping keeps a connection through a long turn without tool calls; silence still closes it", async () => {
+	const pi = fakePi();
+	const sent: any[] = [];
+	const ticks: (() => void)[] = [];
+	let [closes, pong] = [0, true];
+	const hub = laneHub(sent, {});
+	const connect: Deps["connect"] = async (path, onLine, onClose) => {
+		const wire = await hub(path, onLine, onClose);
+		return { write(line) {
+			wire.write(line);
+			// As the hub answers a ping: an empty answer to its ID.
+			if (pong && JSON.parse(line).method === "bridge.ping") onLine(JSON.stringify({ v: 1, id: 0, ok: {} }));
+		}, close: () => void (closes += 1) };
+	};
+	bridge(pi, { env: { CATALY_LAUNCH: "lane-token" }, connect, uid: () => 1 });
+	const ctx = { ...ctxOf(pi), setInterval: (fn: () => void) => (ticks.push(fn), 0) };
+	await pi.emit("session_start", {}, ctx);
+	const real = Date.now;
+	let ahead = 0;
+	const now = spyOn(Date, "now").mockImplementation(() => real() + ahead);
+	try {
+		// Two minutes of generation: only the 15 s heartbeat touches the connection.
+		for (let i = 0; i < 8; i++) {
+			ahead += 15_000;
+			for (const tick of ticks) tick();
+		}
+		expect(closes).toBe(0);
+		expect(sent.filter(m => m.method === "bridge.ping").length).toBe(8);
+		// A hub that stops answering is a dead connection after the silence window.
+		pong = false;
+		for (let i = 0; i < 4; i++) {
+			ahead += 15_000;
+			for (const tick of ticks) tick();
+		}
+		expect(closes).toBe(1);
+	} finally {
+		now.mockRestore();
+	}
 });
 
 /** A fake hub for a terminal session: accepts with `tern`, mirrors forms, and lets a test send commands; `first` comes in

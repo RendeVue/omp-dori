@@ -20,6 +20,9 @@ const VERSION = "0.0.0-source"; // `cataly extension` writes the release file wi
 const [MARKER, DELIVERY] = ["cataly", "cataly-delivery"];
 const [CONNECT_MS, HEARTBEAT_MS, SILENT_MS, CHANGE_MS] = [1_000, 15_000, 45_000, 10_000];
 const [TOOL_MS, SHELL_MS, STOP_MS, SHUTDOWN_MS] = [5_000, 2_000, 1_000, 500];
+const [RECONNECT_MS, RECONNECT_POLL_MS] = [5_000, 50]; // A verdict waits this long for a dropped connection to come back.
+const OFFLINE = `the connection to Cataly is down and did not come back within ${RECONNECT_MS / 1000} s`;
+const UNACCEPTED = `Cataly has not accepted this session's connection within ${RECONNECT_MS / 1000} s`;
 const [BUFFER_EVENTS, BUFFER_BYTES, LINE_MAX, TEXT_CUT, JOBS_KEPT, IDS_KEPT] = [1_000, 1 << 20, 1 << 20, 2_048, 4_096, 1_024];
 const BACKOFF_S = [1, 2, 4, 8, 16, 30];
 const UNSURE = "the call may still be running or may be done: check what it would change before repeating it.";
@@ -402,6 +405,27 @@ export class Bridge {
 		return promise;
 	}
 
+	/** A verdict the hub must give (shell veto, model barrier). A dropped connection reconnects within about a
+	 * second, and a subagent's first hello may still be on its way, so the question waits for an accepted
+	 * connection and is asked again once instead of failing at once. `offline` names why no connection carried
+	 * it, as opposed to a hub that had it and did not answer. */
+	async verdict(method: string, params: Json): Promise<{ answer?: Json; offline?: string }> {
+		for (let asked = 0; asked < 2; asked++) {
+			const deadline = Date.now() + RECONNECT_MS;
+			while (!this.wire || this.connecting || !this.key) {
+				// A session the hub gave no role gets no connection again; nothing to wait for.
+				const inert = this.wired && this.role === "none";
+				if (this.shutting || inert || Date.now() >= deadline)
+					return { offline: `${this.wire || this.connecting ? UNACCEPTED : OFFLINE} (reconnect attempt ${this.attempt})` };
+				await Bun.sleep(RECONNECT_POLL_MS);
+			}
+			const wire = this.wire;
+			const answer = await this.request(method, params, SHELL_MS);
+			if (answer || this.wire === wire) return { answer };
+		}
+		return { offline: `${OFFLINE} (it dropped twice while asking)` };
+	}
+
 	timer(fn: () => void, ms: number, repeat: boolean): void {
 		const guarded = () => void safe(fn);
 		if (repeat) this.ctx?.setInterval?.(guarded, ms) ?? setInterval(guarded, ms);
@@ -626,16 +650,21 @@ export class Bridge {
 		const file = this.file();
 		const saved = tool === "task" && file !== "" && (await Bun.file(file).exists());
 		const params = { session: this.session, agent: ctx?.agent?.id, call: e.toolCallId, tool, command: (e.input as Json | undefined)?.command, saved };
-		const answer = await this.request("bridge.shell", params, SHELL_MS);
-		return answer?.allow ? undefined : { block: true, reason: String(answer?.reason || "No command ran: Cataly did not answer within 2 s. Report a blocker (kind waiting).") };
+		const { answer, offline } = await this.verdict("bridge.shell", params);
+		if (answer?.allow) return undefined;
+		const silent = offline ? `No command ran: ${offline}. Nothing was started; try the command again.`
+			: "No command ran: Cataly did not answer within 2 s. Report a blocker (kind waiting).";
+		return { block: true, reason: String(answer?.reason || silent) };
 	}
 
 	/** Model barrier (EXT req. 38-39): the hub judges what OMP runs; a hold or no answer aborts. */
 	async barrier(ctx: Ctx): Promise<void> {
 		if (!this.pin || ctx?.agent?.kind === "sub") return;
 		const facts = { session: this.session, ...this.liveModelFacts(ctx), fallback: this.fallbackTo };
-		const answer = await this.request("bridge.model", facts, SHELL_MS);
-		if (!answer?.allow) safe(() => ctx?.abort?.());
+		const { answer, offline } = await this.verdict("bridge.model", facts);
+		if (answer?.allow) return;
+		if (offline) safe(() => ctx?.ui?.notify?.(`Turn stopped: ${offline}.`, "warning"));
+		safe(() => ctx?.abort?.());
 	}
 
 	/** Appends the hub's guidance once to the prompt list OMP passes in (EXT req. 36): a root session's to its main

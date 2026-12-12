@@ -489,6 +489,14 @@ pub(crate) async fn serve<R, W>(
                 {
                     super::memory::announce(hub, &handle, &key, worker, &session, latest);
                 }
+                // The extension closes a connection it has heard nothing on for its silence window,
+                // so a ping is answered: a turn that calls no tool for longer than that keeps its
+                // connection.
+                if method == "bridge.ping"
+                    && tx.send(Response::ok(request.id, json!({}))).await.is_err()
+                {
+                    break;
+                }
             }
             "bridge.reply" | "bridge.memory_reply" => {}
             "bridge.event" => {
