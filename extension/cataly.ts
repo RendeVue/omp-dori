@@ -68,11 +68,43 @@ export async function unixConnect(path: string, onLine: (line: string) => void, 
 	if (!privateDir(dirname(path), process.getuid?.() ?? -1)) throw new Error("the hub socket's directory is not private");
 	let closed = false;
 	const end = () => void (closed || ((closed = true), onClose()));
-	const read = lineReader(onLine, () => { end(); void pending.then(s => s.end(), () => undefined); });
-	const pending = Bun.connect({ unix: path, socket: { data: (_s, chunk) => read(chunk), close: end, error: end } });
+	const close = () => { end(); void pending.then(s => s.end(), () => undefined); };
+	const read = lineReader(onLine, close);
+	// Bun writes are unbuffered. Keep a short write's UTF-8 suffix (including the newline)
+	// ahead of every later frame, even when the socket stopped in the middle of a character.
+	const out: Buffer[] = [];
+	let queued = 0;
+	const drain = (socket: Bun.Socket<unknown>) => {
+		while (!closed && out.length) {
+			const head = out[0];
+			const n = socket.write(head);
+			if (n < 0) return close();
+			queued -= n;
+			if (n < head.length) {
+				if (n) out[0] = head.subarray(n);
+				return;
+			}
+			out.shift();
+		}
+	};
+	const pending = Bun.connect({ unix: path, socket: { data: (_s, chunk) => read(chunk), drain, close: end, error: end } });
 	const sock = await withTimeout(pending, CONNECT_MS);
 	if (!sock || closed) { closed = true; void pending.then(s => s.end(), () => undefined); throw new Error("the hub did not accept a connection within 1 s"); }
-	return { write: line => void (closed || sock.write(line)), close: () => (sock.end(), end()) };
+	return {
+		write(line) {
+			if (closed) return;
+			const n = out.length ? 0 : sock.write(line);
+			if (n < 0) return close();
+			const left = Buffer.byteLength(line) - n;
+			if (!left) return;
+			// Bound a stalled peer to one in-flight line plus the offline buffer budget.
+			// Dropping bytes would splice two requests together, so drop the connection instead.
+			if (out.length >= BUFFER_EVENTS || queued + left > LINE_MAX + 1 + BUFFER_BYTES) return close();
+			out.push(Buffer.from(line).subarray(n));
+			queued += left;
+		},
+		close,
+	};
 }
 
 /** An absolute helper opens the local pipe and authenticates it before the launch token is sent. */
