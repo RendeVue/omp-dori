@@ -687,6 +687,7 @@ test("an answered ping keeps a connection through a long turn without tool calls
 		for (let i = 0; i < 8; i++) {
 			ahead += 15_000;
 			for (const tick of ticks) tick();
+			await Bun.sleep(0); // The ping leaves once the memory watermark resolves.
 		}
 		expect(closes).toBe(0);
 		expect(sent.filter(m => m.method === "bridge.ping").length).toBe(8);
@@ -695,6 +696,7 @@ test("an answered ping keeps a connection through a long turn without tool calls
 		for (let i = 0; i < 4; i++) {
 			ahead += 15_000;
 			for (const tick of ticks) tick();
+			await Bun.sleep(0);
 		}
 		expect(closes).toBe(1);
 	} finally {

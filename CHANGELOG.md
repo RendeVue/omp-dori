@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Fixes
+
+- A long command no longer ends in "No command ran: Cataly did not answer within 2 s" while the
+  hub is healthy. The extension dropped the rest of a line that the hub's socket took only in
+  part, so the hub never saw a whole request: on macOS, where a Unix socket takes 8,192 bytes at
+  once, every `bash` or `task` call above about 8 KB was blocked, most often in subagents. The
+  extension now sends the rest in order before the next line.
+- A turn that called no tool for over 45 s no longer loses its connection: the hub answers
+  `bridge.ping`. A command or a model check that finds the connection down waits up to 5 s for it
+  to come back, and a block names the lost connection instead of a hub timeout.
+
 ## 0.2.17 (2026-12-13)
 
 ### Changes
