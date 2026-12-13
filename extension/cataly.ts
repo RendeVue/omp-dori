@@ -19,8 +19,7 @@ const [PROTOCOL, MODEL_RESOLUTION] = [1, 2];
 const VERSION = "0.0.0-source"; // `cataly extension` writes the release file with it filled in (IR req. 5-6)
 const [MARKER, DELIVERY] = ["cataly", "cataly-delivery"];
 const [CONNECT_MS, HEARTBEAT_MS, SILENT_MS, CHANGE_MS] = [1_000, 15_000, 45_000, 10_000];
-const [TOOL_MS, SHELL_MS, STOP_MS, SHUTDOWN_MS] = [5_000, 2_000, 1_000, 500];
-const [RECONNECT_MS, RECONNECT_POLL_MS] = [5_000, 50]; // A verdict waits this long for a dropped connection to come back.
+const [TOOL_MS, SHELL_MS, STOP_MS, SHUTDOWN_MS, RECONNECT_MS, RECONNECT_POLL_MS] = [5_000, 2_000, 1_000, 500, 5_000, 50];
 const OFFLINE = `the connection to Cataly is down and did not come back within ${RECONNECT_MS / 1000} s`;
 const UNACCEPTED = `Cataly has not accepted this session's connection within ${RECONNECT_MS / 1000} s`;
 const [BUFFER_EVENTS, BUFFER_BYTES, LINE_MAX, TEXT_CUT, JOBS_KEPT, IDS_KEPT] = [1_000, 1 << 20, 1 << 20, 2_048, 4_096, 1_024];
@@ -45,11 +44,7 @@ async function keywordSettings(ctx: Ctx): Promise<((id: string) => boolean) | un
 /** One stream connection, as returned by `Deps.connect`. */
 export interface Wire { write(line: string): void; close(): void }
 
-export interface Deps {
-	env: Record<string, string | undefined>;
-	connect(path: string, onLine: (line: string) => void, onClose: () => void): Promise<Wire>;
-	uid(): number;
-}
+export interface Deps { env: Record<string, string | undefined>; connect: typeof unixConnect; uid(): number }
 
 /** The same bounded UTF-8 framing for a Unix socket or a Windows native pipe helper. */
 function lineReader(onLine: (line: string) => void, close: () => void): (chunk: Uint8Array) => void {
@@ -66,45 +61,39 @@ function lineReader(onLine: (line: string) => void, close: () => void): (chunk: 
 
 export async function unixConnect(path: string, onLine: (line: string) => void, onClose: () => void): Promise<Wire> {
 	if (!privateDir(dirname(path), process.getuid?.() ?? -1)) throw new Error("the hub socket's directory is not private");
-	let closed = false;
+	let closed = false, queued = 0;
 	const end = () => void (closed || ((closed = true), onClose()));
 	const close = () => { end(); void pending.then(s => s.end(), () => undefined); };
 	const read = lineReader(onLine, close);
 	// Bun writes are unbuffered. Keep a short write's UTF-8 suffix (including the newline)
 	// ahead of every later frame, even when the socket stopped in the middle of a character.
 	const out: Buffer[] = [];
-	let queued = 0;
 	const drain = (socket: Bun.Socket<unknown>) => {
 		while (!closed && out.length) {
-			const head = out[0];
-			const n = socket.write(head);
+			const head = out[0], n = socket.write(head);
 			if (n < 0) return close();
+			if (!n) return;
 			queued -= n;
-			if (n < head.length) {
-				if (n) out[0] = head.subarray(n);
-				return;
-			}
+			if (n < head.length) { out[0] = head.subarray(n); return; }
 			out.shift();
 		}
 	};
 	const pending = Bun.connect({ unix: path, socket: { data: (_s, chunk) => read(chunk), drain, close: end, error: end } });
 	const sock = await withTimeout(pending, CONNECT_MS);
 	if (!sock || closed) { closed = true; void pending.then(s => s.end(), () => undefined); throw new Error("the hub did not accept a connection within 1 s"); }
-	return {
-		write(line) {
-			if (closed) return;
-			const n = out.length ? 0 : sock.write(line);
-			if (n < 0) return close();
-			const left = Buffer.byteLength(line) - n;
-			if (!left) return;
-			// Bound a stalled peer to one in-flight line plus the offline buffer budget.
-			// Dropping bytes would splice two requests together, so drop the connection instead.
-			if (out.length >= BUFFER_EVENTS || queued + left > LINE_MAX + 1 + BUFFER_BYTES) return close();
-			out.push(Buffer.from(line).subarray(n));
-			queued += left;
-		},
-		close,
+	const write = (line: string) => {
+		if (closed) return;
+		const n = out.length ? 0 : sock.write(line);
+		if (n < 0) return close();
+		const left = Buffer.byteLength(line) - n;
+		if (!left) return;
+		// Bound a stalled peer to one in-flight line plus the offline buffer budget.
+		// Dropping bytes would splice two requests together, so drop the connection instead.
+		queued += left;
+		if (out.length >= BUFFER_EVENTS || queued > LINE_MAX + 1 + BUFFER_BYTES) return close();
+		out.push(Buffer.from(line).subarray(n));
 	};
+	return { write, close };
 }
 
 /** An absolute helper opens the local pipe and authenticates it before the launch token is sent. */
@@ -128,10 +117,9 @@ async function windowsConnect(path: string, onLine: (line: string) => void, onCl
 }
 
 function withTimeout<T>(p: Promise<T>, ms: number): Promise<T | undefined> {
-	return new Promise(resolve => {
-		const timer = setTimeout(resolve, ms);
-		p.then(resolve, () => resolve(undefined)).finally(() => clearTimeout(timer));
-	});
+	const { promise, resolve } = Promise.withResolvers<T | undefined>(), timer = setTimeout(resolve, ms);
+	p.then(resolve, () => resolve(undefined)).finally(() => clearTimeout(timer));
+	return promise;
 }
 
 /** The user's own directory, mode 0700 or stricter, not a symlink: no other user can stand in for the hub. */
@@ -150,16 +138,13 @@ export function socketPath(deps: Deps, platform = process.platform): string {
 }
 
 /** Runs `fn`; a throw from OMP's side never escapes into the session. */
-function safe<T>(fn: () => T): T | undefined {
-	try { return fn(); } catch { return undefined; }
-}
+function safe<T>(fn: () => T): T | undefined { try { return fn(); } catch { return undefined; } }
 
 /** Whether OMP still runs or still owes the delivery of background work this session owns
  * (`ctx.getAsyncJobSnapshot`, EXT req. 30), or `undefined` on an OMP without that call: the hub
  * then keeps its own record of the turn. */
 function asyncPending(ctx: Ctx): boolean | undefined {
-	const snapshot = safe(() => ctx.getAsyncJobSnapshot?.());
-	const delivery = snapshot?.delivery;
+	const snapshot = safe(() => ctx.getAsyncJobSnapshot?.()), delivery = snapshot?.delivery;
 	return snapshot ? snapshot.running.length > 0 || Boolean(delivery?.delivering)
 		|| (delivery?.queued ?? 0) > 0 || (delivery?.pendingJobIds?.length ?? 0) > 0 : undefined;
 }
@@ -193,11 +178,9 @@ export class Bridge {
 	wired = false; role = "none"; key: string | undefined; toolsActive: Promise<unknown> = Promise.resolve();
 	guidance = ""; session = ""; ctx!: Ctx;
 	// The connection, its numbering, its offline buffer and its reconnect state (EXT req. 13-15).
-	wire: Wire | undefined; connecting = false; shutting = false;
-	next = 1; seq = 0;
+	wire: Wire | undefined; connecting = false; shutting = false; lastRx = 0; attempt = 0;
 	pending = new Map<number, (v: Json | undefined, refused?: boolean) => void>();
-	queue: string[] = []; queued = 0; dropped = 0;
-	lastRx = 0; attempt = 0;
+	next = 1; seq = 0; queue: string[] = []; queued = 0; dropped = 0;
 	warned = false; lastAnswer = false; shell = false; fallbackTo = "";
 	jobs = new Set<string>(); pin: string | undefined;
 	// Terminal sessions (DESIGN 4.3): change mark, commands applying, order, delivery outcomes, open forms.
@@ -208,15 +191,12 @@ export class Bridge {
 	private sessionFile = ""; private reportedCapabilities: string | undefined;
 	private helloId: string | undefined; // Private to this bridge, never inherited with the launch token.
 	private registered = new Set<string>(); private activeBridgeTools = new Set<string>();
-	private switchTo: Json | undefined;
-	private thinkingStart: string | undefined;
+	private switchTo: Json | undefined; private thinkingStart: string | undefined;
 	private thinkingJournal: { launch?: boolean; saved_auto?: boolean; changed_auto?: boolean } = {};
 	private keywordEnabled?: (id: string) => boolean;
 	memory?: Promise<WorkerMemory | undefined>;
 
-	constructor(readonly pi: ExtensionAPI, readonly deps: Deps) {
-		this.token = deps.env.CATALY_LAUNCH || undefined;
-	}
+	constructor(readonly pi: ExtensionAPI, readonly deps: Deps) { this.token = deps.env.CATALY_LAUNCH || undefined; }
 
 	/** Session start or switch: a candidate connects; anything else stays inert (EXT req. 1-3). A subagent of an
 	 * accepted session connects as `sub` with its parent: its spawner's session in this realm, else (inside a hub
@@ -224,8 +204,7 @@ export class Bridge {
 	async consider(ctx: Ctx, transition?: Json): Promise<void> {
 		const sub = ctx?.agent?.kind === "sub";
 		if (sub && (this.wired || this.parent)) return;
-		const id = String(ctx.sessionManager?.getSessionId?.() ?? "");
-		const file = String(ctx.sessionManager?.getSessionFile?.() ?? "");
+		const id = String(ctx.sessionManager?.getSessionId?.() ?? ""), file = String(ctx.sessionManager?.getSessionFile?.() ?? "");
 		if (this.wired && this.role !== "none") {
 			const switched = id !== this.session || file !== this.sessionFile;
 			if (switched || transition?.reason === "resume") await this.anchorThinking(ctx, transition?.reason);
@@ -251,8 +230,7 @@ export class Bridge {
 			this.pi.on("tool_call", (e, c) => this.veto(e, c));
 		} else if (!this.token && !marked(ctx)) return;
 		this.ctx = ctx; this.session = id; this.sessionFile = file;
-		if (!sub && ctx.mode === "rpc" && this.deps.env.CATALY_MANAGED_SUPERKIT === "on")
-			this.keywordEnabled = await keywordSettings(ctx);
+		if (!sub && ctx.mode === "rpc" && this.deps.env.CATALY_MANAGED_SUPERKIT === "on") this.keywordEnabled = await keywordSettings(ctx);
 		await this.anchorThinking(ctx, transition?.reason);
 		await this.connect();
 	}
@@ -281,8 +259,7 @@ export class Bridge {
 		this.observeThinking(ctx);
 		// Read the live model once so its base identity and route describe the same selection.
 		const model = safe(() => ctx.models?.current?.() ?? ctx.model);
-		return { model: modelId(model), upstream: upstreamOf(model), thinking: safe(() => this.pi.getThinkingLevel?.()),
-			thinking_journal: this.thinkingJournal };
+		return { model: modelId(model), upstream: upstreamOf(model), thinking: safe(() => this.pi.getThinkingLevel?.()), thinking_journal: this.thinkingJournal };
 	}
 
 	/** Idle, model, thinking and goal as OMP reports them now (HOST req. 94-95), and whether the
@@ -355,8 +332,7 @@ export class Bridge {
 			[this.key, this.guidance, this.pin, this.shell, this.tern] = [undefined, "", undefined, false, false];
 			owners.delete(String(this.ctx?.agent?.id));
 			this.queue = []; this.queued = 0; this.dropped = 0;
-			this.wire?.close(); this.wire = undefined;
-			this.status(undefined);
+			this.wire?.close(); this.wire = undefined; this.status(undefined);
 		} else if (!this.parent && this.ctx && !marked(this.ctx))
 			safe(() => this.pi.appendEntry(MARKER, { v: PROTOCOL }));
 	}
@@ -366,8 +342,7 @@ export class Bridge {
 		this.send("bridge.event", { kind: "snapshot", session: this.session, role: this.role, ...this.facts(this.ctx), last_seq: this.seq });
 		for (const line of this.queue.splice(0)) this.wire?.write(line);
 		this.queued = 0;
-		if (this.dropped > 0) this.event("dropped", { count: this.dropped });
-		this.dropped = 0;
+		if (this.dropped > 0) { this.event("dropped", { count: this.dropped }); this.dropped = 0; }
 	}
 
 	retry(): void {
@@ -414,14 +389,11 @@ export class Bridge {
 
 	/** One event, numbered; buffered while disconnected, oldest dropped first (EXT req. 13). */
 	event(kind: string, fields: Json = {}): void {
-		this.seq += 1;
-		const line = this.line("bridge.event", { seq: this.seq, session: this.session, kind, ...fields });
+		const line = this.line("bridge.event", { seq: ++this.seq, session: this.session, kind, ...fields });
 		if (this.wire) return this.wire.write(line);
-		this.queue.push(line);
-		this.queued += Buffer.byteLength(line);
+		this.queue.push(line); this.queued += Buffer.byteLength(line);
 		while (this.queue.length > BUFFER_EVENTS || this.queued > BUFFER_BYTES) {
-			this.queued -= Buffer.byteLength(this.queue.shift() ?? "");
-			this.dropped += 1;
+			this.queued -= Buffer.byteLength(this.queue.shift()!); this.dropped++;
 		}
 	}
 
@@ -429,8 +401,7 @@ export class Bridge {
 	 * is an empty role answer (inert), not an unreachable hub; other requests still fail closed on errors. */
 	request(method: string, params: Json, ms: number, early = false): Promise<Json | undefined> {
 		if (!this.wire || (!early && !this.key)) return Promise.resolve(undefined);
-		const id = this.next++;
-		const { promise, resolve } = Promise.withResolvers<Json | undefined>();
+		const id = this.next++, { promise, resolve } = Promise.withResolvers<Json | undefined>();
 		const timer = setTimeout(() => this.pending.get(id)?.(undefined), ms);
 		this.pending.set(id, (v, refused) => (this.pending.delete(id), clearTimeout(timer), resolve(refused && early ? {} : v)));
 		this.wire.write(this.line(method, params, id));
@@ -446,13 +417,11 @@ export class Bridge {
 			const deadline = Date.now() + RECONNECT_MS;
 			while (!this.wire || this.connecting || !this.key) {
 				// A session the hub gave no role gets no connection again; nothing to wait for.
-				const inert = this.wired && this.role === "none";
-				if (this.shutting || inert || Date.now() >= deadline)
+				if (this.shutting || (this.wired && this.role === "none") || Date.now() >= deadline)
 					return { offline: `${this.wire || this.connecting ? UNACCEPTED : OFFLINE} (reconnect attempt ${this.attempt})` };
 				await Bun.sleep(RECONNECT_POLL_MS);
 			}
-			const wire = this.wire;
-			const answer = await this.request(method, params, SHELL_MS);
+			const wire = this.wire, answer = await this.request(method, params, SHELL_MS);
 			if (answer || this.wire === wire) return { answer };
 		}
 		return { offline: `${OFFLINE} (it dropped twice while asking)` };
@@ -503,8 +472,7 @@ export class Bridge {
 
 	/** Reapply role visibility on every welcome or switch (EXT req. 17); register each tool only once. */
 	set_tools(answer: Json): void {
-		const pi = this.pi;
-		const tools = this.role !== "none" && Array.isArray(answer.tools) ? (answer.tools as Json[]) : [];
+		const pi = this.pi, tools: Json[] = this.role !== "none" && Array.isArray(answer.tools) ? answer.tools : [];
 		const names = tools.map(def => String(def.name ?? "")).filter(Boolean);
 		this.activeBridgeTools = new Set(names);
 		for (const def of tools.filter(def => def.name)) {
@@ -517,14 +485,13 @@ export class Bridge {
 			// The op that reads back a call this bridge stopped waiting for, when the hub has one.
 			const resultOp = typeof def.result_op === "string" ? def.result_op : undefined;
 			const parameters = (def.parameters ?? { type: "object" }) as ToolDefinition["parameters"];
-			const [label, description] = [String(def.label ?? name), String(def.description ?? "")];
+			const label = String(def.label ?? name), description = String(def.description ?? "");
 			const legacyName = typeof def.legacy_name === "string" ? def.legacy_name : undefined;
 			// The hub checks every operation, so OMP need not ask (extension API `approval`; a user deny still wins). An
 			// `essential` tool stays a direct call, never a bash command, where the outer bash approval would ask.
-			const approval = { tier: "write", policy: "allow" } as const;
 			const execute: ToolDefinition["execute"] = (callId, params, signal, _u, ctx) =>
 				this.tool(name, Number(ops[String((params as Json)?.op)]) || ms, callId, params as Json, ctx, resultOp, signal);
-			pi.registerTool({ name, label, description, parameters, approval, legacyName, loadMode: "essential", execute });
+			pi.registerTool({ name, label, description, parameters, approval: { tier: "write", policy: "allow" }, legacyName, loadMode: "essential", execute });
 		}
 		this.toolsActive = this.toolsActive.then(() => safe(() => pi.setActiveTools?.([...(pi.getActiveTools?.() ?? []).filter(name => !this.registered.has(name)), ...names]))).catch(() => undefined);
 	}
@@ -553,8 +520,7 @@ export class Bridge {
 		// The main agent's events the hub follows, each with the fields it reads; payloads differ across OMP versions.
 		const dialog = (e: Json) => ({ call: e.toolCallId ?? e.reviewId, tool: e.toolName, choice: e.choice });
 		const on = pi.on as unknown as (event: string, handler: (e: Json, ctx: Ctx) => unknown) => void;
-		const forward = (kind: string, fields: (e: Json) => Json = () => ({})) =>
-			on(kind, (e, ctx) => this.main(ctx) && this.event(kind, fields(e)));
+		const forward = (kind: string, fields?: (e: Json) => Json) => on(kind, (e, ctx) => this.main(ctx) && this.event(kind, fields?.(e)));
 		for (const kind of ["agent_start", "turn_end", "session_compact", ...(this.tern ? ["session_clear"] : [])]) forward(kind);
 		forward("agent_end", e => ({ will_continue: e.willContinue ?? e.yielded, awaiting: e.awaitingAsyncWork }));
 		forward("goal_updated", e => ({ status: (e.goal as Json)?.status ?? e.status, objective: (e.goal as Json)?.objective ?? e.objective }));
@@ -605,8 +571,7 @@ export class Bridge {
 		if (c.op === "model.resolve" || c.op === "model") {
 			const changing = c.op === "model";
 			if (changing && !idle) return { refused: "a turn is running" };
-			const selector = String((changing ? c.model : c.selector) ?? "");
-			const model = ctx.models.resolve(selector);
+			const selector = String((changing ? c.model : c.selector) ?? ""), model = ctx.models.resolve(selector);
 			if (!model) return { model_unverified: `OMP does not know the model ${selector}` };
 			const selection = { provider: model.provider, id: model.id, upstream: upstreamOf(model) ?? null };
 			if (!changing) {
@@ -638,14 +603,12 @@ export class Bridge {
 	/** Deliver (EXT req. 25, 29): a custom message carrying the delivery ID (wake), or a steer of
 	 * the running turn; a repeated ID returns the first outcome without calling OMP again. */
 	async deliver(c: Json, idle: boolean): Promise<Json> {
-		const [id, text] = [String(c.id ?? ""), String(c.text ?? "")];
-		const key = `${c.mode}\n${text}`;
-		const seen = this.delivered.get(id);
+		const id = String(c.id ?? ""), text = String(c.text ?? "");
+		const key = `${c.mode}\n${text}`, seen = this.delivered.get(id);
 		if (seen) return seen.key === key ? seen.out : { refused: "this delivery ID came with other text" };
 		const out = c.mode === "steer" && idle ? { refused: "no running turn to steer" } : { sent: true };
 		if (c.mode !== "steer") {
-			await this.pi.sendMessage({ customType: DELIVERY, content: text, display: true, details: { delivery: id } },
-				{ triggerTurn: true, deliverAs: "followUp" });
+			await this.pi.sendMessage({ customType: DELIVERY, content: text, display: true, details: { delivery: id } }, { triggerTurn: true, deliverAs: "followUp" });
 		} else if (!idle) await this.pi.sendUserMessage(text, { deliverAs: "steer" });
 		this.delivered.set(id, { key, out });
 		if (this.delivered.size > IDS_KEPT) this.delivered.delete(this.delivered.keys().next().value ?? "");
@@ -658,16 +621,13 @@ export class Bridge {
 		const ask = ctx?.ui?.askDialog;
 		if (!this.main(ctx) || typeof ask !== "function") return;
 		const call = String(e.toolCallId ?? "");
-		const offer = await this.request("bridge.form", { session: this.session, call, input: e.input }, TOOL_MS);
-		if (!offer?.mirrored) return;
-		const local = new AbortController();
-		const forms = Promise.withResolvers<unknown>();
+		if (!(await this.request("bridge.form", { session: this.session, call, input: e.input }, TOOL_MS))?.mirrored) return;
+		const local = new AbortController(), forms = Promise.withResolvers<unknown>();
 		this.forms.set(call, forms.resolve);
 		const remote = forms.promise.then(answer => ({ by: "Discord", answer }));
 		const questions = (e.input as Json)?.questions as ExtensionAskDialogQuestion[];
 		const here = Promise.resolve(safe(() => ask.call(ctx.ui, questions, { signal: local.signal })))
-			.catch(() => undefined)
-			.then(answer => ({ by: "the terminal", answer }));
+			.catch(() => undefined).then(answer => ({ by: "the terminal", answer }));
 		const won = await Promise.race([here, remote]);
 		this.forms.delete(call); local.abort();
 		this.event("form_closed", { call, by: won.by });
@@ -679,8 +639,7 @@ export class Bridge {
 	async veto(e: ToolCallEvent, ctx: Ctx): Promise<ToolCallEventResult | undefined> {
 		const tool = String(e.toolName ?? "");
 		if (tool !== "bash" && tool !== "task") return undefined;
-		const file = this.file();
-		const saved = tool === "task" && file !== "" && (await Bun.file(file).exists());
+		const file = this.file(), saved = tool === "task" && file !== "" && (await Bun.file(file).exists());
 		const params = { session: this.session, agent: ctx?.agent?.id, call: e.toolCallId, tool, command: (e.input as Json | undefined)?.command, saved };
 		const { answer, offline } = await this.verdict("bridge.shell", params);
 		if (answer?.allow) return undefined;
@@ -692,8 +651,7 @@ export class Bridge {
 	/** Model barrier (EXT req. 38-39): the hub judges what OMP runs; a hold or no answer aborts. */
 	async barrier(ctx: Ctx): Promise<void> {
 		if (!this.pin || ctx?.agent?.kind === "sub") return;
-		const facts = { session: this.session, ...this.liveModelFacts(ctx), fallback: this.fallbackTo };
-		const { answer, offline } = await this.verdict("bridge.model", facts);
+		const { answer, offline } = await this.verdict("bridge.model", { session: this.session, ...this.liveModelFacts(ctx), fallback: this.fallbackTo });
 		if (answer?.allow) return;
 		if (offline) safe(() => ctx?.ui?.notify?.(`Turn stopped: ${offline}.`, "warning"));
 		safe(() => ctx?.abort?.());
@@ -702,8 +660,7 @@ export class Bridge {
 	/** Appends the hub's guidance once to the prompt list OMP passes in (EXT req. 36): a root session's to its main
 	 * agent, a subagent bridge's (it has a parent) to that subagent. */
 	guide(e: BeforeAgentStartEvent, ctx: Ctx): BeforeAgentStartEventResult | undefined {
-		const prompt: unknown = e.systemPrompt;
-		const own = this.parent ? this.role !== "none" && ctx?.agent?.kind === "sub" : this.main(ctx);
+		const prompt: unknown = e.systemPrompt, own = this.parent ? this.role !== "none" && ctx?.agent?.kind === "sub" : this.main(ctx);
 		if (!own || !this.guidance || !Array.isArray(prompt) || prompt.includes(this.guidance)) return;
 		return prompt.every(b => typeof b === "string") ? { systemPrompt: [...prompt, this.guidance] } : undefined;
 	}
@@ -711,8 +668,7 @@ export class Bridge {
 	/** Messages, with the delivery ID of a delivered custom message as its receipt (EXT req. 27). */
 	message(e: MessageEndEvent, ctx: Ctx): void {
 		if (!this.main(ctx)) return;
-		const ev = e as unknown as Json;
-		const m = (ev.message ?? ev) as Json;
+		const ev = e as unknown as Json, m = (ev.message ?? ev) as Json;
 		const [role, content] = [String(m.role ?? ""), m.content] as const;
 		if (role !== "user" && role !== "assistant" && !(role === "custom" && m.display)) return;
 		const all = typeof content === "string" ? content : (Array.isArray(content) ? content as Json[] : [])
@@ -720,20 +676,16 @@ export class Bridge {
 		// A UTF-16 unit needs at least one UTF-8 byte; encodeInto stops before splitting a scalar.
 		const { read } = new TextEncoder().encodeInto(all.slice(0, TEXT_CUT + 1), new Uint8Array(TEXT_CUT));
 		const visible = { text: all.slice(0, read).toWellFormed(), truncated: read < all.length };
-		const stop = m.stopReason as string | undefined;
+		const stop = m.stopReason as string | undefined, delivery = (m.details as Json | undefined)?.delivery;
 		if (role === "assistant") this.lastAnswer = visible.text.trim() !== "" && stop === "stop";
-		const delivery = (m.details as Json | undefined)?.delivery;
 		this.event("message_end", { role, ...visible, stop, entry: ev.entryId ?? m.id, at: m.timestamp, ...(delivery ? { delivery, file: this.file() } : {}) });
 	}
 
 	/** Track running jobs by call, forwarding only the first terminal update for each. */
-	private toolEvent(
-		kind: "tool_execution_start" | "tool_execution_end" | "tool_job_end",
-		e: Pick<ToolExecutionStartEvent, "toolCallId" | "toolName">, ctx: Ctx, result?: unknown, error?: boolean,
-	): void {
+	private toolEvent(kind: "tool_execution_start" | "tool_execution_end" | "tool_job_end",
+		e: Pick<ToolExecutionStartEvent, "toolCallId" | "toolName">, ctx: Ctx, result?: unknown, error?: boolean): void {
 		if (!this.main(ctx)) return;
-		const call = String(e.toolCallId ?? "");
-		const job = ((result as Json | undefined)?.details as Json | undefined)?.async as Json | undefined;
+		const call = String(e.toolCallId ?? ""), job = ((result as Json | undefined)?.details as Json | undefined)?.async as Json | undefined;
 		if (kind === "tool_job_end" && (!this.jobs.has(call) || !job || job.state === "running")) return;
 		if (job?.state === "running") {
 			this.jobs.add(call);
@@ -754,9 +706,7 @@ export class Bridge {
 		if (signal?.aborted) stopped.resolve("stopped");
 		else signal?.addEventListener("abort", () => stopped.resolve("stopped"), { once: true });
 		const answer = await Promise.race([this.request("bridge.tool", call, ms), stopped.promise]);
-		const unsure = resultOp
-			? `the call may still be running or may be done. Do not repeat it: read its result with op ${resultOp}, call "${callId}".`
-			: UNSURE;
+		const unsure = resultOp ? `the call may still be running or may be done. Do not repeat it: read its result with op ${resultOp}, call "${callId}".` : UNSURE;
 		if (answer === "stopped") throw new Error(`Stopped before Cataly answered: ${unsure}`);
 		if (!answer) throw new Error(resultOp ? `Cataly did not answer within ${ms / 1000} s; ${unsure}` : `Cataly did not answer in time: ${UNSURE}`);
 		if (answer.error) throw new Error(String(answer.text ?? ""));
@@ -766,9 +716,8 @@ export class Bridge {
 	/** Stop gate (EXT req. 41): continue once with the hub's reminder; otherwise stop. */
 	async stop(ctx: Ctx): Promise<SessionStopEventResult | undefined> {
 		if (!this.main(ctx) || this.role !== "lead") return undefined;
-		const answer = await this.request("bridge.stop", { session: this.session, answered: this.lastAnswer }, STOP_MS);
+		const context = (await this.request("bridge.stop", { session: this.session, answered: this.lastAnswer }, STOP_MS))?.context;
 		this.lastAnswer = false;
-		const context = answer?.context;
 		return typeof context === "string" && context ? { continue: true, additionalContext: context } : undefined;
 	}
 
